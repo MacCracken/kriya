@@ -337,8 +337,8 @@ fn fs_symlinkat(target, dirfd, link): i64 {
     return syscall(SYS_SYMLINKAT, target, dirfd, link);     # aarch64 symlinkat #36 (266 is clock_adjtime there)
     #endif
     #ifndef CYRIUS_ARCH_AARCH64
-    # ⚠ Raw: the stdlib wraps no symlinkat, and its x86 table names no SYS_SYMLINKAT (1.8.4,
-    # filed upstream). The aarch64 arm above uses the aarch64 table's name.
+    # ⚠ Raw: the stdlib had no symlinkat until cyrius 6.7.22; its wrapper is roadmap 1.9.8.
+    # The aarch64 arm above uses the aarch64 table's name.
     return syscall(266, target, dirfd, link);               # linux symlinkat #266
     #endif
     #endif
@@ -377,7 +377,7 @@ fn fs_readlinkat(dirfd, path, buf, bufsize): i64 {
     return syscall(SYS_READLINKAT, dirfd, path, buf, bufsize);   # aarch64 readlinkat #78 (267 is syncfs there)
     #endif
     #ifndef CYRIUS_ARCH_AARCH64
-    # ⚠ Raw, as symlinkat above: no stdlib readlinkat, no x86 SYS_READLINKAT (filed, 1.8.4).
+    # ⚠ Raw, as symlinkat above (roadmap 1.9.8).
     return syscall(267, dirfd, path, buf, bufsize);         # linux readlinkat #267
     #endif
     #endif
@@ -1181,9 +1181,9 @@ enum FsInoBits {
     FS_IB_CAP0   = 64;
 }
 
-# ⛔ M15h: `>>` is arithmetic, so the chunk is MASKED after the shift (an inode number
-# with bit 63 set would otherwise give a negative chunk), and the hash multiplies two
-# 24-bit-masked halves by odd 32-bit constants, so the sum stays below 2^57.
+# M15h: the chunk is MASKED after the shift, so an inode number with bit 63 set gives the
+# same chunk whether `>>` is logical (cyrius 6.7) or arithmetic, and the hash multiplies
+# two 24-bit-masked halves by odd 32-bit constants, so the sum stays below 2^57.
 fn _fs_ib_chunk(ino): i64 { return (ino >> 12) & 4503599627370495; }   # 2^52 - 1
 fn _fs_ib_hash(dev, chunk): i64 {
     var h = (dev & 16777215) * 2654435761 + (chunk & 16777215) * 2246822519;

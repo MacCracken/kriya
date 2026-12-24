@@ -1,8 +1,8 @@
 # args.cyr — kriya-side argv helpers and option-parser wrapper.
 #
 # Bridges two stdlib layers:
-#   - `lib/args.cyr`  exposes argv as a function: `argv(n)` walks
-#     /proc/self/cmdline.
+#   - `lib/args.cyr`  exposes argv as a function: `argv(n)` answers
+#     from the process's initial stack on Linux.
 #   - `lib/flags.cyr` expects argv as a flat C-style array of
 #     `cstr*` pointers (`argc`, `argv` parameters).
 #
@@ -172,7 +172,7 @@ fn kriya_long_value(): i64 { return _kriya_optval_val; }
 # first call; subsequent calls are O(1).
 #
 # ⛔ IT WAS BUILT IN QUADRATIC TIME (1.6.17). On Linux the stdlib's `argv(i)`
-# walks /proc/self/cmdline from its first byte to the i-th NUL on EVERY call,
+# walks the argument block from its first byte to the i-th NUL on EVERY call,
 # and this called it once per argument: 20,000 arguments cost 1.5 s before a
 # utility did anything, against GNU's whole run of 11 ms. The arguments sit end
 # to end in that buffer, so one walk finds them all. ⚠ Only on Linux: agnos's
@@ -1728,7 +1728,7 @@ fn kriya_parse_duration_ms(s): i64 {
 # digit, value >= 010000 (4096).
 #
 # Symbolic forms (`u+rwx`, `g-w`, …) are refused, exit 2, where GNU's `mkdir
-# -m` takes them (roadmap 1.9.5).
+# -m` takes them (roadmap 1.9.6).
 fn kriya_parse_octal_mode(s): i64 {
     if (s == 0) { return 0 - 1; }
     if (load8(s) == 0) { return 0 - 1; }

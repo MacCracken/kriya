@@ -192,12 +192,12 @@ expect_eq "%Y still works" "$(date -u +%Y)" "$("$BIN" date -u +%Y)"
 # byte after `%`, took the flag for an unknown specifier and echoed it, so every
 # flag, width and modifier GNU renders came back as text: 386 of the directives
 # below. kriya renders the bare forms and `%_d`; the rest are REFUSED by name,
-# the field left out and the rest printed, exit 1, until roadmap 1.9.4.
+# the field left out and the rest printed, exit 1, until roadmap 1.9.5.
 rc=0; out=$("$BIN" date -u '+a%-db' 2>/dev/null) || rc=$?
 expect_eq "%-d is refused, exit 1"         "1"  "$rc"
 expect_eq "...the rest of the format prints" "ab" "$out"
 expect_eq "...and the diagnostic names it" \
-    "kriya date: %-d: flags, widths and modifiers are not implemented (see roadmap 1.9.4)" \
+    "kriya date: %-d: flags, widths and modifiers are not implemented (see roadmap 1.9.5)" \
     "$("$BIN" date -u '+a%-db' 2>&1 >/dev/null)"
 check_parity "%_d is still rendered (it is %e)" "%_d"
 # ⚠ GNU 9.12 CHANGED `%_D`: 9.4–9.11 pad the year too (`02/03/ 1` on 2001-02-03),

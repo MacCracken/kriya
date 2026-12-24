@@ -66,5 +66,11 @@ the offset, as `date` alone already does.
 GNU also takes a zone *inside* the string, `TZ="Europe/Paris" 2024-01-15 10:30`, and loads it from
 tzdata. kriya reads no tzdata, so **that form is refused**, exit 2, with a message naming this ADR,
 rather than skipped, which would print a wrong time at exit 0. It is accepted when local time
-lands (roadmap § Gated, chrono). A zone *name* or offset GNU knows without tzdata (`EST`, `CET`,
+lands (roadmap 1.9.7). A zone *name* or offset GNU knows without tzdata (`EST`, `CET`,
 `+0530`, the military letters) is read, since its offset is fixed.
+
+## Note — 2026-12-24 (kriya 1.9.4): the trigger has fired
+
+cyrius 6.7.23 ships `lib/chrono_tz.cyr`, the first of the two triggers named above. kriya's pin carries it
+since 1.9.4. Nothing changes yet: every kriya time is still UTC. Local time is roadmap 1.9.7, and the ADR
+that ships with it supersedes this one.

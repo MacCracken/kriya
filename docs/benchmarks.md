@@ -1,6 +1,6 @@
 # kriya — Benchmarks
 
-**Last sampled**: 2026-09-23 (v1.7.0)
+**Last sampled**: 2026-09-23 (v1.7.0); cold start and regex 2026-12-24 (v1.9.4)
 **Hardware**: x86_64, Linux
 **Comparison baseline**: the host's GNU tools — coreutils 9.11, findutils 4.11, grep 3.12
 
@@ -10,14 +10,17 @@ named below.
 
 ## Cold start
 
-End-to-end process spawn cost for `./build/kriya true`: ELF startup, `args_init()`'s
-`/proc/self/cmdline` read, the heap bootstrap, the kernel's `execve`, and dispatch through the
+End-to-end process spawn cost for `./build/kriya true`: ELF startup, `args_init()`, the heap bootstrap, the kernel's `execve`, and dispatch through the
 `argv[0]` match.
 
 | What | Time |
 |---|---|
 | `kriya true`, per spawn (100 runs, batch-timed) | **0.549 ms** |
 | `kriya --list`, all 38 utilities as JSON | 1.335 ms |
+
+Since 1.9.4 the stdlib takes argv from the initial stack instead of reading `/proc/self/cmdline`. On a busier
+box than the table's, two runs each of 500 spawns: 1.9.3 took 0.781 and 0.699 ms, 1.9.4 took **0.594 and
+0.592 ms**.
 
 **v1.0 target**: under 2 ms. **Status**: met, with about 70% of the budget to spare.
 
@@ -39,7 +42,7 @@ Best of three, wall clock. Corpus: 65,536 lines of 16-byte text scaled to 1, 10 
 | `wc -c` | 100 MiB | 0.397 s | 0.002 s | 198× slower | 1.10.0 |
 | `wc -w` | 100 MiB | 0.397 s | 0.099 s | 4.0× slower | — |
 | `grep` literal | 10 MiB | 0.091 s | 0.002 s | 45.5× slower | 1.10.2 |
-| `grep` regex | 10 MiB | 3.051 s | 0.002 s | 1,526× slower | 1.10.2, upstream |
+| `grep` regex | 10 MiB | 3.051 s (fixed at 1.9.4, below) | 0.002 s | 1,526× slower | — |
 | `grep -F` | 10 MiB | 0.089 s | 0.002 s | 44.5× slower | 1.10.2 |
 | `grep -A 3` / `-B 3` / `-C 3` | 10 MiB | 0.091–0.112 s | 0.002 s | 46–56× slower | 1.10.2 |
 | `sort` | 1 MiB | 0.095 s | 0.007 s | 13.6× slower | — |
@@ -123,7 +126,34 @@ In process (`cyrius bench tests/kriya.bcyr`), one parse takes **5.35 µs** for t
 `2024-01-15T10:30:45.123456789+05:30` and **14.7 µs** for `next friday 2 hours ago`. Each word is
 looked up in GNU's tables in order, linearly, as GNU's `lookup_word` does. At one parse per process
 that is under 3% of the run. Nothing reads date strings in bulk yet: `date -f FILE` is roadmap
-1.9.4.
+1.9.5.
+
+## Regular expressions (1.9.4)
+
+niyama 1.2's search is linear in the line's length, where 1.1's was quadratic. Wall clock, best of three
+(1.9.3 once), `LC_ALL=C`, GNU grep 3.12 on the same box, with other work running. `F` is 100,000 lines of
+42 bytes, `W` 30,000 lines of six words, `A` one line of 4,000 `a`s:
+
+| What | kriya 1.9.3 | kriya 1.9.4 | GNU |
+|---|---|---|---|
+| `grep -c 'line.*005' F` | 2,262 ms | 74 ms | 11.5 ms |
+| `grep -cE 'line.*005' F` | 2,512 ms | 72 ms | 11.4 ms |
+| `grep -c '[0-9][0-9]5 of' F` | 1,413 ms | 52 ms | 7.1 ms |
+| `grep -cx 'fixture line 0.*5 of .*' F` | 2,222 ms | 122 ms | 18.5 ms |
+| `grep -c 'a.*b' A` | 2,529 ms | 1 ms | 1.0 ms |
+| `grep -o '[a-c][a-c]*' W` | 867 ms | 419 ms | 46.4 ms |
+| `grep -ow 'a[a-j]*' W` | 774 ms | 298 ms | 12.7 ms |
+| `grep -cwE 'ab\|cd' W` | 379 ms | 138 ms | 4.2 ms |
+| `grep -c '\(.\)\1' W` | refused | 49 ms | 45.4 ms |
+| `grep -c fixture F` (a literal, no engine) | 63 ms | 44 ms | 7.2 ms |
+| `nl -b 'pline.*005' F` | 2,558 ms | 340 ms | — |
+| `find /usr/share -regextype posix-basic -regex '.*a.*b.*c'` | 39.9 s | 0.6 s | 0.27 s |
+
+What is left is a constant factor, roadmap 1.10.2.
+
+A backreference search may take 100,000,000 steps before kriya gives up and says so. On one line of
+1,000 to 10,000 characters that is 0.2 to 3.6 s, and at most 128 MB. `\(.\{20,\}\)\1` over 10,000 characters
+is one that gives up; GNU takes 4.3 s over it.
 
 ## Exec and argument handling
 
@@ -147,9 +177,9 @@ Measured at 1.6.17 and 1.7.0, against GNU on the same box:
 
 **Measurably slower:**
 - `wc -c` (198×) — GNU answers a regular file from `stat`; kriya reads every byte (roadmap 1.10.0).
-- `grep` — literal, `-F` and context searches take kriya's own byte scanner (about 45×); regular
-  expressions go through niyama's Pike VM, linear-time but without GNU's DFA and Boyer-Moore (about
-  1,500×). The regex speed is upstream Cyrius work (roadmap 1.10.2).
+- `grep` — literal, `-F` and context searches take kriya's own byte scanner; regular expressions go
+  through niyama's Pike VM, linear-time since 1.9.4 but without GNU's DFA and Boyer-Moore: 6 to 7 times
+  GNU when lines are only selected, 9 to 33 times under `-o` and `-w` (roadmap 1.10.2).
 - `tail -n N` (10×) — kriya reads the input forward, where GNU seeks from the end (roadmap 1.10.1).
 - `sort` (13.6× at 1.7.0, 4.6× at 1.9.1 after buffering its output) and `find` (4.8×) — per-record
   overhead in kriya's comparison and predicate code.

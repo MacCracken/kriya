@@ -26,7 +26,7 @@ Two rules hold across the arcs:
   number of shared capabilities (§ Enabler map). Shipping the enabler *is* the release; the features
   riding on it are the release notes, and one round of test work serves the whole batch.
 - **⚠ Re-check a gate before planning around it — it has been wrong in both directions**
-  ([`lessons.md`](lessons.md)). Every gate below was re-verified at pin 6.7.18 (1.8.1).
+  ([`lessons.md`](lessons.md)). Every gate below was re-verified at pin 6.7.24 (1.9.4).
 
 **M-numbers** (`M0`–`M17`) are the milestone identifiers `CHANGELOG.md` entries use. Two are open,
 **M10** and **M11**, both under § Gated, and **M15** is the compiler watchlist in
@@ -36,8 +36,8 @@ Two rules hold across the arcs:
 
 | Arc | Theme | Open enabler | Next up |
 |---|---|---|---|
-| **1.9.x** | Parsers & numerics | none (both shipped) | **1.9.4** — `date` output flags |
-| **1.10.x** | Performance | niyama regex speed (upstream, filed) | **1.10.0** — `wc -c` fast path |
+| **1.9.x** | Parsers & numerics | none (both shipped) | **1.9.5** — `date` output flags |
+| **1.10.x** | Performance | none | **1.10.0** — `wc -c` fast path |
 
 **1.8.x closed at 1.8.11**, when the 9.12 review's two decisions shipped. No arc depends on
 another; they can be resequenced by consumer demand, and the M10 boot-burn
@@ -53,6 +53,11 @@ kriya *does*, so expect an ADR and GNU-comparison work per item.
 > parity review and `date`'s refusal of decorated directives. So the open 1.8.x slots moved up one:
 > deep trees **1.8.5 is 1.8.6**. The two slots the review added are **1.8.7** (vanishing entries) and
 > **1.8.8** (9.12's output rules). The 1.9.x and 1.10.x numbers did not move.
+>
+> **And after 1.9.3, for the 1.9.x arc only.** Version 1.9.4 shipped out of plan: the cyrius 6.7.24 pin
+> move, which cleared every upstream gate filed at 1.8.1. `date` output **1.9.4 is 1.9.5** and symbolic
+> modes **1.9.5 is 1.9.6**. Two slots are new, for what the pin unblocked: **1.9.7** (local time) and
+> **1.9.8** (the last raw syscalls).
 
 ---
 
@@ -69,7 +74,7 @@ shipped at 1.9.3, as GNU's whole `parse_datetime` grammar in UTC, not the subset
 arc is utility work.
 
 
-- **1.9.4 — `date` output flags and specifiers.** ⚠ Distinct from 1.9.3's date *input*, which
+- **1.9.5 — `date` output flags and specifiers.** ⚠ Distinct from 1.9.3's date *input*, which
   shipped.
   - ⭐ **The refusals are in place (1.8.5); rendering is this slot's.** Until 1.8.5 a decorated
     directive was echoed at exit 0: `date +%-d` printed `%-d`. Now every flag, width, `E`/`O` and
@@ -92,14 +97,14 @@ arc is utility work.
   through 1.9.3's parser; GNU reports a bad line and goes on, exit 1), plus the strftime
   specifiers `date` refuses by name today: `%V` / `%G` / `%g` (ISO week-date) and the rest of `_date_is_deferred_spec`.
   ⚠ Most want no locale data and no tzfile — they are arithmetic on a broken-down time — so they do
-  **not** belong behind the Gated chrono item the way local time does.
+  **not** wait for local time (1.9.7).
   - **`ls --time-style=+FORMAT` and the `TIME_STYLE` variable ride on the same renderer.** GNU
     formats `-l` dates with an arbitrary strftime string (`+%F`, and `+OLD<newline>NEW` for the two
     ages); kriya exits 2 naming this slot, and does not read `TIME_STYLE`, so that a half-working
     variable never silently drops a `+FORMAT` ([ADR 0020](../adr/0020-ls-long-format-dates-are-posix.md)).
     ⭐ `TIME_STYLE` passes [ADR 0017](../adr/0017-environment-variables-configure-features-the-caller-turned-on.md)'s
     test — it changes nothing without `-l` — so it lands with `+FORMAT`, not after it.
-- **1.9.5 — Symbolic file modes.** `mkdir -m` takes only an octal mode
+- **1.9.6 — Symbolic file modes.** `mkdir -m` takes only an octal mode
   (`kriya_parse_octal_mode`) and refuses every symbolic one, exit 2, where GNU takes all of them.
   Measured at 1.6.16 with umask 022: `u=rwx,go=` is 700, `a+w` 777, `o-rx` 772, `g+s` 2777, `=` 0,
   and `+t` **1755**; at 1.7.1, `+w` 777 and `=rwx` 755.
@@ -113,6 +118,29 @@ arc is utility work.
     produces all of them.
   - ⚠ One parser, then its callers: `mkdir -m` first, and `install -m` / `chmod` if either is ever
     added.
+- **1.9.7 — Local time.** ⭐ **Unblocked at 1.9.4**: cyrius 6.7.23 answered the 2026-11-03 filing
+  ([resolved](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/archived/2026-11-03-chrono-has-no-local-time.md))
+  with `lib/chrono_tz.cyr`: `tz_load`, `tz_offset_at`, `tz_date_at` and `tz_epoch_from_local`, over
+  `TZ`, `/etc/localtime`, TZif files and POSIX strings. Every kriya time is still UTC.
+  - **What moves**: `date`'s output and `%z` / `%Z`, the dates of `ls -l` and `stat`, `touch -t`, and
+    date strings, where a string without a zone is local and a leading `TZ="ZONE"` is honoured.
+    `src/lib/datetime.cyr` asks for the local zone in the same places GNU's parser does
+    ([ADR 0035](../adr/0035-date-strings-are-gnus-parse-datetime-ported-in-utc.md)).
+  - ⛔ **It changes the default output of three utilities**, so it needs an ADR that supersedes
+    [ADR 0007](../adr/0007-date-utc-only-at-v0-7-0.md), a **Breaking** section, and `date -u` made
+    real: today it is accepted and does nothing.
+  - ⚠ The module is opt-in, and the smoke suite compares under `TZ=UTC` almost everywhere. The
+    acceptance test is `scripts/difffuzz-date.py` and `smoke-ls.sh` / `smoke-stat.sh` over several
+    zones, a skipped hour and a repeated one among them (`tz_epoch_from_local` refuses the first, as
+    GNU's `touch -t` does, and takes the earlier of the second).
+- **1.9.8 — The last raw syscalls.** ⭐ **Unblocked at 1.9.4**: `sys_fchdir` came at cyrius 6.7.20
+  and `symlinkat`, `readlinkat` and `fchmodat2` at 6.7.22
+  ([filing](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/archived/2026-11-03-stdlib-has-no-symlinkat-readlinkat-getcwd-fchmodat2.md)).
+  They replace `_k_fchdir`, `fs_symlinkat`, `fs_readlinkat` and `k_fchmodat2`, kriya's last four numeric
+  `syscall(N, …)` literals and the last per-arch `#ifdef` in its Linux syscall layer. `Statfs` names
+  the inode and fragment fields since 6.7.20, so df's `DfStatfs` goes with them.
+  - ⚠ `tests/kriya-syscalls.tcyr` pins each of the four on x86-64 and aarch64, and has to pass
+    unchanged on both. No behaviour should move.
 
 ---
 
@@ -138,15 +166,15 @@ v0.8.0 table in [`docs/benchmarks.md`](../benchmarks.md) is older.
     and the bump allocator never frees the buffer it outgrew, so a pipe under
     `head -c -30000000` peaks at **64 MB against GNU's 33 MB** (measured at 1.6.15) — about twice
     the held bytes. A ring sized to what is held is the fix, and it is the structure `tail` needs.
-- **1.10.2 — niyama regex speed** — ⚠ upstream Cyrius, **filed 2026-11-03**:
-  [`2026-11-03-niyama-search-quadratic-in-line-length.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-11-03-niyama-search-quadratic-in-line-length.md). ⛔ It is not a constant factor. `niyama_bre_search_at` and `niyama_re2_search_at` restart the
-  Pike VM at every start offset, so search is O(L²) per line. `a.*b` over 8,000 `a`s takes 6.9 s, and
-  every doubling quadruples it, in re2 too, whose ADR 0003 promises linear time. Re-measured at 6.7.18
-  against GNU grep 3.12 over 15.9 MB: `line.*005` 6,149 ms against 40. `grep 'line.*005'` over a 13.6 MB fixture
-  takes **5.2 s against GNU's 33 ms** (~160×), in constant memory, and a bracket pattern 2.7 s
-  against 7 ms. Literal patterns take the byte scanner (119 ms against 6 ms); a Boyer-Moore path
-  would close that too. ⚠ `smoke-grep.sh` pins only the literal path under the 1 GiB memory cap —
-  pin the regex path as well.
+- **1.10.2 — Regex and literal constant factors.** ⭐ **The quadratic search is gone** (niyama 1.2.0,
+  in at 1.9.4; [filing](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/archive/2026-11-03-niyama-search-quadratic-in-line-length.md)):
+  `line.*005` over 100,000 lines went from 2,262 ms to 74, and `a.*b` over one line of 4,000 `a`s from
+  2,529 ms to 1. What is left is a factor, measured at 1.9.4 against GNU grep 3.12:
+  - **Regex**: 6 to 7 times GNU when lines are only selected, 9 to 33 times under `-o` and `-w`.
+    ⚠ Upstream, and in niyama's own roadmap: a lazily built DFA for patterns without captures. `-w`
+    compiles a capture, so it needs kriya's half looked at as well (`_gr_word_find`).
+  - **Literals**: 44 ms against 7. That one is kriya's: the byte scanner tests every offset, and a
+    Boyer-Moore skip would close most of it.
 - **1.10.3 — `cp` `copy_file_range(2)`** — accelerated copy with reflink where the filesystem
   supports it. Speculative; check AGNOS kernel availability before committing.
 - **1.10.4 — `find` predicate JIT** — compile the predicate AST to a flat eval loop. ⚠ Not committed;
@@ -211,10 +239,6 @@ decision, which needs an ADR rather than a roadmap line.
   `café` yields `cafee`, because SET1 is two bytes) and `uniq -i` does not fold non-ASCII. kriya
   matches both. Changing either would **diverge from GNU and silently alter existing scripts**, so
   it is sovereign design needing its own ADR — not a gap.
-- ⛔ **`nl -b pBRE` refuses niyama's missing GNU operators — the fix is upstream.** niyama compiles
-  `\+ \? \| \b \B \w \W \s \S` clean and then matches nothing, so `nl` refuses them at parse time
-  rather than number the wrong lines. The fix belongs to niyama (§ Gated, M11), and closing it there
-  deletes `_nl_rx_unsupported` rather than growing it. ⚠ Do not re-implement these inside `nl`.
 - **Users who exist only in LDAP / SSSD / systemd-homed.** They have no line in `/etc/passwd` and
   resolve to numeric ids. Closing that means NSS, which means dynamic linking — a **No-Go** for a
   static tool.
@@ -244,7 +268,7 @@ decision, which needs an ADR rather than a roadmap line.
 
 ## Gated — not on the arc sequence
 
-These are open, but their trigger is outside kriya. Each was re-verified at pin 6.7.18 (1.8.1).
+These are open, but their trigger is outside kriya. Each was re-verified at pin 6.7.24 (1.9.4).
 
 ⛔ **An upstream gate that is not FILED upstream is a gate nobody is working on.** Until 1.8.1 every
 upstream gate here was recorded in this file alone. cyrius fixes what is filed, and niyama extends
@@ -254,7 +278,8 @@ in the repo that owns the code.** cyrius's own stdlib (chrono, the syscall peers
 in cyrius `docs/development/issues/`. A FOLDED stdlib (niyama, sankoch, patra, sigil and the rest) is
 filed in its own repo's `docs/development/issues/`: it is fixed and tagged there, and cyrius re-vendors
 the fold byte-identical from the tag. A new upstream gate is filed in the same change that records it
-here.
+here. ⭐ It works: all nine gates filed on 2026-11-03 were resolved upstream by 2026-12-19, and came in
+with 1.9.4's pin.
 
 ### M10 — Consumer-burn (closes the last v1.0 criterion)
 
@@ -276,72 +301,27 @@ the agnos target on every push; what is gated is the consumer.
 ### M11 — niyama regex gaps (upstream)
 
 Regex-surface gaps whose fix belongs to niyama rather than kriya. niyama is a fold, fixed and tagged in its
-own repo and re-vendored by cyrius from the tag, so each is **filed in niyama `docs/development/issues/`**
-(2026-11-03). They share a repro, `repros/2026-11-03-niyama-posix-gaps.cyr`, that builds inside niyama
-against its own `dist/niyama.cyr`.
+own repo and re-vendored by cyrius from the tag. The five gaps this entry used to carry (the GNU BRE
+operators, leftmost-longest, the POSIX-literal `*`, `\(^`, and backreferences) were fixed in niyama 1.2.0
+and shipped here at 1.9.4. Four are left, all measured at 1.9.4:
 
-- **The GNU BRE operators** — filed: [`2026-11-03-niyama-bre-gnu-operators-read-as-literals.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-11-03-niyama-bre-gnu-operators-read-as-literals.md). `\+` `\?` `\|` `\b` `\B` `\w` `\W` `\s` `\S` compile clean in
-  niyama and match the escaped character LITERALLY: `a\+b` matches `a+b` and not `aab`, `\w` matches `w`
-  (measured at 6.7.18, calling niyama directly). ⛔ **In `grep` and `find -regex` that is a WRONG ANSWER, not an error**:
-  re-measured at pin 6.6.6, at 6.7.9 and at 6.7.18 (niyama 1.1.0, unchanged since 6.7.9) against
-  GNU grep 3.12, `kriya grep -c` returns 0 for `a\+b`, `a\?b`,
-  `a\|x`, `\w`, `\s` and `\bfoo` where GNU returns 1–4. `nl -b pBRE` REFUSES the same operators, so
-  one pattern is a loud exit 2 in one utility and a silent wrong count in another. ⭐ If kriya closes
-  it first by refusing in `grep` too, lift `src/cmd/nl.cyr:_nl_rx_unsupported` into a shared lib so
-  every utility reads one list — do NOT copy it. Closing it upstream deletes the guard instead.
-- ⛔ **niyama is LEFTMOST-FIRST, where POSIX and GNU are leftmost-LONGEST** — filed: [`2026-11-03-niyama-leftmost-first-not-posix-leftmost-longest.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-11-03-niyama-leftmost-first-not-posix-leftmost-longest.md). It is a Pike VM that
-  stops at the first alternative to match. Measured at 1.6.14: `grep -oE 'a|ab'` prints `a` where
-  GNU prints `ab`, and `grep -oE 'x*|b'` loses the `b` because the empty alternative wins first.
-  Line selection is right — `-x` and `-w` are built into the pattern (`_gr_compile`), which a Pike
-  VM honours on every alternative — so what is open is `-o`'s extent inside ONE pattern. BRE has no alternation, and there the gap needs contrived repetition
-  (`a*\(ab\)*`). `smoke-grep.sh` records the `-oE 'a|ab'` case as a gap, and it flips the day niyama
-  is leftmost-longest.
-- **niyama reads the POSIX-literal `*` wrongly and `\(^` as a literal** — filed: [`2026-11-03-niyama-bre-posix-literal-star-and-group-anchor.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-11-03-niyama-bre-posix-literal-star-and-group-anchor.md). `^*` came out "zero or more
-  anchors" (every line), and `\(*a\)` was refused. kriya works around it in
-  `icase_bre_literal_stars`, for `grep`, `nl -b p` and `find -regex`: escaping exactly
-  those stars, and hoisting a `^` that opens the leading groups. ⚠ A `^` opening a LATER group is
-  POSIX's "may be an anchor": GNU makes it one and niyama a literal, so `x\(^a\)` matches `x^a` here
-  and nothing under GNU. Closing that upstream deletes the workaround.
-- **BRE backreferences** (`\(a\)\1`) are POSIX-required; kriya refuses them loudly (`bad pattern`,
-  exit 2) where GNU matches. ⛔ **This roadmap said niyama ADR 0009 was "a v1 decision, not a permanent
-  one". It is permanent**: "bre — permanently out of scope for v1.0 *and* post-fold", and its first
-  reason is "No identified bre consumer with a hard backref need". kriya is that consumer and never
-  said so. Filed as a reconsideration request: [`2026-11-03-niyama-bre-backreferences-have-a-consumer.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-11-03-niyama-bre-backreferences-have-a-consumer.md). It also explains why the ADR's "migrate to pcre"
-  path does not fit a POSIX utility (leftmost-first, backtracking, BRE quirks). ⚠ kriya's [ADR 0005](../adr/0005-regex-engine-niyama.md) says backreferences
-  "are honored"; that is not true today. The loud refusal is the right failure until niyama lands
-  them.
+- ⛔ **`\<` and `\>` under `-E` are read as the characters `<` and `>`** — filed 2026-12-24:
+  [`2026-12-24-niyama-re2-word-anchors-read-as-literals.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-re2-word-anchors-read-as-literals.md).
+  `grep -E '\<foo\>'` and `find -regextype posix-extended` give a WRONG ANSWER, not an error, and always
+  have. Without `-E` both work. The fix is a flag beside `RE2_FLAG_LONGEST`. Backreferences under `-E`
+  (`(a)\1`), another GNU extension, are refused loudly.
+- **`[[=a=]]` and `[[.a.]]`** are refused by kriya (`src/lib/icase.cyr`) because niyama does not have
+  them. In niyama's 1.3.0 plan, item 3.
+- **A backslash inside a bracket is an escape in niyama and a literal in POSIX.** `[\]` is refused, and
+  `[\.]` does not match a backslash. In niyama's 1.3.0 plan, item 2. (`src/lib/icase.cyr` rewrites it
+  under `-i`, and only there.)
+- **A backreference search can run out of steps** — filed 2026-12-24:
+  [`2026-12-24-niyama-bre-budget-charges-compares-not-made.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-bre-budget-charges-compares-not-made.md).
+  kriya says so and exits non-zero; the filing is about how soon. `\(.\{20,\}\)\1` over one 3,000-byte
+  line gives up in 0.3 s, where GNU answers.
 
-### Upstream chrono — local time
-
-**Filed 2026-11-03:** cyrius [`2026-11-03-chrono-has-no-local-time.md`](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-11-03-chrono-has-no-local-time.md).
-
-`date` local time, local time in `ls -l` and `stat`'s dates, and `touch -t`'s local-time input need
-tzfile parsing (`chrono_tz.cyr`). So do date strings (1.9.3): a string without a zone is read as
-UTC, and a leading `TZ="ZONE"` is refused. Both lift where `src/lib/datetime.cyr` asks for the
-local zone, as GNU's parser does ([ADR 0035](../adr/0035-date-strings-are-gnus-parse-datetime-ported-in-utc.md)). ⚠ What is gated is the VALUE — every kriya time is UTC — not the spelling:
-`ls -l` already prints POSIX's date form
-([ADR 0020](../adr/0020-ls-long-format-dates-are-posix.md)). ⚠ This is
-the **genuine** chrono gate — re-verified absent at pin 6.7.18 (its only change since 6.7.9 is a cx
-sleep) — and the trigger
-[ADR 0007](../adr/0007-date-utc-only-at-v0-7-0.md) already names.
-
-### Upstream cyrius — the four syscalls the stdlib does not wrap
-
-**Filed 2026-11-03:** cyrius [`2026-11-03-stdlib-has-no-sys-fchdir.md`](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-11-03-stdlib-has-no-sys-fchdir.md)
-(1.8.2) and [`2026-11-03-stdlib-has-no-symlinkat-readlinkat-getcwd-fchmodat2.md`](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-11-03-stdlib-has-no-symlinkat-readlinkat-getcwd-fchmodat2.md)
-(1.8.4).
-
-1.8.4 took kriya's numeric `syscall(N, …)` literals from 44 to four, and each of the four is a call the
-stdlib has no wrapper for. `fchdir` (`_k_fchdir`, x86 81) has an aarch64 workaround through
-`/proc/self/fd/N`, because no literal reaches the native call. `fchmodat2` (`k_fchmodat2`, 452 on every
-arch) has no wrapper. `symlinkat` and `readlinkat` (`fs_symlinkat` / `fs_readlinkat`, x86 266 / 267) have
-no wrapper either, and x86's table has no name for them. None misroutes: `kriya-syscalls.tcyr` pins each
-on x86-64 and aarch64. ⭐ When the wrappers land, the four literals go, and with them the last per-arch
-`#ifdef` in kriya's Linux syscall layer.
-
-Filed with them: [`2026-11-03-statfs-names-no-inode-or-fragment-fields.md`](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-11-03-statfs-names-no-inode-or-fragment-fields.md).
-Since 1.8.4 `df` reads its statfs buffer through the stdlib's `Statfs`, except for `f_files`, `f_ffree` and
-`f_frsize`, which `Statfs` does not name. Those three stay in df's `DfStatfs`, at Linux offsets, until it does.
+`scripts/difffuzz-grep.py` is the measure for all of it: random patterns against the local GNU `grep`, with
+each known difference counted under its name.
 
 ---
 
@@ -357,7 +337,7 @@ Since 1.8.4 `df` reads its statfs buffer through the stdlib's `Statfs`, except f
    `deps` or `build`** — those re-stamp the lock with the new pin but keep the old pin's rows for
    files they do not vendor, and `lib sync` then refuses those rows by name (`--relock` accepts the
    new snapshot explicitly). Since 6.6.17 `lib sync --full` re-locks every file it writes; check with
-   `cyrius deps --verify` (all entries, 113 at 6.7.18). ⚠ `deps` resolves without re-vendoring, and
+   `cyrius deps --verify` (all entries, 124 at 6.7.24). ⚠ `deps` resolves without re-vendoring, and
    the build then warns that bundled libs are behind the pin. ⚠ `cyrius build` re-copies the modules
    `[deps].stdlib` DECLARES on every build and never the rest, so the undeclared bundled libs drift
    silently without `--full`.
@@ -369,7 +349,8 @@ Since 1.8.4 `df` reads its statfs buffer through the stdlib's `Statfs`, except f
    runs. ⭐ Then the aarch64 build: `cyrius build --aarch64 src/main.cyr` and
    `tests/kriya-syscalls.tcyr` under `qemu-aarch64`, plus `ls` on a pty (`script -qec`). It is the
    only run where that test discriminates; on x86_64 it passes the old layer too.
-6. Full smoke suite, both lints, `vet`, fuzz under poison (since 6.6.18 it covers `alloc()` and an
+6. Full smoke suite, `scripts/difffuzz-grep.py` (the regex engine is a fold, and moves with the pin),
+   both lints, `vet`, fuzz under poison (since 6.6.18 it covers `alloc()` and an
    overwrite exits 86). ⚠ Compare the smoke total against the OLD binary in the same container, not
    against the last release's figure: the skip set moves with the environment.
 7. **Re-verify every gate in this file** (§ Gated, and each arc item citing upstream) — a pin bump
@@ -393,9 +374,9 @@ What still gates the arcs. Ship the enabler and everything under it becomes smal
 
 | Enabler | Home | Unblocks | Slot |
 |---|---|---|---|
-| niyama regex speed (quadratic search) | **upstream, filed** | `grep` on metacharacter patterns (~150× GNU) | 1.10.2, gated |
-| niyama GNU BRE operators, leftmost-longest, literal `*`, backreferences | **upstream, filed** | `grep`, `find -regex`, `nl -b p` | M11, gated |
-| chrono tzfile reader | **upstream, filed** | local time in `date`, `date -d` / `touch -d`, `ls -l`, `stat`, `touch -t` | gated |
+| `lib/chrono_tz.cyr` | **shipped upstream** (cyrius 6.7.23) | local time in `date`, `date -d` / `touch -d`, `ls -l`, `stat`, `touch -t` | 1.9.7 |
+| niyama word anchors in RE2, bracket backslash, `[=a=]` | **upstream, filed or planned** | `grep -E`, `find -regextype posix-extended` | M11, gated |
+| niyama lazy DFA | **upstream, planned** | `grep` regex speed | 1.10.2 |
 
 ---
 

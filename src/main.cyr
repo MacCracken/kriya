@@ -17,6 +17,7 @@ include "src/lib/str.cyr"
 include "src/lib/quote.cyr"
 include "src/lib/report.cyr"
 include "src/lib/icase.cyr"
+include "src/lib/bre.cyr"
 include "src/lib/fs.cyr"
 include "src/lib/walk.cyr"
 # ⚠ after fs.cyr: userdb reads `FsStat` offsets to size its file read.
@@ -277,14 +278,14 @@ fn print_write_error(name): i64 {
 
 fn main(): i64 {
     alloc_init();
-    # ⛔ A command line that cannot be read is refused, not run. On Linux the stdlib reads argv
-    # from `/proc/self/cmdline`; with no `/proc` (a chroot) or no free descriptor (`ulimit -n 3`)
-    # the open fails, and until 1.8.1 every utility then died of SIGSEGV on a null `argv(0)`.
-    # Since cyrius 6.7.12 `args_init` returns the negative errno. Exit 2, the code every POSIX
-    # utility reads as "an error occurred": 1 is an ANSWER for `grep`, `cmp` and `sort -c`.
+    # ⛔ A command line that cannot be read is refused, not run: `args_init` returns the negative
+    # errno. Until 1.8.1 every utility died of SIGSEGV on a null `argv(0)` with no `/proc` or no
+    # free descriptor. Since cyrius 6.7.21 (kriya 1.9.4) Linux reads argv from the initial stack, so
+    # neither matters and what is left is ENOMEM. Exit 2, the code every POSIX utility reads as "an
+    # error occurred": 1 is an ANSWER for `grep`, `cmp` and `sort -c`.
     var ar = args_init();
     if (ar < 0) {
-        k_write( 2, "kriya: error: cannot read the command line from /proc/self/cmdline: ", 68);
+        k_write( 2, "kriya: error: cannot read the command line: ", 44);
         if (errmsg_is_known(0 - ar) == 1) {
             var m = errmsg_for(0 - ar);
             k_write( 2, m, strlen(m));
@@ -295,7 +296,10 @@ fn main(): i64 {
         return EXIT_USAGE;
     }
 
+    # An `execve` with an empty argv (Linux before 5.18 allows it) leaves no argv[0] to name a
+    # utility: `argv(0)` is a null pointer since cyrius 6.7.19. That is the bare dispatcher.
     var arg0 = argv(0);
+    if (arg0 == 0) { arg0 = "kriya"; }
     var name = path_basename_ptr(arg0);
     var start: i64 = 1;
 

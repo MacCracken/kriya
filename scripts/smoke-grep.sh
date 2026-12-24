@@ -283,6 +283,11 @@ f.close()' bigmem 2>/dev/null || true
         rc=0
         ( ulimit -v 1048576 2>/dev/null; timeout 120 "$BIN" grep -c 'line 000005' bigmem >/dev/null 2>&1 ) || rc=$?
         expect_eq "M17h: literal scan under a 1GiB cap" "0" "$rc"
+        # A regex over the same input. Quadratic per line until cyrius 6.7.24's niyama; the
+        # time limit is what a return to that would hit.
+        rc=0
+        ( ulimit -v 1048576 2>/dev/null; timeout 20 "$BIN" grep -c 'line.*000005' bigmem >/dev/null 2>&1 ) || rc=$?
+        expect_eq "1.9.4: regex scan under a 1GiB cap" "0" "$rc"
         rm -f bigmem
     fi
 fi
@@ -627,7 +632,7 @@ g14 "-rc one file"                        -rc hit t/a
 g14 "-r two files"                        -r hit t/a t/keep/d
 g14 "-rH one file"                        -rH hit t/a
 
-# ⛔ -x AND -w HOLD FOR EVERY ALTERNATIVE. niyama is leftmost-first, and the
+# ⛔ -x AND -w HOLD FOR EVERY ALTERNATIVE. niyama was leftmost-first until 1.9.4, and the
 # check ran on the one alternative it tried: `-xE 'a|ab'` rejected the line
 # `ab` and `-wE 'a|ab'` selected nothing — silently.
 printf 'ab\nab cd\nabc\nx ab y\n' > g14/xw
@@ -652,19 +657,22 @@ g14 "-o -e 'x*' -e a"                     -o -e 'x*' -e a o
 g14 "-o -e a -e ab"                       -o -e a -e ab xw
 g14 "-o -e b -e abc"                      -o -e b -e abc xw
 g14 "-oF -e a -e ab"                      -oF -e a -e ab xw
-# ⚠ RECORDED, NOT FIXED: inside ONE pattern the extent is still niyama's first
-# alternative. Line selection no longer depends on it; `-o`'s text does.
-# Roadmap M11 — the day this flips, niyama is leftmost-longest and it goes.
-expect_eq "1.6.14: recorded gap: GNU -oE 'a|ab' prints ab" "ab" \
-  "$(cd g14 && LC_ALL=C grep -oE 'a|ab' xw | head -1)"
-expect_eq "1.6.14: ...and kriya prints a" "a" \
-  "$(cd g14 && "$BIN" grep -oE 'a|ab' xw < /dev/null | head -1)"
+# Inside ONE pattern too, since 1.9.4: the longest match, not the first alternative.
+g14 "-oE 'a|ab'"                          -oE 'a|ab' xw
+g14 "-o 'a\\|ab'"                         -o 'a\|ab' xw
+g14 "-oE '(a|ab)(c|bcd)?'"                -oE '(a|ab)(c|bcd)?' xw
 
 # ⛔ A POSIX-LITERAL `*` IN A BRE: after a leading `^`, and first in a group.
 printf '*a\nb*c\nxa\n**\n^*a\n' > g14/st
 for _pat in '^*' '^*a' '\(*a\)' '\(^*a\)' '\(\(^*a\)\)' 'b\(*c\)' '^\(*a\)' '*' '**' '[*]a'; do
     g14 "BRE '$_pat'"                     "$_pat" st
 done
+# ⛔ 1.9.4: a caret in ONE branch of a group anchors that branch alone, and `^` past the
+# first is a character under -x as well.
+printf 'a\nxa\nb\nxb\n^a\n' > g14/br
+g14 "'\\(^a\\|b\\)'"                      '\(^a\|b\)' br
+g14 "-x '\\(^a\\|b\\)'"                   -x '\(^a\|b\)' br
+g14 "-x '^^a'"                            -x '^^a' br
 expect_eq "1.6.14: nl -b 'p^*' numbers only the * line" \
   "$(cd g14 && nl -b 'p^*' st)" "$(cd g14 && "$BIN" nl -b 'p^*' st)"
 mkdir -p g14/fr && : > 'g14/fr/*a' && : > g14/fr/xa
@@ -760,6 +768,44 @@ if [ "$(id -u)" != 0 ]; then
         "$(LC_ALL=C "$BIN" grep -r hit rcw 2>&1 >/dev/null | wc -l)"
     chmod 755 rcw/sub
 fi
+
+# --- 1.9.4: the regex engines are GNU's in what they match -------------------
+# niyama 1.2 gave BRE the GNU operators, backreferences and the longest match. Every one of
+# these was refused or answered differently before.
+mkdir -p g19
+printf '%s\n' 'aab' 'ab ab' 'foo' 'xfoo' 'foo_bar foo' 'a-b' 'a' '- -' 'abba' 'ABBA' 'aa' 'a+b' \
+    'word wordy' 'b a-b' '' > g19/l
+g19() {   # g19 <grep args...> — stdout and the exit status, both GNU's
+    _grc=0; _g=$(cd g19 && LC_ALL=C grep "$@" l 2>/dev/null) || _grc=$?
+    _krc=0; _k=$(cd g19 && LC_ALL=C "$BIN" grep "$@" l 2>/dev/null) || _krc=$?
+    expect_eq "1.9.4: $*" "$_grc|$_g" "$_krc|$_k"
+}
+for _p in 'a\+b' 'a\?b' 'foo\|abba' '\bfoo\b' 'foo\B' '^\w*$' '\W' '\s' '^\S*$' '[\+]' 'a\{2\}' \
+    '\(.\)\1' '\(ab\) \1' '^\(.\)\(.\)\2\1$' '\(a\|b\)\1' 'a\|a-b' '\(a*\)*b'; do
+    g19 "$_p"; g19 -x "$_p"; g19 -w "$_p"; g19 -i "$_p"; g19 -c -v "$_p"
+done
+for _p in 'a\+' 'a\|a-b' '\<.' '.*b' 'fo*' '\(.\)\1'; do g19 -o "$_p"; done
+for _p in 'a|a-b' 'foo|foo_bar' '(a|ab)(b|ba)?' 'a|ab|abba' 'word|wordy' '.'; do
+    g19 -oE "$_p"; g19 -owE "$_p"; g19 -xE "$_p"; g19 -wE "$_p"
+done
+g19 -ow '.'                       # a word may open the line, close it, or both
+g19 '\(a'                         # refused by both
+g19 '\1'
+# ⛔ GIVING UP IS EXIT 2 AND A MESSAGE, never "no match" — and the other files are searched.
+{ printf 'ab\n'; printf '%20000s\n' '' | tr ' ' a; } > g19/hard
+echo aba1 > g19/easy
+rc=0; out=$(cd g19 && "$BIN" grep '\(a*\)b\1[c1]' hard easy 2>err) || rc=$?
+expect_eq '1.9.4: gives up: exit 2'       2 "$rc"
+expect_eq '1.9.4: gives up: the rest is still searched' 'easy:aba1' "$out"
+expect_eq '1.9.4: gives up: named once'   1 "$(grep -c 'hard: .*too many steps' g19/err || true)"
+# ⛔ Nor is it "does not match": -v prints the other line only, and -L cannot vouch for the file.
+rc=0; out=$(cd g19 && "$BIN" grep -v '\(a*\)b\1[c1]' hard 2>/dev/null) || rc=$?
+expect_eq '1.9.4: gives up: -v leaves the line out' '2|ab' "$rc|$out"
+rc=0; out=$(cd g19 && "$BIN" grep -L '\(a*\)b\1[c1]' hard easy 2>/dev/null) || rc=$?
+expect_eq '1.9.4: gives up: -L does not list it' '2|' "$rc|$out"
+# A second pattern that matches settles the line, and no error is left over.
+rc=0; out=$(cd g19 && "$BIN" grep -c -e '\(a*\)b\1[c1]' -e '^aa' hard easy 2>&1) || rc=$?
+expect_eq '1.9.4: gives up: another pattern settles it' '0|hard:1 easy:1' "$rc|$(echo $out)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

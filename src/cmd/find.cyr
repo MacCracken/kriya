@@ -141,6 +141,7 @@ var _f_path_env  = 0;   # cached PATH (heap-copied at startup, stable across exe
 
 # Walk state.
 var _f_any_failed = 0;
+var _f_undecided  = 0;    # -regex gave up on the entry being evaluated: nothing acts on it
 
 # Symlink follow mode: 0=P (default), 1=L (follow everywhere), 2=H (the starting
 # points only).
@@ -294,14 +295,14 @@ fn _f_regex_compile(pat, fold): i64 {
             var buf = alloc(strlen(pat) + 8);
             memcpy(buf, "(?i)", 4);
             memcpy(buf + 4, pat, strlen(pat) + 1);
-            return niyama_re2_compile(buf);
+            return niyama_re2_compile_opts(buf, RE2_FLAG_LONGEST);
         }
-        return niyama_re2_compile(pat);
+        # ⛔ LONGEST, because the match must reach the END of the path: leftmost-first
+        # took `a` of `./(a|ab)` on `./ab`, saw it stop short, and dropped a path GNU
+        # finds (1.9.4). niyama's BRE is leftmost-longest by itself.
+        return niyama_re2_compile_opts(pat, RE2_FLAG_LONGEST);
     }
-    # ⛔ The POSIX-literal `*` positions niyama gets wrong (1.6.14): `fr/\(*a\)`
-    # was refused where GNU matches `fr/*a`. See `icase_bre_literal_stars`.
-    var sl: i64 = 0;
-    return niyama_bre_compile(icase_bre_literal_stars(pat, strlen(pat), &sl));
+    return niyama_bre_compile(pat);
 }
 
 # --- fnmatch-style glob -----------------------------------------------
@@ -1675,6 +1676,9 @@ fn _f_needs_stat(k): i64 {
 fn _f_eval_leaf(n, ctx): i64 {
     var k = load64(n);
     if (k == F_N_TRUE) { return 1; }
+    # ⛔ NOTHING ACTS ON AN ENTRY WHOSE -regex GAVE UP (1.9.4). "No answer" read as "no match"
+    # is true under `!`, and `! -regex '…' -delete` would remove a file nobody had tested.
+    if (_f_undecided == 1) { return 0; }
     # ⛔ AN ENTRY THAT COULD NOT BE STAT'D IS STILL EVALUATED, below a starting
     # point: its name is known, its metadata is not. A test that needs the stat is
     # FALSE — silently, since the walk already reported the failure — and one that
@@ -1715,7 +1719,15 @@ fn _f_eval_leaf(n, ctx): i64 {
             if (niyama_re2_group_end(nfa, 0) != slen) { return 0; }
             return 1;
         }
-        var bp = niyama_bre_search_at(nfa, subj, slen, 0);
+        var bp = kriya_bre_search(nfa, subj, slen, 0);
+        if (kriya_bre_gave_up() == 1) {
+            report_note("find", path, kriya_bre_gave_up_msg());
+            _f_any_failed = 1;
+            _f_undecided = 1;
+            # A -prune this entry never reached may have been meant for it: stay out.
+            if (_f_has_prune == 1) { _f_prune_hit = 1; }
+            return 0;
+        }
         if (bp != 0) { return 0; }
         if (niyama_bre_group_end(nfa, 0) != slen) { return 0; }
         return 1;
@@ -1873,6 +1885,7 @@ fn _f_name_of(path): i64 {
 fn _f_visit(ctx, depth): i64 {
     _f_prune_hit = 0;
     if (depth < _f_mindepth) { return 0; }
+    _f_undecided = 0;
     _f_eval(_f_ast, ctx);
     return 0;
 }

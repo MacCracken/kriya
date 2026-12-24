@@ -30,6 +30,10 @@ BRE is different. POSIX *defines* the same positions there: a `*` first in the p
 a `\(` group (after an initial `^`), is a literal. kriya honours that since 1.6.14; see
 `icase_bre_literal_stars`.
 
+> **2026-12-24 (1.9.4).** niyama reads those positions itself now, and the kriya function is gone. A
+> stacked repetition in a BRE (`a**`), which POSIX does define there, is accepted too, as GNU has it. The
+> decision below is about `-E`, and is unchanged.
+
 ## Decision
 
 **kriya keeps refusing, and names the rule.** `grep -E` exits 2 on a repetition operator with

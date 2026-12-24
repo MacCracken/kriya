@@ -295,51 +295,19 @@ fn _cut_emit_byte(b): i64 {
 # put `b` there instead.
 #
 # ⚠ An INVALID byte counts as one character and is passed through UNCHANGED.
-# GNU does this (`cut -c2` on `a\xFFbc` emits the raw 0xFF), and the stdlib
-# decoder agrees by consuming one byte on a bad sequence. ⛔ The original bytes
+# GNU does this (`cut -c2` on `a\xFFbc` emits the raw 0xFF). ⛔ The original bytes
 # are emitted, never the decoder's U+FFFD substitute — `cut` selects text, it
 # does not repair it.
-# Decode one character, REJECTING sequences that are structurally well-formed
-# but not valid UTF-8. Returns bytes consumed; a rejected sequence consumes 1.
+# The bytes the character at `line + off` takes: 1 to 4, and 1 for a byte that is not
+# part of a valid one. The code point goes to `cp_out`.
 #
-# ⛔ `_uc_decode_utf8` VALIDATES CONTINUATION-BYTE SHAPE ONLY. It never range-
-# checks the codepoint it produces, so it accepts three families GNU rejects:
-#   * OVERLONG forms — `C0 80` (a two-byte NUL), `E0 80 xx`, `F0 80 xx xx`
-#   * UTF-16 SURROGATES — `ED A0 80` decodes to U+D800
-#   * OUT OF RANGE — `F4 90 80 80` decodes above U+10FFFF
-# Measured against GNU: `cut -c2` on `x\xC0\x80y` emits `c0` there and `c0 80`
-# here, because kriya counted the pair as ONE character. A differential fuzz put
-# it at 24 divergences in 4123 comparisons — every one malformed, none on valid
-# UTF-8.
-#
-# ⚠ The fix lives HERE, not in the stdlib: `lib/unicode/_decode.cyr` is upstream
-# Cyrius. Its contract ("skip the bad byte") is honoured by treating a rejected
-# sequence as one byte, which is exactly what GNU's mbrtowc does.
+# ⛔ GNU's mbrtowc COUNTS EACH BAD BYTE BY ITSELF. The stdlib's strict decoder (cyrius
+# 6.7.23) refuses what GNU refuses — overlong forms, surrogates, values past U+10FFFF —
+# but answers a character cut short as ONE sequence of up to three bytes, 0 - n. Taking
+# that n made `cut -c2` on `x\xE3\x81y` print both bytes where GNU prints the first.
 fn _cut_decode_char(line, off, len, cp_out): i64 {
-    var n = _uc_decode_utf8(line, off, len, cp_out);
+    var n = unicode_decode_utf8(line, off, len, cp_out);
     if (n < 1) { return 1; }
-    if (n == 1) { return 1; }
-    var cp = load64(cp_out);
-    # Shortest-form check: a sequence of length n must encode at least this.
-    var min: i64 = 0;
-    if (n == 2) { min = 128; }
-    elif (n == 3) { min = 2048; }
-    else { min = 65536; }
-    if (cp < min) {
-        store64(cp_out, load8(line + off));
-        return 1;
-    }
-    # UTF-16 surrogate half — never valid in UTF-8.
-    if (cp >= 55296) {
-        if (cp <= 57343) {
-            store64(cp_out, load8(line + off));
-            return 1;
-        }
-    }
-    if (cp > 1114111) {
-        store64(cp_out, load8(line + off));
-        return 1;
-    }
     return n;
 }
 

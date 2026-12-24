@@ -471,6 +471,19 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
 
 ### A comment is a claim, and claims expire
 
+- ⛔ *A workaround for an upstream gap is a claim too, and the day upstream closes the gap it can become
+  the bug.* kriya rewrote BRE patterns because niyama read `^*` wrongly and `\(^` as a literal: it escaped
+  the star, and hoisted a caret out of the leading group. At cyrius 6.7.24 niyama reads both as POSIX does,
+  and has alternation. The rewrite then turned `\(^a\|b\)` into `^\(a\|b\)`, and `grep` lost the line `xb` in
+  silence; a second one, for `-x`, lost `^^a`. ⛔ **No test failed.** Every case that covered the rewrite was
+  written against the old engine, where it was right. A differential run against GNU found both.
+  **At a pin bump, delete each workaround for a gap the bump closes, and then test. "Still passes with the
+  workaround in" is not evidence.** `/usr/bin/grep -rn 'niyama\|upstream\|filed' src` lists the candidates.
+- ⛔ *"No answer" is not "no", and `!` is where the difference bites.* A backreference search can run out of
+  steps. The first cut reported it, exited non-zero, and still returned *no match* to its caller, so `grep -v`
+  printed the line and `find ! -regex P -delete` deleted a file it had not managed to test (1.9.4, found
+  by re-reading the diff before release). Ask of every new failure path what its caller does with the value
+  under a negation.
 - ⛔ *A comment can be confidently wrong for years.* `touch -c`'s said "POSIX says it's still an
   error (exit 1), GNU agrees"; POSIX says *"Do not write any diagnostic messages concerning this
   condition"* and GNU exits 0 in silence. The smoke suite asserted the wrong answer beside it.
@@ -677,7 +690,7 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
   `ls.cyr` with `_ls_out(` also rewrote `_ls_out`'s body into a call to itself, and every `ls` hung.
   Exclude the wrapper from the substitution, then read the wrapper.
 - ⛔ **A stdlib accessor's cost is part of its contract, and `argv(i)` is O(argv bytes) on Linux.**
-  It walks `/proc/self/cmdline` from its first byte to the i-th NUL on every call. kriya built its
+  (Still, at 6.7.24: only where the bytes come from has moved, to the initial stack.) It walks `/proc/self/cmdline` from its first byte to the i-th NUL on every call. kriya built its
   argument table with one call per argument, so EVERY utility was quadratic in its argument count:
   `rm -f` over 20,000 names took 1.45 s against GNU's 73 ms, and `echo`, which then indexed that way
   again, 2.8 s. Found at 1.6.17 only because a rewrite of `printf` that switched to `argv(i)` came
@@ -981,7 +994,7 @@ pin move is exactly when a latent instance stops being latent.
 **M15a — A function-local `var X[N]` is N BYTES. At module scope it is N×8.**
 The single most expensive rule in this list. Re-measured at pin 6.5.35 with a two-local probe:
 `|&b - &a|` = **8 / 32 / 144** for `var x[4]` / `var x[32]` / `var x[144]` — and again at **6.6.6**
-(1.6.11) and **6.6.20** (1.7.4), unchanged.
+(1.6.11), **6.6.20** (1.7.4) and **6.7.24** (1.9.4), unchanged.
 - *Detection*: for every `var X[N]` in `src/`, take the maximum byte offset actually accessed
   (`store8`/`store16`/`store64`/`load*`/`memcpy`/a syscall buffer arg) and require it `< N`. Sizes are
   a strong smell on their own: a buffer holding k 64-bit fields must be `[k*8]`, and every `struct stat`
@@ -1067,6 +1080,10 @@ Standing, low-drama: no negative literals (write `(0 - N)`), no mixed `&&`/`||` 
 initialized-globals slots.
 
 **M15h — `>>` is an ARITHMETIC shift, so one multiply into the sign bit poisons every mask below it.**
+⚠ **Measured at 1.9.4: `>>` is LOGICAL**, at 6.7.24 and at 6.7.18 alike (`(0 - 8) >> 1` is positive), and `>>>`
+is the arithmetic one. The rule below stays, because masking after the shift is right under either reading;
+what a negative operand now gives is a large positive number, not a negative one. ⛔ Nobody had probed the
+premise since v1.6.0. A probe of it belongs beside M15a's.
 Opened at v1.6.0, writing the `(st_dev, st_ino)` hash. The shape is `h = a * K; idx = (h >> S) & MASK`
 — which reads as "take some middle bits" and, the moment `a * K` overflows into bit 63, produces a
 NEGATIVE `h` whose masked index addresses off the FRONT of the array rather than into it.
@@ -1101,5 +1118,5 @@ can end up running kriya's code, or reading kriya's initializer for a variable t
   a twenty-line probe said otherwise. Renamed to `_kriya_env_*`.
 - *Status at 1.6.11*: 0 names over a 39-file closure; the scan reports exactly the two above when
   run against the 1.6.10 `env.cyr`. *At 1.8.0* (pin 6.7.9): 0 names over a 40-file closure, `const`
-  included.
+  included. *At 1.9.4* (pin 6.7.24): 0 names over a 46-file closure.
 

@@ -28,6 +28,7 @@ include "src/lib/quote.cyr"
 # `grep.cyr` and `find.cyr` are its live callers but neither is in this subset,
 # so a missing include would stay green until one of them arrived.
 include "src/lib/icase.cyr"
+include "src/lib/bre.cyr"
 include "src/lib/fs.cyr"
 # ⚠ M15e. `src/lib/userdb.cyr` is exercised below and reads `FsStat` offsets,
 # so it must come AFTER fs.cyr — the same ordering `src/main.cyr` uses.
@@ -301,12 +302,13 @@ fn _t_cut(s, fields): i64 {
     return vec_len(v);
 }
 
-# 1 when `icase_bre_literal_stars` turns `pat` into exactly `want`.
-fn _t_star(pat, want): i64 {
-    var n: i64 = 0;
-    var out = icase_bre_literal_stars(pat, strlen(pat), &n);
-    if (n != strlen(want)) { return 0; }
-    return streq(out, want);
+# Where the BRE `pat` matches in `text`, as start * 100 + end, or -1 for no match and
+# -2 for a pattern that does not compile.
+fn _t_bre(pat, text): i64 {
+    var nfa = niyama_bre_compile(pat);
+    if (nfa == 0) { return 0 - 2; }
+    if (kriya_bre_search(nfa, text, strlen(text), 0) < 0) { return 0 - 1; }
+    return niyama_bre_group_start(nfa, 0) * 100 + niyama_bre_group_end(nfa, 0);
 }
 
 # The same, through the section-header rules.
@@ -798,28 +800,6 @@ fn main() {
     assert_eq(_echo_is_cluster("--"),   0, "-- is an operand, not a terminator");
     assert_eq(_echo_is_cluster("hi"),   0, "a plain word is an operand");
 
-    # ⛔ niyama compiles these clean and then matches NOTHING (roadmap M11), so
-    # `nl -b p` must refuse them rather than number the wrong lines.
-    test_group("nl -b pBRE — GNU-only operators are refused");
-    assert_eq(_nl_rx_unsupported("a\\+b"),     43,  "\\+ is caught");
-    assert_eq(_nl_rx_unsupported("a\\?b"),     63,  "\\? is caught");
-    assert_eq(_nl_rx_unsupported("foo\\|bar"), 124, "\\| is caught");
-    assert_eq(_nl_rx_unsupported("\\bfoo"),    98,  "\\b is caught");
-    assert_eq(_nl_rx_unsupported("\\wx"),      119, "\\w is caught");
-    assert_eq(_nl_rx_unsupported("\\sx"),      115, "\\s is caught");
-    # ⚠ These niyama DOES implement — refusing them would be a false alarm.
-    assert_eq(_nl_rx_unsupported("\\<foo"),    0, "\\< is supported");
-    assert_eq(_nl_rx_unsupported("foo\\>"),    0, "\\> is supported");
-    assert_eq(_nl_rx_unsupported("a\\{1,2\\}"), 0, "\\{n,m\\} is supported");
-    assert_eq(_nl_rx_unsupported("\\(foo\\)"),  0, "\\(...\\) is supported");
-    assert_eq(_nl_rx_unsupported("^a.*z$"),   0, "plain BRE is supported");
-    # ⚠ Inside a bracket expression `\` is a literal, so `[\+]` is not the
-    # operator and must not be refused.
-    assert_eq(_nl_rx_unsupported("[\\+]"),     0, "[\\+] is a bracket literal");
-    assert_eq(_nl_rx_unsupported("[]+]"),     0, "[]+] closes on the second ]");
-    assert_eq(_nl_rx_unsupported("[^\\|]"),    0, "[^\\|] is negated-bracket data");
-    assert_eq(_nl_rx_unsupported("\\\\+"),      0, "\\\\+ is an escaped backslash");
-
     test_group("nl section classification");
     var nst = alloc(NL_STATE_SIZE);
     store64(nst + NL_S_DELIM, "\\:");
@@ -918,7 +898,7 @@ fn main() {
 
     # ⛔ niyama implements neither, and its failure mode is SILENT — `[[=a=]]`
     # matched nothing where GNU matches. Refusing loudly beats numbering the
-    # wrong lines, the same call `nl -b pBRE` makes (roadmap M11).
+    # wrong lines (roadmap M11).
     test_group("icase — [=c=] and [.c.] are refused, not silently empty");
     store64(ie, ICASE_OK);
     assert_eq(_t_rw("[[=a=]]", ICASE_MODE_FOLD, ie), 0, "[=a=] is refused");
@@ -1504,25 +1484,42 @@ fn main() {
     assert_eq(kriya_token_is_dashdigit("-i3"), 0, "a letter first");
     assert_eq(kriya_token_is_dashdigit(0), 0, "a null token");
 
-    test_group("icase_bre_literal_stars — POSIX's literal * positions");
-    # ⛔ The rewrite behind grep, nl -b p and find -regex (1.6.14): exactly the
-    # positions POSIX makes literal, nothing else.
-    assert_eq(_t_star("^*", "^\\*"), 1, "^* — after the leading anchor");
-    assert_eq(_t_star("*a", "\\*a"), 1, "*a — first in the pattern");
-    assert_eq(_t_star("\\(*a\\)", "\\(\\*a\\)"), 1, "\\(*a\\) — first in a group");
-    assert_eq(_t_star("\\(^*a\\)", "^\\(\\*a\\)"), 1, "a caret opening the leading group is hoisted");
-    assert_eq(_t_star("\\(\\(^*a\\)\\)", "^\\(\\(\\*a\\)\\)"), 1, "...past every leading group");
-    assert_eq(_t_star("x\\(^a\\)", "x\\(^a\\)"), 1, "a caret in a LATER group is left alone");
-    assert_eq(_t_star("x\\(^*a\\)", "x\\(^*a\\)"), 1, "...and a star after it repeats it");
-    assert_eq(_t_star("a*", "a*"), 1, "a star after an atom repeats it");
-    assert_eq(_t_star("^\\(*a\\)", "^\\(\\*a\\)"), 1, "^\\(*a\\)");
-    assert_eq(_t_star("[*]a", "[*]a"), 1, "a bracket is copied whole");
-    assert_eq(_t_star("[]*]", "[]*]"), 1, "...with ] first");
-    assert_eq(_t_star("[[:alpha:]*]", "[[:alpha:]*]"), 1, "...and a class inside");
-    assert_eq(_t_star("\\*", "\\*"), 1, "an escaped star stays one");
-    assert_eq(_t_star("a\\(b*\\)", "a\\(b*\\)"), 1, "a star after an atom inside a group");
-    assert_eq(_t_star("^", "^"), 1, "a lone caret");
-    assert_eq(_t_star("", ""), 1, "the empty pattern");
+    test_group("BRE — what grep, nl -b p and find -regex now leave to niyama");
+    # ⛔ Until 1.9.4 kriya rewrote or refused each of these, because niyama got them
+    # wrong. The rewrites are gone, so a niyama that regressed would be wrong here first.
+    # A `*` with nothing before it is literal.
+    assert_eq(_t_bre("^*", "x*"), 0 - 1, "^* does not match x*");
+    assert_eq(_t_bre("^*a", "*ab"), 2, "^*a is a literal star");
+    assert_eq(_t_bre("*a", "x*a"), 103, "*a");
+    assert_eq(_t_bre("\\(*a\\)", "x*a"), 103, "\\(*a\\)");
+    assert_eq(_t_bre("\\(^*a\\)", "*a"), 2, "\\(^*a\\)");
+    # ⛔ The one the old rewrite broke at the new pin: it moved the caret out of the group.
+    assert_eq(_t_bre("\\(^a\\|b\\)", "xb"), 102, "\\(^a\\|b\\) — the caret is one branch's");
+    # GNU's operators.
+    assert_eq(_t_bre("a\\+b", "xaab"), 104, "\\+");
+    assert_eq(_t_bre("a\\?b", "xab"), 103, "\\?");
+    assert_eq(_t_bre("foo\\|bar", "a bar"), 205, "\\|");
+    assert_eq(_t_bre("\\bfoo", "xfoo foo"), 508, "\\b");
+    assert_eq(_t_bre("\\wx", " ax"), 103, "\\w");
+    assert_eq(_t_bre("[\\+]", "a+"), 102, "[\\+] is a bracket, not the operator");
+    # Leftmost-LONGEST, and backreferences.
+    assert_eq(_t_bre("a\\|ab", "ab"), 2, "the longest alternative, not the first");
+    assert_eq(_t_bre("\\(.\\)\\1", "abba"), 103, "\\1");
+    assert_eq(_t_bre("\\1", "a"), 0 - 2, "\\1 with no group is refused");
+
+    test_group("kriya_bre_search — giving up is not the same as no match");
+    var bgn = 4000;
+    var bgs = alloc(bgn + 1);
+    memset(bgs, 97, bgn);
+    store8(bgs + bgn, 0);
+    kriya_bre_gave_up();
+    assert_eq(_t_bre("\\(.\\)x\\1", bgs), 0 - 1, "no match, inside the budget");
+    assert_eq(kriya_bre_gave_up(), 0, "...and nothing was given up");
+    niyama_bre_set_step_limit(1000);
+    assert_eq(_t_bre("\\(a*\\)b\\1c", bgs), 0 - 1, "past the budget the search has no answer");
+    assert_eq(kriya_bre_gave_up(), 1, "...and says so");
+    assert_eq(kriya_bre_gave_up(), 0, "...once");
+    niyama_bre_set_step_limit(KRIYA_BRE_STEPS);
 
     test_group("fs_is_dev — character and block, nothing else");
     var dsb[144];
@@ -1717,7 +1714,7 @@ fn main() {
     assert_eq(_t_perm(",u+w", 0), 0 - 1, "a leading comma");
     assert_eq(_t_perm("u+w,,g+w", 0), 0 - 1, "an empty clause");
     # The umask filters only a clause that named no class — the rule `mkdir -m`
-    # needs (roadmap 1.9.5). ⚠ This is `mode_adjust` alone: `mkdir -m +t` ends at
+    # needs (roadmap 1.9.6). ⚠ This is `mode_adjust` alone: `mkdir -m +t` ends at
     # 1755 under umask 022 because mkdir(2) applies the umask AFTER, to 01777.
     assert_eq(kmode_adjust(0, 0, 0o022, kmode_compile("+w")), 0o200, "umask filters a bare +w");
     assert_eq(kmode_adjust(0, 0, 0o022, kmode_compile("a+w")), 0o222, "...not a+w");

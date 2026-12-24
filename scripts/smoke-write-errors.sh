@@ -180,34 +180,42 @@ else
     echo "skip: parent ignores SIGPIPE (GNU yes exited $gnu_rc) — signal-death path not exercised"
 fi
 
-# --- an unreadable command line (1.8.1) ----------------------------------
-# Same family: an environment failure must be named, never turned into something worse. On
-# Linux the stdlib reads argv from /proc/self/cmdline, so with no free descriptor the open
-# fails (EMFILE), and until 1.8.1 every utility died of SIGSEGV (139) on a null argv(0). It
-# now says so and exits 2. ⚠ `ulimit -n 3` leaves exactly 0, 1 and 2 open: the dispatcher's
-# open is the first one to fail, and its diagnostic still reaches fd 2.
+# --- no descriptor to spare (1.8.1, 1.9.4) --------------------------------
+# Same family: an environment failure must be named, never turned into something worse.
+# Until 1.9.4 the stdlib read argv from /proc/self/cmdline, so with no free descriptor no
+# utility knew its own arguments: SIGSEGV (139) before 1.8.1, a refusal after it. argv now
+# comes from the initial stack and costs no descriptor. ⚠ `ulimit -n 3` leaves exactly 0, 1
+# and 2 open. `rm FILE` needs no more than that and must do its work, as GNU's does; `ls`
+# needs one for the directory and must say it cannot have it.
 mkdir -p "$WORK/argv"
 : > "$WORK/argv/keep"
+: > "$WORK/argv/gone"
 ln -s "$BIN" "$WORK/argv/rm"
 if ! sh -c 'ulimit -n 3' 2>/dev/null; then
-    echo "skip: cannot lower the descriptor limit -- the unreadable-argv path is not exercised"
+    echo "skip: cannot lower the descriptor limit -- the no-descriptor path is not exercised"
 else
     rc=0
     err=$(sh -c 'ulimit -n 3; exec "$1" ls "$2"' sh "$BIN" "$WORK/argv" 2>&1) || rc=$?
-    expect_eq "unreadable argv: kriya ls exits 2, not SIGSEGV" "2" "$rc"
-    case "$err" in
-        *"cannot read the command line"*) PASS=$((PASS + 1)) ;;
-        *) FAIL=$((FAIL + 1)); printf "FAIL unreadable argv: no diagnostic: %s\n" "$err" >&2 ;;
+    case "$rc" in
+        1|2) PASS=$((PASS + 1)) ;;
+        *) FAIL=$((FAIL + 1)); printf "FAIL no descriptor: ls exited %s\n" "$rc" >&2 ;;
     esac
     case "$err" in
-        *keep*) FAIL=$((FAIL + 1)); printf "FAIL unreadable argv: ls listed with no argv\n" >&2 ;;
+        *"$WORK/argv"*[Tt]"oo many open files"*) PASS=$((PASS + 1)) ;;
+        *) FAIL=$((FAIL + 1)); printf "FAIL no descriptor: ls does not name it: %s\n" "$err" >&2 ;;
+    esac
+    case "$err" in
+        *keep*) FAIL=$((FAIL + 1)); printf "FAIL no descriptor: ls listed anyway\n" >&2 ;;
         *) PASS=$((PASS + 1)) ;;
     esac
     rc=0
-    sh -c 'ulimit -n 3; exec "$1" "$2"' sh "$WORK/argv/rm" "$WORK/argv/keep" 2>/dev/null || rc=$?
-    expect_eq "unreadable argv: a symlinked rm exits 2" "2" "$rc"
+    sh -c 'ulimit -n 3; exec "$1" "$2"' sh "$WORK/argv/rm" "$WORK/argv/gone" 2>/dev/null || rc=$?
+    expect_eq "no descriptor: a symlinked rm exits 0" "0" "$rc"
+    if [ -e "$WORK/argv/gone" ]; then
+        FAIL=$((FAIL + 1)); printf "FAIL no descriptor: rm left its operand\n" >&2
+    else PASS=$((PASS + 1)); fi
     if [ -e "$WORK/argv/keep" ]; then PASS=$((PASS + 1)); else
-        FAIL=$((FAIL + 1)); printf "FAIL unreadable argv: rm acted with no argv\n" >&2; fi
+        FAIL=$((FAIL + 1)); printf "FAIL no descriptor: rm took a file it was not given\n" >&2; fi
 fi
 
 # --- summary ---

@@ -137,6 +137,28 @@ Two things follow, and both are deliberate:
 that `find .` produces. niyama's search is unanchored, so the match is required to start at 0 and end
 at the subject length explicitly.
 
+## Amendment — 2026-12-24 (kriya 1.9.4): backreferences, and what bounds them
+
+cyrius 6.7.24 folds niyama 1.2.3. Its BRE engine takes the GNU operators and backreferences, and is
+leftmost-longest; its RE2 engine is leftmost-longest under `RE2_FLAG_LONGEST`, which kriya now
+passes. Rule 4 ("Backreferences ARE POSIX BRE; they're honored") was not true until this release: a
+pattern with one was refused.
+
+⛔ **Rule 5 changes.** Matching a backreference is not a linear-time problem, and niyama runs such a
+pattern on a backtracker. Every other pattern still runs on the linear matcher. What rule 5 protects,
+that no pattern can hang `grep`, `find` or `nl`, is kept by a budget:
+
+- **A budget of 100,000,000 steps per search** (`src/lib/bre.cyr`), about two to four seconds, and at
+  most 128 MB of stack, which is niyama's own ceiling. niyama's default is a hundredth of that, and
+  ordinary patterns over a 3,000-character line ran out of it where GNU answers.
+- **A search that runs out is reported, and decides nothing.** It is an error naming the file (`grep`
+  exits 2, `find` and `nl` exit 1). It is not "no match": `grep -v` does not print the line, `grep -L`
+  does not list the file, and `find … ! -regex P -delete` does not delete the entry.
+
+The bound is per search, so a file of many hostile lines costs that much for each. GNU has no bound at
+all. The reasons PCRE was left out stand: this is a POSIX feature that needs a limit, not a flag whose
+ordinary use depends on one.
+
 ## Consequences
 
 - **Positive**

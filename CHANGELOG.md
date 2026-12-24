@@ -6,6 +6,91 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 This file is **released items only**. Deferred follow-ups (post-1.0 GNU-parity features, Cyrius proposal sweeps, perf optimizations, the boot-burn signal) live in [`docs/development/roadmap.md`](docs/development/roadmap.md) under **Post-1.0 milestones**.
 
+## [1.9.4] - 2026-12-24 — cyrius 6.7.24, and regular expressions that agree with GNU
+
+The toolchain pin moves from 6.7.18 to **6.7.24**, shipped out of plan: `date` output, the roadmap's old
+1.9.4 slot, is 1.9.5. The new stdlib resolves all nine gaps kriya filed upstream on 2026-11-03. This
+release takes in the five that were about regular expressions, and removes what kriya did to work around
+them. The other four are now ordinary roadmap work (1.9.7 and 1.9.8).
+
+### Breaking
+
+- **`\+ \? \| \b \B \w \W \s \S` are operators in a basic regular expression**, as in GNU, in `grep` and
+  `find -regex`. They used to match the character after the backslash: `grep 'a\+b'` found `a+b` and
+  not `aab`. To match the character itself, write it without the backslash (`a+b`) or in a bracket
+  (`a[+]b`).
+
+### Added
+
+- **Backreferences** (`\1` to `\9`) in `grep`, `find -regex` and `nl -b p`, which POSIX requires in a
+  basic regular expression. They were refused as a bad pattern.
+  - Matching one can take exponential time, so a search stops after 100 million steps, about two to four
+    seconds. It is then reported by file name, and the line or path is acted on neither way: `grep -v` does
+    not print it, and `find ! -regex … -delete` does not delete it. `grep` exits 2, `find` and `nl` 1
+    ([ADR 0005](docs/adr/0005-regex-engine-niyama.md), amended).
+- **`nl -b p`** takes the GNU operators it used to refuse.
+- **`scripts/difffuzz-grep.py`**: random patterns and options, against the local GNU `grep`.
+
+### Fixed
+
+- **A match is the longest one, not the first alternative that fits.** `grep -oE 'a|ab'` printed `a` from
+  the line `ab`, and `find -regextype posix-extended -regex './(a|ab)'` did not find `./ab`.
+- **`grep -w` tries shorter words from the same start** under a basic regular expression too:
+  `grep -w 'a\|a-b'` finds the word `a` in `a-bc`.
+- **A `^` inside a later group is an anchor**, so `x\(^a\)` no longer matches `x^a`.
+- **A stacked repetition in a basic regular expression** (`a**`) is read as POSIX defines it. It was
+  refused.
+- **Utilities run with no file descriptor to spare.** The stdlib no longer opens `/proc/self/cmdline` to
+  read the arguments, so `rm FILE` under `ulimit -n 3`, or in a chroot with no `/proc`, does its work. It
+  exited 2.
+
+### Changed
+
+- **Toolchain**: `cyrius.cyml` pins 6.7.24, `lib/` is re-vendored with `cyrius lib sync --full`, and
+  `cyrius.lock` is re-locked at **124** files (113 before: 92 hashes moved, 11 files are new).
+  `unicode/utf8` joins `[deps].stdlib`.
+- **`cut -c`** uses the stdlib's strict UTF-8 decoder in place of kriya's own checks. Its output is
+  unchanged.
+- Removed: `icase_bre_literal_stars`, `nl`'s operator refusal and `grep`'s `-x` wrapper for basic regular
+  expressions. ⚠ Two of them had become bugs at the new pin: `grep '\(^a\|b\)'` and `grep -x '^^a'` both
+  lost lines, and no existing test noticed. Comparing patterns with GNU did.
+
+### Performance
+
+Measured against 1.9.3 and GNU grep 3.12 on one box
+([benchmarks](docs/benchmarks.md#regular-expressions-194)):
+
+- **`grep` with a regular expression is linear in the line's length**, where it was quadratic.
+  `line.*005` over 100,000 lines takes **74 ms, from 2,262** (GNU 11.5), and `a.*b` over one line of 4,000
+  `a`s **1 ms, from 2,529**.
+- `find /usr/share -regex '.*a.*b.*c'` takes **0.4 s, from 39.9**.
+- **A process starts in about 0.59 ms, from 0.70 to 0.78**: no `/proc` read.
+- Binary: host 1,546,968 → **1,325,288** bytes, agnos 1,555,592 → **1,337,712**, aarch64 1,821,312 →
+  **1,587,432**.
+
+### Tests
+
+- `smoke-vanish.sh` killed its background loop and left the `mkdir` or `rm` it had started, which could then
+  break the script's own cleanup. It failed that way once here. The loop is asked to stop now.
+
+### Known gaps
+
+- ⛔ **`grep -E '\<word\>'` still gives a wrong answer**, as it always has: under `-E`, niyama reads `\<` and
+  `\>` as the characters `<` and `>`. Without `-E` they work. Filed upstream, roadmap M11.
+- `a\1` under `-E`, a GNU extension, is refused.
+
+### Verification
+
+- 1,065 unit, 72 syscall and 18 POSIX tests; fuzz under poison; both lints, `vet`, and the compiler
+  watchlist, 0 findings. All three targets build with no warnings.
+- Smoke, 45 scripts, 0 failures: **10,191** on GNU 9.12, **10,124** on 9.7, **10,120** on 9.4. 1.9.3 had
+  10,046, 9,954 and 9,950.
+- `difffuzz-grep.py`: 10,000 cases, 0 unexplained differences. 1.9.3 has 666 in 2,500.
+- aarch64 under qemu: the syscall tests, and `ls`, `cp -i` on a terminal, `grep`, `cut`, `date`, `df` and
+  `stat`.
+- agnos, on its own kernel in QEMU: `grep` with backreferences, the GNU operators and `-w -o`, a regular
+  expression over a 185 KB file, and `find`.
+
 ## [1.9.3] - 2026-11-04 — date input
 
 The roadmap's 1.9.3 slot. `date -d STRING` and `touch -d STRING` read GNU's free-form dates:

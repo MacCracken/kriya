@@ -208,6 +208,10 @@ rx_same "-iregex folds"           . -iregex '.*AAB.*'
 rx_same "posix-basic explicit"    . -regextype posix-basic -regex '.*aab.*'
 rx_same "posix-extended"          . -regextype posix-extended -regex '.*aab.*'
 rx_same "ERE + quantifier"        . -regextype posix-extended -regex '\./a+b\.c'
+rx_same "ERE longest alternative" . -regextype posix-extended -regex '\./(a|aab|s)(\.c|ub/x\.c)?'
+rx_same "BRE \\+ and \\|"         . -regextype posix-basic -regex '\./\(a\+b\|sub\)\(\.c\)\?'
+rx_same "BRE backreference"       . -regextype posix-basic -regex '\./\(.\)\1.*'
+rx_same "BRE \\w"                 . -regextype posix-basic -regex '\./\w*'
 rx_same "combined with -type"     . -regex '.*\.c' -type f
 rx_same "negated"                 . -type f ! -regex '.*aab.*'
 
@@ -926,6 +930,17 @@ for _a in "-mtime '1 '" "-mtime x" "-mtime ''" "-mtime nan" "-mmin -nan" "-mtime
     expect_eq "find $_a refused" "2" "$_krc"
 done
 expect_eq "the overflow is named" "1" "$("$BIN" find d19t -mtime --1e300 2>&1 | grep -c 'arithmetic overflow while converting -1e300 days to a number of seconds' || true)"
+
+# ⛔ 1.9.4: A -regex THAT GIVES UP DECIDES NOTHING. A backreference can run out of steps, and
+# read as "no match" that is TRUE under `!`: this -delete would have removed a file never tested.
+mkdir -p rxg
+_n=$(printf '%240s' '' | tr ' ' a)
+: > "rxg/$_n"; : > rxg/b
+_rx='.*\(a*\)\(a*\).*\1.*\2zz'
+rc=0; "$BIN" find rxg -type f ! -regex "$_rx" -delete 2> rxg.err || rc=$?
+expect_eq "find: -regex gives up: exit 1" "1" "$rc"
+expect_eq "find: -regex gives up: named" "1" "$(grep -c 'too many steps' rxg.err || true)"
+expect_eq "find: -regex gives up: the file is kept, the decided one goes" "$_n" "$(ls rxg)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

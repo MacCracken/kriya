@@ -39,11 +39,9 @@
 # warning block in `src/cmd/find.cyr` must not be copied here.
 #
 # ⚠ GNU's dialect is BRE *plus* the GNU operators (`\+` `\?` `\|` `\b`
-# `\w` `\s` …), and niyama implements only the POSIX core. Its failure
-# mode for the GNU operators is SILENT — `a\+b` compiles clean and then
-# matches nothing, i.e. the WRONG lines get numbered. Those operators are
-# therefore refused at parse time; see `_nl_rx_unsupported`. Lifting the
-# refusal is a one-line change once niyama grows them (roadmap M11).
+# `\w` `\s` …) and backreferences. kriya takes them all since 1.9.4: until
+# niyama 1.2.0 they compiled clean and matched literally, so `nl` refused
+# them rather than number the wrong lines.
 #
 # Symlink policy / root protection: informational utility; neither
 # ADR 0003 nor ADR 0004 applies. Default open follows symlinks.
@@ -294,7 +292,7 @@ fn _nl_should_number(st, line, len): i64 {
     if (style == NL_STYLE_REGEX) {
         # An empty BRE matches every line, empty ones included.
         if (rx == 0) { return 1; }
-        if (niyama_bre_search_at(rx, line, len, 0) >= 0) { return 1; }
+        if (kriya_bre_search(rx, line, len, 0) >= 0) { return 1; }
         return 0;
     }
 
@@ -415,55 +413,6 @@ fn _nl_run(fd, st): i64 {
 
 # --- option parsing ---
 
-# Which GNU-only regex operator does this pattern use, if any? Returns the
-# operator letter, or 0.
-#
-# ⛔ This exists because niyama fails these SILENTLY. `kriya grep -c 'a\+b'`
-# returns 0 where GNU returns 3 — not an error, a wrong answer. For `nl`
-# that would mean numbering the wrong lines, so they are refused up front.
-# `\<` and `\>` are deliberately absent: niyama does implement those.
-#
-# ⚠ Bracket expressions are skipped, because `\` inside one is a literal
-# backslash in BRE and `[\+]` must not be mistaken for the operator.
-fn _nl_rx_unsupported(pat): i64 {
-    var n = strlen(pat);
-    var i: i64 = 0;
-    var bad: i64 = 0;
-    var scanning: i64 = 1;
-    while (scanning == 1) {
-        if (i >= n) { scanning = 0; continue; }
-        var c0 = load8(pat + i);
-        if (c0 == 91) {
-            # Bracket expression: skip a leading `^`, then a leading `]`
-            # (which is a literal there), then run to the closing `]`.
-            i = i + 1;
-            if (load8(pat + i) == 94) { i = i + 1; }
-            if (load8(pat + i) == 93) { i = i + 1; }
-            var inb: i64 = 1;
-            while (inb == 1) {
-                if (i >= n) { inb = 0; continue; }
-                if (load8(pat + i) == 93) { inb = 0; }
-                i = i + 1;
-            }
-            continue;
-        }
-        if (c0 != 92) { i = i + 1; continue; }
-        if (i + 1 >= n) { scanning = 0; continue; }
-        var c = load8(pat + i + 1);
-        if (c == 43)  { bad = c; scanning = 0; continue; }   # \+
-        if (c == 63)  { bad = c; scanning = 0; continue; }   # \?
-        if (c == 124) { bad = c; scanning = 0; continue; }   # \|
-        if (c == 98)  { bad = c; scanning = 0; continue; }   # \b
-        if (c == 66)  { bad = c; scanning = 0; continue; }   # \B
-        if (c == 119) { bad = c; scanning = 0; continue; }   # \w
-        if (c == 87)  { bad = c; scanning = 0; continue; }   # \W
-        if (c == 115) { bad = c; scanning = 0; continue; }   # \s
-        if (c == 83)  { bad = c; scanning = 0; continue; }   # \S
-        i = i + 2;
-    }
-    return bad;
-}
-
 fn _nl_emit_flag(letter): i64 {
     var b[2];
     store8(&b, letter);
@@ -488,20 +437,7 @@ fn _nl_parse_style(arg, rx_p, letter): i64 {
             store64(rx_p, 0);
             return NL_STYLE_REGEX;
         }
-        var op = _nl_rx_unsupported(pat);
-        if (op != 0) {
-            var ob[2];
-            store8(&ob, op);
-            _nl_emit_flag(letter);
-            k_write( 2, " pBRE: niyama does not implement the GNU operator \\", 51);
-            k_write( 2, &ob, 1);
-            k_write( 2, "; it would silently match nothing (roadmap M11)\n", 48);
-            return 0 - 1;
-        }
-        # ⛔ `nl -b 'p^*'` numbered EVERY line: niyama read the POSIX-literal `*`
-        # after `^` as "zero or more anchors" (1.6.14). See `icase_bre_literal_stars`.
-        var sl: i64 = 0;
-        var nfa = niyama_bre_compile(icase_bre_literal_stars(pat, strlen(pat), &sl));
+        var nfa = niyama_bre_compile(pat);
         if (nfa == 0) {
             k_write( 2, "kriya nl: error: bad regex: ", 28);
             k_write( 2, pat, strlen(pat));
@@ -673,6 +609,10 @@ fn cmd_nl(start: i64): i64 {
     if (npos < 1) {
         var r = _nl_run(0, st);
         if (r != 0) { _nl_report("(stdin)", 0 - r); any_failed = 1; }
+        if (kriya_bre_gave_up() == 1) {
+            report_note("nl", "(stdin)", kriya_bre_gave_up_msg());
+            any_failed = 1;
+        }
         if (_nl_overflowed == 1) { return _nl_overflow_exit(); }
         if (any_failed == 1) { return EXIT_FAILURE; }
         return EXIT_SUCCESS;
@@ -703,6 +643,10 @@ fn cmd_nl(start: i64): i64 {
         var r = _nl_run(fd, st);
         if (r != 0) {
             _nl_report(p, 0 - r);
+            any_failed = 1;
+        }
+        if (kriya_bre_gave_up() == 1) {
+            report_note("nl", p, kriya_bre_gave_up_msg());
             any_failed = 1;
         }
         if (is_stdin == 0) { k_close( fd); }

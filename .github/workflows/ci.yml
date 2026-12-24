@@ -52,7 +52,7 @@ jobs:
         # it from the pinned toolchain before building.
         # ⛔ `lib sync --full` FIRST, not `cyrius deps`. Since cyrius 6.7.13 `deps`
         # rewrites cyrius.lock, dropping every row for a file absent from lib/ —
-        # on this fresh checkout, 113 rows → 40 — so the old order verified a
+        # on this fresh checkout, 113 rows → 40 when measured at 6.7.18 — so the old order verified a
         # lock CI had just regenerated, not the committed one. `lib sync --full`
         # refuses (rc 1, writes nothing) when the committed lock disagrees with
         # the pinned snapshot, and leaves a matching one byte-identical.

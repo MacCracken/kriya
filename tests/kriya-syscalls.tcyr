@@ -158,7 +158,7 @@ fn main(): i64 {
         k_write(1, "  skip: no user xattrs on this file system -- the round trips are unexercised\n", 78);
     }
 
-    # 1.8.4: the calls the stdlib does not wrap (filed upstream), pinned like the rest. getcwd is
+    # 1.8.4: the calls kriya makes by number (roadmap 1.9.8), pinned like the rest. getcwd is
     # `SYS_GETCWD` (79 / 17), fchmodat2 the literal 452, and fchdir x86's 81 or, on aarch64, a chdir
     # through /proc/self/fd/N, so its test is where it LANDS.
     test_group("getcwd / fchmodat2 / fchdir");

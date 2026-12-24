@@ -3,9 +3,8 @@
 # dispatcher. Reports min/median/max of `./build/kriya true`.
 #
 # In-process bench numbers (tests/kriya.bcyr) measure warm steady-
-# state; they don't include ELF startup, `args_init()` reading
-# /proc/self/cmdline, the heap bootstrap, or kernel exec(). This
-# script does.
+# state; they don't include ELF startup, `args_init()`, the heap
+# bootstrap, or kernel exec(). This script does.
 
 set -e
 

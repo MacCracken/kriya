@@ -190,11 +190,12 @@ mb_same "-c range spanning it"    -c1-3 mbbad.txt
 mb_same "-c combining mark alone" -c3 mbcomb.txt
 mb_same "-c after a combiner"     -c4 mbcomb.txt
 
-# ⛔ MALFORMED-BUT-WELL-SHAPED sequences. The stdlib decoder checks
-# continuation-byte SHAPE only and never range-checks the codepoint, so it
-# accepted three families GNU rejects — overlong forms, UTF-16 surrogates, and
-# values above U+10FFFF. `cut -c2` on `x\xC0\x80y` emitted TWO bytes here and
-# one under GNU, because kriya had counted the pair as a single character.
+# ⛔ MALFORMED-BUT-WELL-SHAPED sequences: overlong forms, UTF-16 surrogates, and
+# values above U+10FFFF. GNU rejects all three; a decoder that checks only the
+# SHAPE of the continuation bytes takes them. `cut -c2` on `x\xC0\x80y` once
+# emitted TWO bytes here and one under GNU: the pair counted as one character.
+# ⚠ And a character cut short counts a BYTE at a time, as GNU has it, though the
+# stdlib's decoder answers for the whole of it (1.9.4).
 # ⚠ These sequences are structurally valid UTF-8; only their VALUE is illegal,
 # which is why shape-checking alone let them through and why a fixture of
 # ordinary text can never catch it.

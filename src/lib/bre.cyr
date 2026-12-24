@@ -1,0 +1,47 @@
+# src/lib/bre.cyr — a POSIX BRE search that says when it could not answer.
+#
+# `grep`, `find -regex` and `nl -b pBRE` all match with niyama's BRE engine. Since
+# niyama 1.2.0 (cyrius 6.7.24, kriya 1.9.4) that engine takes backreferences, and a
+# pattern holding one runs on a backtracker with a step budget: `\(a*\)b\1c` over a
+# long enough line is exponential work by nature. When the budget runs out the search
+# answers -1, the same as "no match".
+#
+# ⛔ "I GAVE UP" MUST NOT READ AS "NO MATCH". A `grep` that exits 1 because it ran out
+# of steps is a silent wrong answer, so the search records it and each utility reports
+# it as an error and acts on neither reading: `grep -v` does not print the line, and
+# `find ! -regex … -delete` does not delete the file. Patterns without a backreference
+# run on the linear-time matcher and never get here.
+
+# THE BUDGET IS A HUNDRED TIMES NIYAMA'S. Its default of a million steps is 20 ms, and
+# `\(.*\)=\1;` spends that on one 3,000-character line that GNU answers. A hundred
+# million is about two seconds, on a line where GNU is slow too. What the matcher may
+# allocate does not move: niyama caps its stack at 128 MB whatever the budget.
+enum KriyaBre { KRIYA_BRE_STEPS = 100000000; }
+
+var _kriya_bre_gave_up: i64 = 0;
+var _kriya_bre_budget: i64 = 0;
+
+# `niyama_bre_search_at`, remembering an exhausted budget for `kriya_bre_gave_up`.
+fn kriya_bre_search(nfa, s, len, from): i64 {
+    if (_kriya_bre_budget == 0) {
+        _kriya_bre_budget = 1;
+        niyama_bre_set_step_limit(KRIYA_BRE_STEPS);
+    }
+    var p = niyama_bre_search_at(nfa, s, len, from);
+    if (p < 0) {
+        if (niyama_bre_last_error() == BRE_E_STEP_LIMIT) { _kriya_bre_gave_up = 1; }
+    }
+    return p;
+}
+
+# 1 if a search has given up since the last call, and forget it.
+fn kriya_bre_gave_up(): i64 {
+    var g = _kriya_bre_gave_up;
+    _kriya_bre_gave_up = 0;
+    return g;
+}
+
+# What to say about it: the message, after the file or path it happened in.
+fn kriya_bre_gave_up_msg(): i64 {
+    return "a backreference in the pattern takes too many steps to match here";
+}

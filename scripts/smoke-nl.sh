@@ -146,21 +146,24 @@ expect_eq "-d '' numbers a marker line" \
     "$(printf '     1\t\\:\\:\\:\n     2\tHEADER\n')" \
     "$(printf '\\:\\:\\:\nHEADER\n' | $BIN nl -d '' -ba)"
 
-# ⛔ The GNU-only BRE operators are REFUSED, not silently mis-numbered. niyama
-# compiles `a\+b` clean and then matches nothing (roadmap M11), so numbering
-# would be wrong with no error. Exit 2 is the whole point of the guard.
-expect_exit "-b p refuses \\+"  2 "$BIN" nl -b 'pa\+b' sect
-expect_exit "-b p refuses \\|"  2 "$BIN" nl -b 'pa\|b' sect
-expect_exit "-b p refuses \\w"  2 "$BIN" nl -b 'p\wx'  sect
+# GNU's BRE operators and backreferences: refused until 1.9.4, when niyama gained them.
+printf 'aab\nb\nab ab\nfoo\nxfoo\n*x\n a\n' > rx
+for _p in 'a\+b' 'a\?b' 'aab\|foo' '\bfoo' '\wa' '^\s' '\(ab\) \1' '\(^a\|x\)' '^*x' '\<B' '[\+]'; do
+    expect_eq "-b 'p$_p'" "$(nl -b "p$_p" rx)" "$("$BIN" nl -b "p$_p" rx)"
+done
+# ⛔ A search that runs out of steps is an error, never "this line does not match".
+{ printf 'ab\n'; printf '%20000s\n' '' | tr ' ' a; } > hard
+expect_exit "-b p gives up loudly" 1 "$BIN" nl -b 'p\(a*\)b\1c' hard
+case "$("$BIN" nl -b 'p\(a*\)b\1c' hard 2>&1 >/dev/null)" in
+    *hard*"too many steps"*) PASS=$((PASS + 1)) ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL -b p gives up: no diagnostic" >&2 ;;
+esac
 expect_exit "-b p bad regex"    2 "$BIN" nl -b 'p\('    sect
 expect_exit "bad -h"            2 "$BIN" nl -h zzz sect
 expect_exit "bad -f"            2 "$BIN" nl -f zzz sect
 # ⚠ `-l 0` is GNU 9.11's too, and means what `-l 1` means; refused until 1.6.16.
 # Compared with GNU's `-l 1`, because GNU 9.4 (CI's) still refuses `-l 0`.
 expect_eq "-l 0 is -l 1" "$(nl -l 1 -b a mix)" "$($BIN nl -l 0 -b a mix)"
-# ⚠ Supported constructs must NOT trip the guard — a false refusal is a bug too.
-expect_exit "-b p allows \\<"   0 "$BIN" nl -b 'p\<B' sect
-expect_exit "-b p allows [\\+]" 0 "$BIN" nl -b 'p[\+]' sect
 
 # --- 1.6.16: the counts, and the counter ------------------------------------
 #

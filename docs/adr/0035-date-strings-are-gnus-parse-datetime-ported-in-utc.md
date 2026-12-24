@@ -89,7 +89,7 @@ Four choices differ from GNU, and `smoke-date.sh` and `smoke-touch.sh` assert ea
   - On a host whose local zone is not UTC, `date -d 10:30` differs from GNU's answer by the offset.
     This is the deviation `date` already has (ADR 0007).
 - **Neutral**
-  - Local time (roadmap § Gated, chrono) plugs in where GNU's parser asks for the local zone: its
+  - Local time (roadmap 1.9.7) plugs in where GNU's parser asks for the local zone: its
     zone names, its daylight rule, and `TZ="…"`.
 
 ## Alternatives considered

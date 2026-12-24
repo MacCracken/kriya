@@ -159,10 +159,14 @@ churn() { # churn KIND LABEL CMD...
     kind=$1; lab=$2; shift 2
     rm -rf c; mkdir c
     i=0; while [ $i -lt 200 ]; do : > "c/k$i"; i=$((i + 1)); done
+    # ⚠ The loop is told to stop and waited for, never killed: a `kill` takes the subshell and
+    # leaves the mkdir or rm it had started, which then races the next round's `rm -rf c` (1.9.4).
+    # `-d c` ends it too, should this script die first.
+    rm -f stop
     if [ "$kind" = f ]; then
-        ( while :; do for j in 0 1 2 3 4 5 6 7 8 9; do : > c/c$j; done; rm -f c/c?; done ) &
+        ( while [ -d c ] && [ ! -e stop ]; do for j in 0 1 2 3 4 5 6 7 8 9; do : > c/c$j; done; rm -f c/c?; done ) &
     else
-        ( while :; do for j in 0 1 2 3 4 5 6 7 8 9; do mkdir c/c$j; : > c/c$j/x; done; rm -rf c/c?; done ) &
+        ( while [ -d c ] && [ ! -e stop ]; do for j in 0 1 2 3 4 5 6 7 8 9; do mkdir c/c$j; : > c/c$j/x; done; rm -rf c/c?; done ) &
     fi
     pid=$!
     bad=0; k=0
@@ -172,7 +176,7 @@ churn() { # churn KIND LABEL CMD...
         if [ -s cerr ]; then bad=$((bad + 1)); fi
         k=$((k + 1))
     done
-    kill $pid; wait $pid 2>/dev/null || true
+    : > stop; wait $pid 2>/dev/null || true
     expect_eq "churn ($kind): $lab" "0" "$bad"
 }
 for kind in f d; do

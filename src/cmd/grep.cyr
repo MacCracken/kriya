@@ -157,7 +157,7 @@ fn grep_help_declare(): i64 {
     help_begin("grep", "Search files for lines matching a pattern.",
       "grep [OPTIONS] PATTERN [FILE...]");
     help_positional(0, HELP_POS_UNBOUNDED, "PATTERN,FILE");
-    help_operands("PATTERN is an operand only when neither -e nor -f supplies it. BRE by default; -E for ERE, -F for fixed strings. ⚠ Context lines print with `-` where matching lines print `:`, and `--` separates non-adjacent groups. ⚠ -r skips symlinks (ADR 0003). -P is rejected (ADR 0005). -NUM is -C NUM. ⚠ --include/--exclude: the RIGHTMOST matching one wins, and a name matching neither is decided by the FIRST option's type — so `--exclude=X --include=*.c` searches everything while `--include=*.c --exclude=X` searches only .c files. Under -r the glob sees the BASE NAME (a pattern with `/` never matches); for a command-line operand it sees the path as typed and each `/`-suffix. They never filter directories; --exclude-dir does, by the same two rules. -x and -w hold for EVERY alternative of an ERE, not only the one niyama tries first.");  #skip-lint
+    help_operands("PATTERN is an operand only when neither -e nor -f supplies it. BRE by default; -E for ERE, -F for fixed strings. ⚠ Context lines print with `-` where matching lines print `:`, and `--` separates non-adjacent groups. ⚠ -r skips symlinks (ADR 0003). -P is rejected (ADR 0005). -NUM is -C NUM. ⚠ --include/--exclude: the RIGHTMOST matching one wins, and a name matching neither is decided by the FIRST option's type — so `--exclude=X --include=*.c` searches everything while `--include=*.c --exclude=X` searches only .c files. Under -r the glob sees the BASE NAME (a pattern with `/` never matches); for a command-line operand it sees the path as typed and each `/`-suffix. They never filter directories; --exclude-dir does, by the same two rules. A match is the longest at its place, and -x and -w hold for every alternative. ⚠ Under -E, `\\<` and `\\>` are read as `<` and `>`; use them without -E. A backreference that takes too many steps to match is an error, exit 2.");  #skip-lint
     help_exit(0, "at least one line matched (with -q, even after an error)");
     help_exit(1, "no line matched");
     help_exit(2, "an error occurred, -s or not");
@@ -266,21 +266,24 @@ var _gr_icase_err = 0;
 
 # How a handle's NFA already enforces -x / -w (1.6.14) — see `_gr_compile`.
 enum GrWrap {
-    GR_WRAP_NONE = 0,   # checked after the search, the pre-1.6.14 way
+    GR_WRAP_NONE = 0,   # checked after the search: -F, and BRE -x, whose match is the longest
     GR_WRAP_LINE = 1,   # `^(PAT)$`: a match IS the whole line
-    GR_WRAP_WORD = 2,   # `(^|[^w])(PAT)([^w]|$)`: group 2 is the word
+    GR_WRAP_WORD = 2,   # `[^w](PAT)([^w]|$)`: group 1 is the word (`_gr_word_find`)
 }
 
-# Allocate a 48-byte handle: +0 kind, +8 nfa, +16 pat, +24 len, +32 fold,
-# +40 GrWrap.
+# Allocate a 64-byte handle: +0 kind, +8 nfa, +16 pat, +24 len, +32 fold,
+# +40 GrWrap, and for GR_WRAP_WORD +48 the NFA for a word that opens the line and
+# +56 the pattern's own, unwrapped.
 fn _gr_handle_new(kind, nfa, pat, pat_len, fold): i64 {
-    var h = alloc(48);
+    var h = alloc(64);
     store64(h + 0,  kind);
     store64(h + 8,  nfa);
     store64(h + 16, pat);
     store64(h + 24, pat_len);
     store64(h + 32, fold);
     store64(h + 40, GR_WRAP_NONE);
+    store64(h + 48, 0);
+    store64(h + 56, 0);
     return h;
 }
 
@@ -326,39 +329,44 @@ fn _gr_is_literal(pat, pat_len): i64 {
     return 1;
 }
 
-# A BRE made to match the WHOLE line: `^\(PAT\)$`, with the pattern's own
-# leading `^` and trailing unescaped `$` taken off first — they are what -x
-# already says, and inside `\(` niyama reads a `^` as a LITERAL (GNU reads an
-# anchor), so wrapping them would change the pattern.
-fn _gr_bre_line_wrap(pat, plen, out_len_p): i64 {
-    var b: i64 = 0;
-    var e = plen;
-    if (e > 0) {
-        if (load8(pat) == 94) { b = 1; }
-    }
-    if (e > b) {
-        if (load8(pat + e - 1) == 36) {
-            # Unescaped only: an EVEN run of backslashes before the `$`.
-            var bs: i64 = 0;
-            var q = e - 2;
-            var counting: i64 = 1;
-            while (counting == 1) {
-                if (q < b) { counting = 0; }
-                elif (load8(pat + q) == 92) {
-                    bs = bs + 1;
-                    q = q - 1;
-                } else { counting = 0; }
+# A BRE made to match as a WORD: `[^[:alnum:]_]\(PAT\)\([^[:alnum:]_]\|$\)`, or with `^` for
+# the byte in front when `at_bol` is 1. Group 1 is the word. It pushes the pattern's own
+# groups up by one, so its backreferences move with them. Returns 0 when a `\9` has nowhere
+# to go, and the caller checks after the search instead.
+fn _gr_bre_word_wrap(pat, plen, at_bol, out_len_p): i64 {
+    var out = alloc(plen + 48);
+    var n: i64 = 0;
+    if (at_bol == 1) { memcpy(out, "^\\(", 3); n = 3; }
+    else { memcpy(out, "[^[:alnum:]_]\\(", 15); n = 15; }
+    var i: i64 = 0;
+    while (i < plen) {
+        var c = load8(pat + i);
+        if (c == 91) {
+            # A bracket expression is copied whole: `\` inside one is a literal.
+            var e = _icase_bracket_end(pat, plen, i);
+            memcpy(out + n, pat + i, e - i);
+            n = n + (e - i);
+            i = e;
+        } elif (c == 92 && i + 1 < plen) {
+            var d = load8(pat + i + 1);
+            if (d >= 49 && d <= 57) {               # `\1` .. `\9`
+                if (d == 57) { return 0; }
+                d = d + 1;
             }
-            if ((bs % 2) == 0) { e = e - 1; }
+            store8(out + n, 92);
+            store8(out + n + 1, d);
+            n = n + 2;
+            i = i + 2;
+        } else {
+            store8(out + n, c);
+            n = n + 1;
+            i = i + 1;
         }
     }
-    var inner = e - b;
-    var out = alloc(inner + 8);
-    memcpy(out, "^\\(", 3);
-    memcpy(out + 3, pat + b, inner);
-    memcpy(out + 3 + inner, "\\)$", 3);
-    store8(out + inner + 6, 0);
-    store64(out_len_p, inner + 6);
+    memcpy(out + n, "\\)\\([^[:alnum:]_]\\|$\\)", 22);
+    n = n + 22;
+    store8(out + n, 0);
+    store64(out_len_p, n);
     return out;
 }
 
@@ -375,16 +383,20 @@ fn _gr_cat3(a, alen, b, blen, c, clen): i64 {
 # Compile one pattern under the chosen engine flag set. Returns handle or 0.
 # `engine_flag`: 0=BRE, 1=RE2, 2=fixed. `ignore_case`: 1 if -i.
 #
-# ⛔ -x AND -w ARE BUILT INTO THE PATTERN FOR THE REGEX ENGINES (1.6.14), because
-# checking them after the search was a wrong answer. niyama is LEFTMOST-FIRST —
-# a Pike VM that stops at the first alternative to match — where POSIX and GNU
-# are leftmost-LONGEST. So `grep -xE 'a|ab'` found `a` inside the line `ab`, saw
-# it was not the whole line, and rejected a line GNU selects; `grep -wE 'a|ab'`
-# selected NONE of the three lines GNU selects. `^(PAT)$` and
-# `(^|[^w])(PAT)([^w]|$)` make the constraint part of the match, and a Pike VM
-# explores every alternative until one satisfies it. ⚠ BRE -w keeps the old
-# check: BRE has no alternation to wrap with, and without alternation niyama's
-# choice of extent is the longest in all but contrived repetition patterns.
+# ⛔ -w IS BUILT INTO THE PATTERN FOR THE REGEX ENGINES (1.6.14, BRE at 1.9.4), because
+# checking one match after the search was a wrong answer: GNU tries the shorter
+# matches at the same start too, so `a\|a-b` on `a-bc` selects the word `a`.
+# `[^w](PAT)([^w]|$)` makes the constraint part of the match, and the matcher
+# explores every alternative until one satisfies it. ⛔ A word that opens the line has no
+# byte in front, and needs a pattern of its own, `^(PAT)([^w]|$)`, tried first. One
+# pattern with `(^|[^w])` in front has two readings at offset 0, and leftmost-LONGEST
+# took the longer: `-ow '.'` on `- -` skipped the first `-` for the space after it.
+#
+# ⭐ BOTH ENGINES ARE LEFTMOST-LONGEST SINCE 1.9.4, as POSIX and GNU are: niyama's BRE by
+# itself, and its RE2 under `RE2_FLAG_LONGEST`. Until then `-oE 'a|ab'` printed `a` of
+# `ab`. So BRE -x needs no wrapper: the longest match at the start of the line either
+# reaches its end or nothing does. ⛔ And it must not have one — a wrapper's group
+# would renumber the pattern's backreferences.
 fn _gr_compile(pat, engine_flag, ignore_case, word_mode, xline_mode): i64 {
     _gr_icase_err = ICASE_OK;
     var pat_len = strlen(pat);
@@ -448,27 +460,34 @@ fn _gr_compile(pat, engine_flag, ignore_case, word_mode, xline_mode): i64 {
             body = _gr_cat3("^(", 2, pat, pat_len, ")$", 2);
             wrap = GR_WRAP_LINE;
         } elif (word_mode == 1) {
-            body = _gr_cat3("(^|[^[:alnum:]_])(", 18, pat, pat_len, ")([^[:alnum:]_]|$)", 18);
+            body = _gr_cat3("[^[:alnum:]_](", 14, pat, pat_len, ")([^[:alnum:]_]|$)", 18);
             wrap = GR_WRAP_WORD;
         }
         blen = strlen(body);
         # ⚠ The inline flag goes OUTSIDE the wrapper: `(?i)` must lead the pattern.
         var compile_pat = body;
         if (ignore_case == 1) { compile_pat = _gr_cat3("(?i)", 4, body, blen, "", 0); }
-        var nfa = niyama_re2_compile(compile_pat);
+        var nfa = niyama_re2_compile_opts(compile_pat, RE2_FLAG_LONGEST);
         if (nfa == 0) { return 0; }
         var rh = _gr_handle_new(GR_ENG_RE2, nfa, compile_pat, strlen(compile_pat), 0);
         store64(rh + 40, wrap);
+        if (wrap == GR_WRAP_WORD) {
+            var bol = _gr_cat3("^(", 2, pat, pat_len, ")([^[:alnum:]_]|$)", 18);
+            if (ignore_case == 1) { bol = _gr_cat3("(?i)", 4, bol, strlen(bol), "", 0); }
+            var bn = niyama_re2_compile_opts(bol, RE2_FLAG_LONGEST);
+            if (bn == 0) { return 0; }
+            store64(rh + 48, bn);
+            var bare = pat;
+            if (ignore_case == 1) { bare = _gr_cat3("(?i)", 4, pat, pat_len, "", 0); }
+            bn = niyama_re2_compile_opts(bare, RE2_FLAG_LONGEST);
+            if (bn == 0) { return 0; }
+            store64(rh + 56, bn);
+        }
         return rh;
     }
     # BRE
     var use_pat = pat;
     var use_len = pat_len;
-    # ⛔ POSIX's literal `*` positions first — `^*`, `\(*a\)` — which niyama gets
-    # wrong. See `icase_bre_literal_stars`.
-    var sl: i64 = 0;
-    use_pat = icase_bre_literal_stars(use_pat, use_len, &sl);
-    use_len = sl;
     var fold = 0;
     if (ignore_case == 1) {
         var fl: i64 = 0;
@@ -477,75 +496,34 @@ fn _gr_compile(pat, engine_flag, ignore_case, word_mode, xline_mode): i64 {
         use_len = fl;
         fold = 1;
     }
-    var bwrap = GR_WRAP_NONE;
-    if (xline_mode == 1) {
-        var wl: i64 = 0;
-        use_pat = _gr_bre_line_wrap(use_pat, use_len, &wl);
-        use_len = wl;
-        bwrap = GR_WRAP_LINE;
-    }
+    # ⚠ The bare pattern is compiled first, whatever -w does next: `a\)\(b` is an error
+    # that the wrapper would balance into a pattern.
     var bnfa = niyama_bre_compile(use_pat);
     if (bnfa == 0) { return 0; }
+    var bwrap = GR_WRAP_NONE;
+    var bare_nfa = bnfa;
+    var bbol: i64 = 0;
+    if (word_mode == 1 && xline_mode == 0) {
+        var wl: i64 = 0;
+        var wp = _gr_bre_word_wrap(use_pat, use_len, 0, &wl);
+        if (wp != 0) {
+            # 0 when the two groups are two too many: checked after the search.
+            var wnfa = niyama_bre_compile(wp);
+            var bl: i64 = 0;
+            bbol = niyama_bre_compile(_gr_bre_word_wrap(use_pat, use_len, 1, &bl));
+            if (wnfa != 0 && bbol != 0) {
+                bnfa = wnfa;
+                use_pat = wp;
+                use_len = wl;
+                bwrap = GR_WRAP_WORD;
+            }
+        }
+    }
     var bh = _gr_handle_new(GR_ENG_BRE, bnfa, use_pat, use_len, fold);
     store64(bh + 40, bwrap);
+    store64(bh + 48, bbol);
+    store64(bh + 56, bare_nfa);
     return bh;
-}
-
-# Run `handle` against `line` (len bytes). Returns match start offset, or
-# -1 if no match. `match_end_ptr`, if non-zero, receives the match end
-# offset (exclusive) for -o support.
-fn _gr_search(handle, line, len, match_end_ptr): i64 {
-    var kind = load64(handle + 0);
-    if (kind == GR_ENG_FIXED) {
-        var pat = load64(handle + 16);
-        var plen = load64(handle + 24);
-        if (plen == 0) {
-            if (match_end_ptr != 0) { store64(match_end_ptr, 0); }
-            return 0;
-        }
-        if (plen > len) { return 0 - 1; }
-        var i: i64 = 0;
-        var limit = len - plen;
-        while (i <= limit) {
-            var k: i64 = 0;
-            var ok: i64 = 1;
-            while (ok == 1) {
-                if (k == plen) { ok = 2; }
-                else {
-                    if (load8(line + i + k) != load8(pat + k)) { ok = 0; }
-                    else { k = k + 1; }
-                }
-            }
-            if (ok == 2) {
-                if (match_end_ptr != 0) { store64(match_end_ptr, i + plen); }
-                return i;
-            }
-            i = i + 1;
-        }
-        return 0 - 1;
-    }
-    var nfa = load64(handle + 8);
-    if (kind == GR_ENG_RE2) {
-        var p = niyama_re2_search_at(nfa, line, len, 0);
-        if (p >= 0) {
-            if (match_end_ptr != 0) {
-                var e = niyama_re2_group_end(nfa, 0);
-                if (e < 0) { e = p; }
-                store64(match_end_ptr, e);
-            }
-        }
-        return p;
-    }
-    # BRE
-    var bp = niyama_bre_search_at(nfa, line, len, 0);
-    if (bp >= 0) {
-        if (match_end_ptr != 0) {
-            var be = niyama_bre_group_end(nfa, 0);
-            if (be < 0) { be = bp; }
-            store64(match_end_ptr, be);
-        }
-    }
-    return bp;
 }
 
 # --- Word + whole-line wrappers ----------------------------------------
@@ -556,6 +534,49 @@ fn _gr_is_word_byte(c): i64 {
     if (c >= 97 && c <= 122) { return 1; }
     if (c == 95)             { return 1; }
     return 0;
+}
+
+# One search, on either engine: 1 with group `g` in the out-pointers, or 0.
+fn _gr_nfa_find(nfa, bre, g, line, len, from, ms_ptr, me_ptr): i64 {
+    if (bre == 1) {
+        if (kriya_bre_search(nfa, line, len, from) < 0) { return 0; }
+        store64(ms_ptr, niyama_bre_group_start(nfa, g));
+        store64(me_ptr, niyama_bre_group_end(nfa, g));
+        return 1;
+    }
+    if (niyama_re2_search_at(nfa, line, len, from) < 0) { return 0; }
+    store64(ms_ptr, niyama_re2_group_start(nfa, g));
+    store64(me_ptr, niyama_re2_group_end(nfa, g));
+    return 1;
+}
+
+# -w: the leftmost word at or after `from`, and its longest extent.
+#
+# ⚠ The wrapped match is the longest WITH the byte after the word, and at the end of the
+# line there is no byte after: in `x a*` the `a` before a `*` ties with the word `a*`. A
+# word one byte short of the end is therefore checked against the pattern's own longest
+# match at the same start, which reaches the end if anything does.
+fn _gr_word_find(handle, line, len, from, ms_ptr, me_ptr): i64 {
+    var bre: i64 = 0;
+    if (load64(handle + 0) == GR_ENG_BRE) { bre = 1; }
+    var hit: i64 = 0;
+    if (from == 0) { hit = _gr_nfa_find(load64(handle + 48), bre, 1, line, len, 0, ms_ptr, me_ptr); }
+    if (hit == 0) {
+        # The byte before the word is part of this match, so the search starts one byte
+        # early to let a word begin exactly at `from`.
+        var sfrom = from;
+        if (sfrom > 0) { sfrom = sfrom - 1; }
+        hit = _gr_nfa_find(load64(handle + 8), bre, 1, line, len, sfrom, ms_ptr, me_ptr);
+    }
+    if (hit == 0) { return 0; }
+    if (load64(me_ptr) == len - 1) {
+        var bs: i64 = 0;
+        var be: i64 = 0;
+        if (_gr_nfa_find(load64(handle + 56), bre, 0, line, len, load64(ms_ptr), &bs, &be) == 1) {
+            if (bs == load64(ms_ptr) && be == len) { store64(me_ptr, len); }
+        }
+    }
+    return 1;
 }
 
 # The first acceptable match of ONE handle that starts at or after `from`: 1
@@ -571,30 +592,9 @@ fn _gr_handle_find(handle, line, len, from, word_mode, xline_mode, ms_ptr, me_pt
         store64(me_ptr, len);
         return 1;
     }
-    if (wrap == GR_WRAP_WORD) {
-        # Group 2 is the word; group 1 consumed the byte before it, so the search
-        # starts one byte early to let a word begin exactly at `from`.
-        var nfa = load64(handle + 8);
-        var sfrom = from;
-        if (sfrom > 0) { sfrom = sfrom - 1; }
-        var looking: i64 = 1;
-        while (looking == 1) {
-            if (sfrom > len) { return 0; }
-            var p = niyama_re2_search_at(nfa, line, len, sfrom);
-            if (p < 0) { return 0; }
-            var gs = niyama_re2_group_start(nfa, 2);
-            var ge = niyama_re2_group_end(nfa, 2);
-            if (gs >= from) {
-                store64(ms_ptr, gs);
-                store64(me_ptr, ge);
-                return 1;
-            }
-            sfrom = p + 1;
-        }
-        return 0;
-    }
-    # Checked after the search: the fixed engine, where every match of a literal
-    # has one length, and BRE -w (see `_gr_compile`).
+    if (wrap == GR_WRAP_WORD) { return _gr_word_find(handle, line, len, from, ms_ptr, me_ptr); }
+    # Checked after the search: the fixed engine, where every match of a literal has one
+    # length, BRE -x, and a BRE -w that could not be wrapped (see `_gr_compile`).
     var pos = from;
     var done: i64 = 0;
     while (done == 0) {
@@ -620,6 +620,8 @@ fn _gr_handle_find(handle, line, len, from, word_mode, xline_mode, ms_ptr, me_pt
                 store64(me_ptr, me);
                 return 1;
             }
+            # -x: the leftmost-longest match is not the line, so no match is.
+            if (xline_mode == 1) { return 0; }
             # Move past this match start to keep looking for an acceptable one.
             pos = ms + 1;
             if (pos > len) { done = 1; }
@@ -715,7 +717,7 @@ fn _gr_search_at(handle, line, len, from, match_end_ptr): i64 {
         }
         return p;
     }
-    var bp = niyama_bre_search_at(nfa, line, len, from);
+    var bp = kriya_bre_search(nfa, line, len, from);
     if (bp >= 0) {
         if (match_end_ptr != 0) {
             var be = niyama_bre_group_end(nfa, 0);
@@ -1188,6 +1190,7 @@ fn _gr_process_fd(fd, name, handles, n_handles, opts, term_byte): i64 {
     var truncated_warned: i64 = 0;
     var loop: i64 = 1;
     var early_exit: i64 = 0;
+    var undecided: i64 = 0;    # a search gave up in this file (src/lib/bre.cyr)
     # Single-byte line-terminator scratch buffer. term_byte is a constant
     # parameter, so fill it once here and reuse &tb at every emit site
     # (Cyrius hoists branch-local `var`s to the enclosing scope, so per-site
@@ -1247,7 +1250,13 @@ fn _gr_process_fd(fd, name, handles, n_handles, opts, term_byte): i64 {
                     var me: i64 = 0;
                     var matched = _gr_check_line(handles, n_handles, search_buf, line_len,
                       word_mode, xline_mode, &ms, &me, 0, 0);
-                    if (invert == 1) {
+                    # ⛔ A line the search gave up on is neither a match nor a non-match: -v
+                    # does not print it, nor -c -v count it. Another pattern that matched
+                    # settles it.
+                    var unsure = kriya_bre_gave_up();
+                    if (matched == 1) { unsure = 0; }
+                    if (unsure == 1) { undecided = 1; }
+                    elif (invert == 1) {
                         if (matched == 1) { matched = 0; } else { matched = 1; }
                     }
                     if (matched == 1) {
@@ -1308,6 +1317,7 @@ fn _gr_process_fd(fd, name, handles, n_handles, opts, term_byte): i64 {
                                         if (from > line_len) { more = 0; }
                                     }
                                 }
+                                if (kriya_bre_gave_up() == 1) { undecided = 1; }
                             }
                         } elif (ctx_active == 1) {
                             # Leading context first: the buffered lines are the
@@ -1376,8 +1386,8 @@ fn _gr_process_fd(fd, name, handles, n_handles, opts, term_byte): i64 {
                 k_write( 1, &tb, 1);
             }
         } elif (list_nomatch == 1) {
-            # -L: emit name only if NO matches were seen.
-            if (any_match == 0) {
+            # -L: emit name only if NO matches were seen, and every line was decided.
+            if (any_match == 0 && undecided == 0) {
                 if (quiet_mode == 0) {
                     k_write( 1, name, strlen(name));
                     var Lz[2];
@@ -1387,6 +1397,14 @@ fn _gr_process_fd(fd, name, handles, n_handles, opts, term_byte): i64 {
                 }
             }
         }
+    }
+    # ⛔ A backreference search that ran out of steps is an error, not "no match" (src/lib/bre.cyr).
+    # After an early exit the file has its answer, and no line of it is owed one.
+    if (undecided == 1 && early_exit == 0) {
+        var gname = name;
+        if (gname == 0) { gname = "(standard input)"; }
+        report_note("grep", gname, kriya_bre_gave_up_msg());
+        _gr_had_error = 1;
     }
     if (any_match == 1) { return 1; }
     if (list_nomatch == 1) {
