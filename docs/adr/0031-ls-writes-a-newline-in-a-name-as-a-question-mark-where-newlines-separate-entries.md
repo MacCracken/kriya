@@ -39,6 +39,10 @@ from the letter of POSIX's `-q`.
   of those again. A section header and the blank line before it keep their newlines. `--dired` with
   `--zero` is a usage error, exit 2.
 
+**Amended at 1.9.5: `find -print` on a terminal.** A control byte, or one that is not part of a valid UTF-8
+sequence, is shown as `?`, as GNU `find` does in a UTF-8 locale; a file name could drive the terminal. Valid
+UTF-8 is shown as it is whatever the locale says. Into a file or a pipe the bytes are the name's.
+
 ## Consequences
 
 - **Positive**

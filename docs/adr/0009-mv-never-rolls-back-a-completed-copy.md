@@ -45,8 +45,13 @@ source-removal step is reported and returns non-zero; whatever was copied stays.
 The rollback is kept for the case it was written for: **a failed copy**, where the source is intact
 and the destination is a fragment.
 
-This applies to both the directory and the regular-file branches of `_mv_cross_fs`, so the rule is
-one sentence rather than a per-branch judgement.
+This applies to both the directory and the regular-file branches of `_mv_cross_fs` (`_mv_across` and
+`_mv_dir_across` since 1.9.5), so the rule is one sentence rather than a per-branch judgement.
+
+**Amended at 1.9.5.** The copy goes to a new name beside the destination and is renamed into place, so a failed
+one takes away only what this command made: the old file is still there. An empty directory that a failed move
+had replaced is made again, with its mode. ⛔ A failed `close` is a failed copy; it was not looked at, and the
+source was then removed.
 
 ## Consequences
 

@@ -61,12 +61,16 @@ runs after the walk, in the order the `-exec`s were written.
 
 **Unchanged, and asserted as kriya's own answers:**
 - A usage error exits 2 ([ADR 0008](0008-posix-exit-code-policy.md)); GNU exits 1.
-- There is no `-l[N]`: [ADR 0002](0002-option-parsing-humans-and-agents.md) has no optional values,
-  and `-L N` is the same option. For the same reason `--max-lines 1 echo` reads `1` as the value,
+- There is no `-l[N]`: `-L N` is the same option, and `--max-lines` requires its value
+  ([ADR 0002](0002-option-parsing-humans-and-agents.md) rule 3). So `--max-lines 1 echo` reads `1` as the value,
   where GNU's `--max-lines` is `-l`'s long form and runs a command named `1`.
+- `xargs -I` never runs a command line in parts. A line the kernel refuses ends the run with exit 1; GNU splits
+  it and runs truncated commands, the last of them named by an argument (1.9.5).
 - A `-exec … ;` command that cannot run or is killed still makes find exit 1. GNU reports it and
   exits 0 in that form; POSIX asks for a non-zero status only in the `+` form.
-- On agnos, whose exec passes no arguments at all, ARG_MAX is the 131,072 floor.
+- On agnos a command line is at most 768 bytes: its `spawn#43` takes 1,024, and 16 strings, for the
+  arguments and the environment each (since agnos 1.57.6; amended at 1.9.5, when kriya first passed
+  them).
 
 ## Consequences
 
@@ -82,8 +86,7 @@ runs after the walk, in the order the `-exec`s were written.
   - An unmatched quote is an error.
   - `-0` passes empty items.
   - A failed exec stops the run.
-- **Neutral**: `-P` (roadmap 1.7.2) will need the batch builder to hand out command lines
-  concurrently. `--show-limits` already prints GNU's ceiling for it, 2,147,483,647.
+- **Neutral**: `-P`, added at 1.8.2, takes command lines from the same batch builder. `--show-limits` already prints GNU's ceiling for it, 2,147,483,647.
 
 ## Alternatives considered
 

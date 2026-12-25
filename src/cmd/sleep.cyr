@@ -12,54 +12,38 @@
 # parse one, sleep it, move on — makes `sleep 3600 bogus` block for an hour and
 # THEN report the bad operand. GNU returns in a millisecond; so does this.
 
-enum SleepChunk {
-    # ⛔ `sleep_ms` HANDS ITS ARGUMENT TO `poll(2)`, WHOSE TIMEOUT IS AN `int`.
-    # A 49.7-day request is 2^32 ms, which truncates to zero — measured before
-    # the fix: `kriya sleep 4294968` returned in **707 ms with exit 0**, having
-    # been asked for forty-nine days. ⚠ The failure is SILENT and it is the
-    # dangerous direction: a retry loop or a boot script believes it waited.
-    # ⚠ One day per chunk is 86,400,000 ms against `INT_MAX`'s 2,147,483,647 —
-    # a margin of **24.9x**, not the "four orders of magnitude" an earlier
-    # version of this comment claimed. The number is comfortable; the claim
-    # about it was arithmetic nobody had done.
-    SLEEP_CHUNK_MS = 86400000,
-}
+# The longest single wait, a day in microseconds. ⛔ The kernel's timeout can be a narrower number
+# than ours: while this used `poll(2)`, whose timeout is an `int`, `kriya sleep 4294968` — 2^32 ms,
+# forty-nine days — returned in 707 ms with exit 0. ⚠ That failure is silent, and it is the dangerous
+# direction: a retry loop or a boot script believes it waited.
+enum SleepChunk { SLEEP_CHUNK_US = 86400000000; }
 
-# Sleep `total` milliseconds in chunks small enough for `poll`'s int timeout.
-# ⛔ A DEADLINE, NOT A COUNTDOWN, AND THE DIFFERENCE IS THE DANGEROUS DIRECTION.
-# The obvious loop subtracts the chunk it ASKED for; `sleep_ms` returns 0 whether
-# `poll` timed out or came back early, so an early return would make the loop
-# sleep LESS than requested and report success.
+# Sleep `total` microseconds, never less.
 #
-# ⚠ Measured against GNU at 1.6.7: kriya was already exact — 2.00 s through a 1 s
-# SIGSTOP, and 2.00 s under 36 hammered SIGWINCH / SIGCONT / SIGURG / SIGCHLD —
-# but only because kriya installs NO HANDLER, so `poll` is never interrupted.
-# That is an ABSENCE, not a property of this code, and architecture 002's trigger
-# table plans flag-based handlers for the destructive utilities.
-#
-# ⭐ A monotonic deadline makes it correct by construction: an early return costs
-# one extra loop iteration instead of the remainder of the sleep. `clock_now_ms`
-# is CLOCK_MONOTONIC, so the deadline does not move when the wall clock is
-# stepped by NTP or `date -s` — which an epoch-based one would.
-fn _sleep_total_ms(total: i64): i64 {
-    var deadline = clock_now_ms() + total;
+# ⛔ AGAINST THE CLOCK, NOT A COUNTDOWN: a wait that ends early, on a signal, costs one more turn of
+# the loop, where subtracting what was ASKED for would sleep less and report success. The clock is
+# CLOCK_MONOTONIC, which NTP and `date -s` do not step.
+# ⛔ AND IN MICROSECONDS (1.9.5). The total was cut to whole milliseconds, so every sleep was up to
+# one short and `sleep 0.0009` did not sleep at all: a retry loop around it was a busy loop.
+fn _sleep_total_us(total: i64): i64 {
+    k_flush();
+    var from = clock_now_ns();
+    var ts[16];
     var going: i64 = 1;
     while (going == 1) {
-        var left = deadline - clock_now_ms();
+        # Rounded down, so that what is left is never understated.
+        var left = total - (clock_now_ns() - from) / 1000;
         if (left < 1) { going = 0; }
         else {
-            var chunk = left;
-            if (chunk > SLEEP_CHUNK_MS) { chunk = SLEEP_CHUNK_MS; }
-            sleep_ms(chunk);
+            if (left > SLEEP_CHUNK_US) { left = SLEEP_CHUNK_US; }
+            #ifdef CYRIUS_TARGET_AGNOS
+            left = (left + 999) / 1000 * 1000;             # its kernel sleeps whole milliseconds
+            #endif
+            store64(&ts, left / 1000000);
+            store64(&ts + 8, left % 1000000 * 1000);
+            sys_nanosleep(&ts, 0);
         }
     }
-    return 0;
-}
-
-fn _sleep_bad_operand(tok): i64 {
-    k_write( 2, "kriya sleep: error: invalid duration '", 38);
-    k_write( 2, tok, strlen(tok));
-    k_write( 2, "' (a non-negative number with an optional s/m/h/d suffix)\n", 58);
     return 0;
 }
 
@@ -69,16 +53,14 @@ fn cmd_sleep(start: i64): i64 {
     var n = kriya_argv_count();
 
     # ⛔ PASS ONE VALIDATES AND ACCUMULATES; NOTHING BLOCKS UNTIL IT FINISHES.
-    # ⚠ ACCUMULATED IN MICROSECONDS, converted to milliseconds ONCE at the end.
-    # Truncating each operand first is a wrong answer that summing made
-    # reachable: two thousand `0.0004` operands are 0.8 s under GNU and were
-    # 42 ms here, every one of them having rounded to zero on its own.
+    # ⚠ ACCUMULATED IN MICROSECONDS. Cutting each operand to milliseconds first is
+    # a wrong answer that summing made reachable: two thousand `0.0004` operands
+    # are 0.8 s under GNU and were 42 ms here, every one of them rounded to zero.
     var total: i64 = 0;
     var count: i64 = 0;
     var i = start;
     var no_more: i64 = 0;
     var failed: i64 = 0;
-    var saturated: i64 = 0;
     while (i < n) {
         var tok = kriya_arg(i);
         var consumed: i64 = 0;
@@ -97,23 +79,16 @@ fn cmd_sleep(start: i64): i64 {
             # -2 is "well-formed but past the ceiling", distinct from -1's
             # "malformed". Saturating matches GNU, which sleeps forever on
             # anything that overflows a double and never diagnoses it.
-            if (us == 0 - 2) {
-                saturated = 1;
-                us = KRIYA_DUR_MAX_US;
-            }
+            if (us == 0 - 2) { us = KRIYA_DUR_MAX_US; }
             if (us < 0) {
                 # ⚠ EVERY bad operand is named, not just the first — GNU emits
                 # one diagnostic per invalid operand and a caller fixing a
                 # generated command line wants all of them in one run.
-                _sleep_bad_operand(tok);
+                report_note("sleep", tok, "invalid duration (a non-negative number with an optional s/m/h/d suffix)");
                 failed = 1;
             } else {
-                if (total > KRIYA_DUR_MAX_US - us) {
-                    saturated = 1;
-                    total = KRIYA_DUR_MAX_US;
-                } else {
-                    total = total + us;
-                }
+                if (total > KRIYA_DUR_MAX_US - us) { total = KRIYA_DUR_MAX_US; }
+                else { total = total + us; }
                 count = count + 1;
             }
         }
@@ -125,13 +100,10 @@ fn cmd_sleep(start: i64): i64 {
     # GNU's answer is a getopt accident — its missing-operand check runs before
     # `--` is consumed — and it contradicts bare `sleep`, which GNU does reject.
     if (count == 0) {
-        k_write( 2, "kriya sleep: error: expected 1 positional argument(s), got 0\n", 61);
-        return EXIT_USAGE;
+        return report_usage("sleep", "missing operand", 0);
     }
 
-    if (total > 0) {
-        _sleep_total_ms(total / 1000);
-    }
+    _sleep_total_us(total);
     return EXIT_SUCCESS;
 }
 

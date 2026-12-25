@@ -128,7 +128,7 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
 
 - ⚠ *One utility, two code paths, one feature.* `cp` needed the backup hook in BOTH `_cp_one` and
   `_cp_file_at`; the second is only reachable under `-R`, so wiring one would have shipped
-  `cp -b` working and `cp -Rb` silently not.
+  `cp -b` working and `cp -Rb` silently not. (One path since 1.9.5, `_cp_make`.)
 
 - ⛔ *A quoting table measured for one caller is not measured for the next.* `ls` names can never
   contain `/`, so `/` was never in the set — and reusing it for diagnostics quoted every path in
@@ -399,6 +399,56 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
   review found it by being told to read the CALLERS. **Grep for the value (`errno == 32`), not the
   function name.**
 
+- ⛔ **A repair is new code, and gets its own hostile reader** (1.9.5). Three hundred repairs, each with a test that
+  failed before it, went to reviewers who had not made them. They came back with 94 problems, some twenty of them
+  regressions: `cp -Rf` onto two names of one file, a `mv` that lost a file when an inode number was used again,
+  `find -exec` refused where the walk held the last descriptor, `ln -b` failing in a directory it could not list.
+  **Every one was in the part of the fix its author had not thought of, so no test of the author's could show it.**
+- ⛔ **So is the reviewer's own patch.** One that made `sort -m -o F F G` safe was tested on three files; with more than one
+  merge can take, the last was handed on as it was, and that was F. Read what is handed back as if a stranger sent it (1.9.5).
+- ⛔ **Run every sentence of a CHANGELOG on the release it speaks of.** A dozen lines of 1.9.5's said that 1.9.4 lost, refused
+  or printed what it did not: they described a build from the middle of the work, or the audit's words shortened. The old
+  binary answers in a second (1.9.5).
+- ⛔ **Delete the error status and see whether anything notices** (1.9.5). 275 mutants were run against the
+  1.9.4 suite and 136 lived, 85 of them real gaps: a cross-filesystem `mv` that removed its source after
+  the copy had failed, `-b` going on when the backup could not be made, and read errors at exit 0 in
+  twelve utilities. The suite compared OUTPUT with GNU's, and a failure mostly has none. **Every error
+  path wants one test, with a good operand after the bad one**: `smoke-read-errors.sh`,
+  `smoke-write-errors.sh`, `smoke-backup.sh`.
+- ⛔ **A failure nobody can cause is a failure nobody has tested.** `close(2)` reporting a full disk, a
+  directory that stops being readable half way and a refused fork each exited 0 or lost a file.
+  `scripts/fault-run.py` answers one system call with an error, and a fault that never fires is a
+  failure of the TEST, so a case cannot pass by missing its call (1.9.5).
+- ⛔ **A test must not be able to do what it checks for.** `smoke-rm.sh` ran `rm -rf /` on the
+  developer's own root to see it refused, and went on after an earlier refusal had already failed.
+  Start with the spelling that cannot recurse, stop at the first wrong answer, and run the rest in a
+  container (1.9.5).
+- ⛔ **`$(cmd; echo $?)` under `set -e` is empty when `cmd` fails**, in dash and bash alike, so two of
+  them compare equal whatever the statuses were. Five suites had assertions of that shape. Write
+  `rc=0; cmd || rc=$?` (1.9.5).
+- ⚠ **A bare `sync` in a test waits for every mount on the machine.** `smoke-du.sh` hung for minutes
+  behind another project's disk. Sync the fixture's own files (1.9.5).
+- ⚠ **A batch hides what the first call of a process does.** The float fuzz ran fifty conversions in one
+  process, any earlier number had made the buffers, and `printf '%f' "'a"` alone crashed. State made on
+  first use has to be made by whoever READS it (1.9.5).
+- ⭐ **Give a differential fuzz a thousand cases to a process.** Three processes for each case cannot reach
+  a defect that is one in thirty thousand: `date -f FILE`, with a marker line after each string, found
+  three overflows that 18,000 single runs had missed (1.9.5).
+- ⭐ **Ask GNU the whole question at once.** `ls`'s colour, widths and quoting were each right alone, checked
+  case by case. Random trees under random options, compared byte for byte, found where they meet in
+  seconds (1.9.5).
+- ⛔ **A target that is only compiled is not supported.** On agnos `rm -r`, `cp -R`, `du`, `pwd` and `tee -a`
+  were all wrong, and `df` refused to run for the want of a call the kernel had gained releases before.
+  `scripts/agnos-run.py` answers agnos's system calls on Linux, so its arm of the code runs in CI (1.9.5).
+
+- ⛔ **A count that a fuzzer prints and does not fail on is where the next bug lives.** `difffuzz-grep.py` put
+  back-references into a category of their own, and two wrong answers sat in it. Every difference is either
+  explained by a rule that names its condition, or it fails (1.9.5).
+- ⚠ **`script(1)` cannot answer prompts.** It types all of its input at once, whether or not anything has asked. A
+  pty driver of twenty lines types an answer when its prompt has been read (`smoke-xargs.sh`, 1.9.5).
+- ⚠ **dash does not pass `trap '' CHLD` on to what it runs.** Eight cases tested nothing where `sh` is dash, as on the
+  CI runner. `env --ignore-signal=CHLD` does, and a case that reads `SigIgn` from `/proc` proves it (1.9.5).
+
 ### Measuring: the number, and the thing beside it
 
 - ⭐ *A change that must alter nothing is proven by a trace diff, not by green tests.* 1.8.4 swapped 40
@@ -468,6 +518,12 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
 - ⚠ *A note with no single implementation to check it against drifts.* architecture 001 had the
   operand and message fields the wrong way round, with four examples to match, describing something
   that never shipped in 38 utilities. It was caught by writing the one function the note describes.
+
+- ⛔ *"Of any length" is not "held whole".* The first cure for lines cut at 64 KiB was a buffer that grows, and
+  `cut -b1`, which had run in 2 MB, asked for 800 on one long line. Measure a repair's memory as well as its
+  output, on a line of 100 MB (1.9.5).
+- ⛔ *What reports that memory ran out must not need any.* The next small `alloc` after a large one that failed is
+  the one that crashes. Run every reader under `ulimit -v` at several limits: only some of them show it (1.9.5).
 
 ### A comment is a claim, and claims expire
 
@@ -677,6 +733,24 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
   `fallback_stat`, where ENOTDIR falls back too. Porting the second for both hid a link through a
   file behind exit 0 — `find -L t -name l` — where GNU says *Not a directory* and exits 1 (1.7.1).
 
+- ⛔ *An error that ends a loop needs a return value of its own.* `wk_next` tells "no more entries" from "the
+  read failed", and `du` asked only whether it was above 0, so a directory it could not finish reading
+  gave a total that was too small, at exit 0. Every caller of a "next" function is worth one test with the
+  read failing (1.9.5).
+- ⛔ *A result that means "no answer" must not be "false".* `!` turns it into "true", with `-delete` behind it. In
+  `find` that was a failed fork, a lost wait status, a `-type` that does not exist, a directory `-empty` could
+  not read, and an owner database that could not be opened (1.9.5).
+- ⛔ *Two names for one file is the case every copy, move and link forgets.* `cp -Rf` onto a tree sharing
+  inodes, `ln -sf a a`, `mv link target`, `cp -b a~ a`: each destroyed the only copy at exit 0, each through
+  a separate piece of code. Compare device and inode after following, before anything is unlinked,
+  truncated or renamed over, in ONE helper that every arm calls (1.9.5).
+- ⛔ *What an operation does on one file system it has to do across two.* `mv` replaces a NAME with
+  rename(2); its fallback opened the destination and wrote through whatever link was there. The result
+  depended on where the source happened to live (1.9.5).
+- ⛔ *Fetching what the output does not show is a cost, and an error for nothing.* `ls` asked about every
+  entry and read every link for a plain listing of names. The call that made it slow also made it exit 1 in
+  a directory it could read (1.9.5).
+
 ### Cyrius specifics
 
 - ⛔ *`match` is a reserved keyword in Cyrius.* Costs one build. Worth knowing before naming a
@@ -686,6 +760,10 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
   `(dev & 0xff) | ((dev >> 12) & ~0xff)` returned as `unsigned int`, so the mask is effectively
   32 bits. Ported literally to i64 it carries the MAJOR's top bits into the minor. Spell the width
   (`0xffffff00`), and test with both halves at full width — the realistic values never set the bits.
+- ⛔ **The least i64 stays negative when it is negated.** Take a digit after `% 10` and give THAT its sign; and
+  test the sum of two numbers before it is made, not after it has wrapped (1.9.5).
+- ⛔ **`var x[N]` is N bytes in a function and N words at the top level.** `scripts/guard-build.py`, which puts
+  an unmapped page after every array, reported faults in two correct globals until it knew that (1.9.5).
 - ⛔ **A mechanical rewrite must not reach its own wrapper.** Replacing every `k_write( 1, ` in
   `ls.cyr` with `_ls_out(` also rewrote `_ls_out`'s body into a call to itself, and every `ls` hung.
   Exclude the wrapper from the substitution, then read the wrapper.
@@ -980,6 +1058,9 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
   `dirchownmod` restoring only some of what that cleared (`+w` ends 777, `=rwx` 755). The test
   had to be re-derived from `find -perm`, where GNU calls `mode_adjust` and nothing else (1.7.1).
 
+- ⚠ **Run a smoke script against the oldest GNU the CI may have**, by copying its binary out of the container
+  into `PATH`. Two comparisons that were right for 9.12 were wrong for 9.4 (1.9.5).
+
 ## The compiler watchlist
 
 Not a milestone that closes: a **standing list of the ways the Cyrius compiler and kriya interact
@@ -1079,7 +1160,7 @@ Standing, low-drama: no negative literals (write `(0 - N)`), no mixed `&&`/`||` 
 `var x = 42;` takes the static-init fast path while `var x = f();` consumes one of the 4,096
 initialized-globals slots.
 
-**M15h — `>>` is an ARITHMETIC shift, so one multiply into the sign bit poisons every mask below it.**
+**M15h — `>>` was taken for an ARITHMETIC shift; one multiply into the sign bit still poisons what is computed from it.**
 ⚠ **Measured at 1.9.4: `>>` is LOGICAL**, at 6.7.24 and at 6.7.18 alike (`(0 - 8) >> 1` is positive), and `>>>`
 is the arithmetic one. The rule below stays, because masking after the shift is right under either reading;
 what a negative operand now gives is a large positive number, not a negative one. ⛔ Nobody had probed the

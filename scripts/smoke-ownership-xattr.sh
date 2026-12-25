@@ -554,7 +554,7 @@ if [ -n "$OTHERFS" ]; then
 
         # ⚠ And the DIRECTORY form, which takes a different path entirely — a
         # recursive copy followed by a recursive remove, rather than one
-        # `_cp_one`. The metadata has to survive on the directory itself as well
+        # file's copy. The metadata has to survive on the directory itself as well
         # as on what is inside it.
         for impl in kriya gnu; do
             rm -rf "$mvdir/tree"
@@ -676,7 +676,7 @@ else
 fi
 
 # ⛔ A DESTINATION FILESYSTEM WITH NO XATTR SUPPORT MADE `mv` LEAVE THE FILE IN
-# BOTH PLACES. The restore failed, `_mv_cross_fs` returned before the unlink, and
+# BOTH PLACES. The restore failed, the move returned before the unlink, and
 # a move did not move. GNU says nothing there and removes the source; only an
 # explicit `--preserve=xattr` reports.
 if [ "$HAVE_USERNS" = yes ] && [ "$HAVE_XATTR" = yes ]; then
@@ -710,6 +710,27 @@ if [ "$HAVE_USERNS" = yes ] && [ "$HAVE_XATTR" = yes ]; then
     fi
 else
     skip "no user namespace or no xattrs — the no-xattr destination is unverified"
+fi
+
+# ⛔ AND AS ROOT `mv` REFUSED TO MOVE where the owner cannot be kept (1.9.5): to vfat and exfat, always. It is
+# reported, and the file is moved. In the namespace a file of an unmapped group stands for that.
+if [ "$HAVE_USERNS" = yes ] && [ -n "$SECGROUP" ]; then
+    rm -rf own_mv; echo own > own_mv; chgrp "$SECGROUP" own_mv
+    ownout=$(unshare -Urm sh -c '
+        cd "$1"
+        rm -rf ram; mkdir ram
+        mount -t ramfs r ram 2>/dev/null || exit 7
+        rc=0; "$2" mv own_mv ram/m 2>oerr || rc=$?
+        printf "%s|%s|%s|%s\n" "$rc" "$([ -e own_mv ] && echo left || echo moved)" \
+            "$(cat ram/m 2>/dev/null)" "$(grep -c "ownership" oerr)"
+    ' _ "$WORK" "$BIN" 2>/dev/null) || ownout=""
+    if [ -n "$ownout" ]; then
+        expect_eq "mv as root, the owner cannot be kept: moved, and said" "0|moved|own|1" "$ownout"
+    else
+        skip "could not mount a ramfs in a namespace — mv without the owner is unverified"
+    fi
+else
+    skip "no user namespace or no secondary group — mv without the owner is unverified"
 fi
 
 # ⛔ A FAILED OWNERSHIP PRESERVATION IS REPORTED WHEN WE HAD THE PRIVILEGE TO
@@ -796,7 +817,7 @@ expect_eq "the xattr diagnostic never ends in a bare colon" "0" \
 # ⚠ The `-p` line specifically: since 1.6.13 `--no-preserve` names ownership
 # too, so a bare count of the word is 2.
 expect_eq "cp --help names ownership" "1" \
-          "$("$BIN" cp --help 2>&1 | grep -c -- '--preserve .*ownership')"
+          "$("$BIN" cp --help 2>&1 | grep -c -- '--preserve\[=VALUE\] .*ownership')"
 expect_eq "the refusal message lists all five" "1" \
           "$("$BIN" cp --preserve=nosuch own.txt zz 2>&1 | grep -c 'mode, ownership, timestamps, links, xattr')"
 

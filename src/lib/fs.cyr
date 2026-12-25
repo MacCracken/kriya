@@ -7,13 +7,6 @@
 # by a symlink between the lstat that classified it and the open that
 # descends fails with `ELOOP`, never silently follows.
 #
-# Stdlib wrappers for the `*at()` family and the AT_* / UTIME_*
-# constants are pending Cyrius proposal
-# `2026-05-17-syscalls-at-family-stdlib`. Until they land, these
-# wrappers carry the Linux x86_64 syscall numbers inline as decimal
-# literals. When the proposal accepts, the file sweeps to use
-# `sys_openat` / `sys_unlinkat` / etc. — by name, no number magic.
-#
 # This file is filesystem-aware; pure path operations stay in
 # `src/lib/path.cyr` (no overlap).
 #
@@ -144,32 +137,107 @@ fn fs_perms(stat_buf): i64 {
 
 # --- syscall wrappers ----------------------------------------------
 #
-# All return Linux convention (`<0` is `-errno`).
+# All return Linux convention (`<0` is `-errno`). The Linux arms call the stdlib's `sys_*at`, which
+# carries each architecture's number.
 #
-# Numbers below are x86_64. When the stdlib at-family lands these
-# become per-arch-routed; until then, x86_64-only (the kriya build
-# target today).
+# ⛔ agnos HAS NO CALL THAT TAKES A DIRECTORY DESCRIPTOR AND A NAME, and until 1.9.5 each wrapper
+# below answered -ENOSYS for one: `rm -r` and `cp -R` failed on every directory that was not empty,
+# and `du` stopped one level down, on the system kriya is written for. `find` and `grep -r` worked
+# because each carried its own path-based branch.
+# So the wrappers do it for all of them: `fs_openat` notes the path of every descriptor it returns,
+# and a name relative to a descriptor is joined to that path. ⚠ By path every directory on the way is
+# looked up again, so ADR 0027's guarantee, that a directory swapped for a link during the walk
+# cannot lead it elsewhere, holds on Linux only. ⚠ Nor does AO_NOFOLLOW count there when a directory is
+# opened on ext2 (filed, roadmap § agnos kernel gaps): lstat#102 before the open is the whole guard.
+#ifdef CYRIUS_TARGET_AGNOS
+var _fs_fdpath = 0;        # per descriptor: a growing buffer (see `_fs_room`)
+var _fs_join[4];           # two of them, for the calls that take two names
 
-# NOTE on the agnos branches below: agnos has NO dirfd-relative *at()
-# calls and NO per-process cwd — only PATH-BASED syscalls (wrapped as
-# k_open/k_stat/k_unlink/… in sys.cyr). So each *at wrapper routes to
-# the path-based k_* when `dirfd == AT_FDCWD` (-100) — the top-level
-# entry point, where the recursive walk seeds from an ABSOLUTE path —
-# and returns -ENOSYS (-38) for any real dirfd (mid-recursion,
-# relative-to-fd), which agnos cannot satisfy. Net effect: single-level
-# / absolute-path ops work; dirfd-relative recursion fails cleanly at
-# depth instead of misbehaving. The Linux branch (#ifndef) calls the stdlib
-# `sys_*at` wrapper, which carries each arch's number (1.7.2: the raw x86
-# numbers 257/258/264/265/266/267/268 are unassigned or OTHER calls on
-# aarch64 — renameat 264 is name_to_handle_at, fchmodat 268 is setns).
+fn _fs_fdpath_note(fd, path): i64 {
+    if (fd < 0) { return 0; }
+    if (fd > 63) { return 0; }
+    if (_fs_fdpath == 0) {
+        _fs_fdpath = alloc(64 * 16);
+        var i: i64 = 0;
+        while (i < 128) { store64(_fs_fdpath + i * 8, 0); i = i + 1; }
+    }
+    # ⛔ `P/child/..`, the way a walk goes back up, IS NOTED AS `P`. Kept as it was, it named the parent
+    # through a directory that `rm -r` and `find -delete` remove next, so both stopped half done in any
+    # tree deeper than the walk keeps open; and every return made it longer (1.9.5).
+    var n = strlen(path);
+    var full = n;
+    var cut: i64 = 1;                                      # `P/child/../` and `P/child/../.` too
+    while (cut == 1) {
+        cut = 0;
+        while (n > 1 && load8(path + n - 1) == 47) { n = n - 1; cut = 1; }
+        if (n > 2 && load8(path + n - 1) == 46) { if (load8(path + n - 2) == 47) { n = n - 1; cut = 1; } }
+    }
+    if (n <= 3) { n = full; }
+    elif (memeq(path + n - 3, "/..", 3) == 0) { n = full; }
+    if (n > 3 && memeq(path + n - 3, "/..", 3) == 1) {
+        var s = _path_last(path, n - 3);
+        var plain: i64 = 1;
+        if (load8(path + s) == 46) {
+            if (n - 3 - s == 1 || memeq(path + s, "../", 3) == 1) { plain = 0; }
+        }
+        # ⛔ Nor where `child` is a link, whose `..` is not P: `cp -R link/.. d` copied the files of the
+        # same names in the wrong directory, at exit 0 (1.9.5).
+        if (n - 3 > s && plain == 1) {
+            var st[144];
+            if (k_lstat(_fs_put(&_fs_join + 16, 0, path, n - 3), &st) != 0) { plain = 0; }
+            elif (fs_is_lnk(&st) == 1) {
+                # ...unless it is, for a link to a directory beside it, which `-delete` may remove first.
+                var up[144];
+                var pn = _path_trim(path, s);
+                var par = "/";
+                if (s == 0) { par = "."; }
+                elif (pn > 0) { par = _fs_put(&_fs_join + 16, 0, path, pn); }
+                if (k_stat(path, &st) != 0) { plain = 0; }
+                elif (k_stat(par, &up) != 0) { plain = 0; }
+                elif (fs_same_file(&st, &up) == 0) { plain = 0; }
+            }
+        }
+        if (n - 3 > s && plain == 1) {
+            n = _path_trim(path, s);
+            if (n == 0) {
+                n = 1;
+                if (s == 0) { path = "."; }                # `child/..`
+            }
+        }
+    }
+    _fs_put(_fs_fdpath + fd * 16, 0, path, n);
+    return 0;
+}
+
+# The path that stands for `path` relative to `dirfd`; `which` picks the buffer it is built in.
+# 0 for a descriptor `fs_openat` did not open.
+fn _fs_ap(dirfd, path, which): i64 {
+    if (dirfd == k_at_fdcwd()) { return path; }
+    if (load8(path) == 47) { return path; }
+    if (dirfd < 0) { return 0; }
+    if (dirfd > 63) { return 0; }
+    if (_fs_fdpath == 0) { return 0; }
+    var d = load64(_fs_fdpath + dirfd * 16);
+    if (d == 0) { return 0; }
+    if (load8(path) == 0) { return d; }                    # AT_EMPTY_PATH: the descriptor itself
+    var dl = strlen(d);
+    var b = &_fs_join + which * 16;
+    _fs_put(b, 0, d, dl);
+    if (load8(d + dl - 1) != 47) { _fs_put(b, dl, "/", 1); dl = dl + 1; }
+    return _fs_put(b, dl, path, strlen(path));
+}
+#endif
 
 fn fs_openat(dirfd, path, flags, mode): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    if (dirfd == k_at_fdcwd()) { return k_open(path, flags, mode); }
-    return 0 - 38;                               # no open-relative-to-fd on agnos (ENOSYS)
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    var fd = k_open(p, flags, mode);
+    _fs_fdpath_note(fd, p);
+    return fd;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_openat(dirfd, path, flags, mode);            # stdlib: x86 257, aarch64 56
+    return k_opened(sys_openat(dirfd, path, flags, mode), dirfd, path, flags); # stdlib: x86 257, aarch64 56
     #endif
 }
 
@@ -177,9 +245,10 @@ fn fs_openat(dirfd, path, flags, mode): i64 {
 # lstat-equivalent, 0 for stat-equivalent.
 fn fs_fstatat(dirfd, path, buf, flags): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # agnos has no symlinks, so the NOFOLLOW flag is irrelevant → k_stat.
-    if (dirfd == k_at_fdcwd()) { return k_stat(path, buf); }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    if ((flags & 256) != 0) { return k_lstat(p, buf); }
+    return k_stat(p, buf);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return _k_stat_norm(sys_fstatat(dirfd, path, buf, flags), buf);
@@ -188,125 +257,48 @@ fn fs_fstatat(dirfd, path, buf, flags): i64 {
 
 fn fs_lstat_at(dirfd, path, buf): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    if (dirfd == k_at_fdcwd()) { return k_lstat(path, buf); }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    return k_lstat(p, buf);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return _k_stat_norm(sys_fstatat(dirfd, path, buf, 256), buf);   # AT_SYMLINK_NOFOLLOW
     #endif
 }
 
-# stat a directory ENTRY identified by (dirfd, name) during a readdir walk.
-# `fullpath` is the entry's absolute path (dirpath joined with name) — the
-# caller already has it. follow=1 -> stat (deref), 0 -> lstat. Linux uses the
-# dirfd-relative *at (TOCTOU-safe per ADR 0003); agnos has no dirfd-relative
-# call, so it stats `fullpath` directly (no symlinks there, so no TOCTOU gap).
-# This is what lets ls -l / du show real metadata on agnos, where a real-dirfd
-# fs_lstat_at would return -38.
-fn fs_stat_entry(dirfd, fullpath, name, buf, follow): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    if (follow == 1) { return k_stat(fullpath, buf); }
-    return k_lstat(fullpath, buf);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+# stat (`follow` 1) or lstat (0) of `name` in `dirfd`.
+fn fs_stat_at(dirfd, name, buf, follow): i64 {
     if (follow == 1) { return fs_fstatat(dirfd, name, buf, 0); }
     return fs_lstat_at(dirfd, name, buf);
-    #endif
-}
-
-# Open a directory ENTRY for traversal during a readdir walk, the peer of
-# `fs_stat_entry` above and with the same bargain: Linux descends from the
-# `dirfd` with the bare `name` (TOCTOU-safe per ADR 0003), agnos opens
-# `fullpath` because it has no dirfd-relative call at all.
-#
-# ⛔ WHY THE PAIR EXISTS RATHER THAN JUST `fs_opendir_nofollow`. Re-opening an
-# accumulated PATH at each descent means every ancestor component is resolved
-# again, so a directory swapped for a symlink mid-walk redirects the walk out of
-# the tree. `O_NOFOLLOW` does not help — it guards only the FINAL component.
-# `rm`, `cp` and `find` have always descended from a parent fd; `grep -r` was the
-# one walk still re-resolving by path, and it could be steered into `/etc`.
-#
-# ⚠ `fs_opendir_nofollow(real_dirfd, …)` answers -ENOSYS on agnos, so a walk
-# built on it alone fails at depth 1 there. That is what this wrapper exists to
-# avoid: pass BOTH and each target uses the half it can.
-fn fs_open_entry_dir(dirfd, fullpath, name): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return k_open(fullpath, FS_O_DIRECTORY, 0);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return fs_opendir_nofollow(dirfd, name);
-    #endif
-}
-
-# Same bargain for a regular file being read during a walk:
-# O_RDONLY | O_NOFOLLOW, dirfd-relative on Linux and path-based on agnos.
-fn fs_open_entry_file(dirfd, fullpath, name): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return k_open(fullpath, FS_O_NOFOLLOW, 0);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return fs_openat(dirfd, name, FS_O_NOFOLLOW, 0);   # O_RDONLY | O_NOFOLLOW
-    #endif
-}
-
-# Open a directory for traversal in the safe shape required by
-# ADR 0003: O_RDONLY | O_DIRECTORY | O_NOFOLLOW. The mode argument
-# is unused for read-only opens but the syscall signature wants it.
-fn fs_opendir_nofollow(dirfd, name): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    # Pass O_DIRECTORY (k_open maps it to agnos AO_DIRECTORY) so the kernel
-    # returns a getdents-capable dir fd; O_NOFOLLOW is moot (no symlinks).
-    if (dirfd == k_at_fdcwd()) { return k_open(name, FS_O_DIRECTORY, 0); }
-    return 0 - 38;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    # O_RDONLY | O_DIRECTORY | O_NOFOLLOW — per-arch values, see `FS_O_DIRECTORY` above.
-    return sys_openat(dirfd, name, FS_O_DIRECTORY | FS_O_NOFOLLOW, 0);
-    #endif
-}
-
-# Open a DESTINATION directory — one that entries will be created in (1.6.13).
-#
-# ⛔ `O_RDONLY` NEEDS THE READ BIT, AND CREATING ENTRIES DOES NOT. A directory at
-# 0300 — write and search, no read — is one its owner can put files into and not
-# list, and GNU `cp -R` merges into it; kriya opened every destination
-# `O_RDONLY | O_DIRECTORY`, got EACCES, and copied nothing. So the read-only form
-# comes first — it is what every caller always had, it costs the common path
-# nothing, and it is a descriptor `fchmod` accepts — and on EACCES alone, the
-# `O_PATH` form, which needs no permission on the directory itself and is still
-# a `dirfd` for `openat`, `mkdirat`, `symlinkat` and `unlinkat`.
-# ⚠ `O_PATH | O_NOFOLLOW | O_DIRECTORY` on a symlink is ENOTDIR — measured, it
-# does not return a descriptor for the link — so ADR 0003 holds on this route.
-# ⚠ An `O_PATH` descriptor refuses `fchmod`, `fchown`, `futimens` and
-# `fsetxattr` with EBADF; the `fs_fd_*` helpers below take either kind.
-fn fs_opendir_dest(dirfd, name): i64 {
-    var fd = fs_opendir_nofollow(dirfd, name);
-    #ifndef CYRIUS_TARGET_AGNOS
-    if (fd == (0 - 13)) {
-        fd = fs_openat(dirfd, name, FS_O_PATH | FS_O_DIRECTORY | FS_O_NOFOLLOW, 0);
-    }
-    #endif
-    return fd;
 }
 
 fn fs_mkdirat(dirfd, path, mode): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    if (dirfd == k_at_fdcwd()) { return k_mkdir(path, mode); }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    return k_mkdir(p, mode);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_mkdirat(dirfd, path, mode);                  # stdlib: x86 258, aarch64 34
     #endif
 }
 
+# 0 when the permissions of `name` in `dirfd` refuse writing to it, 1 otherwise, any other trouble
+# included: the call that follows reports that. What `rm` and `mv` ask about before they go on.
+fn fs_may_write_at(dirfd, name): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (syscall(SYS_FACCESSAT, dirfd, name, 2, 0) == (0 - 13)) { return 0; }       # W_OK, EACCES
+    #endif
+    return 1;                                              # agnos has no permission model
+}
+
 # unlinkat with flags: 0 for files, AT_REMOVEDIR=512 for empty dirs.
 fn fs_unlinkat(dirfd, path, flags): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    if (dirfd == k_at_fdcwd()) {
-        if ((flags & 512) != 0) { return k_rmdir(path); }   # AT_REMOVEDIR
-        return k_unlink(path);
-    }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    if ((flags & 512) != 0) { return k_rmdir(p); }         # AT_REMOVEDIR
+    return k_unlink(p);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_unlinkat(dirfd, path, flags);
@@ -315,11 +307,11 @@ fn fs_unlinkat(dirfd, path, flags): i64 {
 
 fn fs_linkat(old_dirfd, old_path, new_dirfd, new_path, flags): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # Path-based k_link needs BOTH dirfds at AT_FDCWD (no relative resolution).
-    if (old_dirfd == k_at_fdcwd()) {
-        if (new_dirfd == k_at_fdcwd()) { return k_link(old_path, new_path); }
-    }
-    return 0 - 38;
+    var op = _fs_ap(old_dirfd, old_path, 0);
+    var np = _fs_ap(new_dirfd, new_path, 1);
+    if (op == 0) { return 0 - 9; }
+    if (np == 0) { return 0 - 9; }
+    return k_link(op, np);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_linkat(old_dirfd, old_path, new_dirfd, new_path, flags);   # stdlib: x86 265, aarch64 37
@@ -328,9 +320,9 @@ fn fs_linkat(old_dirfd, old_path, new_dirfd, new_path, flags): i64 {
 
 fn fs_symlinkat(target, dirfd, link): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # k_symlink returns -38 on agnos (no symlinks) regardless of dirfd.
-    if (dirfd == k_at_fdcwd()) { return k_symlink(target, link); }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, link, 0);
+    if (p == 0) { return 0 - 9; }
+    return k_symlink(target, p);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     #ifdef CYRIUS_ARCH_AARCH64
@@ -344,22 +336,21 @@ fn fs_symlinkat(target, dirfd, link): i64 {
     #endif
 }
 
-fn fs_fchmodat(dirfd, path, mode, flags): i64 {
+# A FIFO, a socket or a device node (`mode` with its type bits, `dev` the device number).
+fn fs_mknodat(dirfd, path, mode, dev): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # k_chmod returns -38 on agnos (no mode bits) regardless of dirfd.
-    if (dirfd == k_at_fdcwd()) { return k_chmod(path, mode); }
-    return 0 - 38;
+    return 0 - 38;                                          # agnos has none of them
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_fchmodat(dirfd, path, mode, flags);          # stdlib: x86 268, aarch64 53
+    return sys_mknodat(dirfd, path, mode, dev);
     #endif
 }
 
 fn fs_utimensat(dirfd, path, times, flags): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # k_utimensat returns -38 on agnos (no utimensat) regardless of dirfd.
-    if (dirfd == k_at_fdcwd()) { return k_utimensat(dirfd, path, times, flags); }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    return k_utimensat(k_at_fdcwd(), p, times, flags);     # -ENOSYS: agnos has none
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_utimensat(dirfd, path, times, flags);
@@ -368,9 +359,9 @@ fn fs_utimensat(dirfd, path, times, flags): i64 {
 
 fn fs_readlinkat(dirfd, path, buf, bufsize): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # k_readlink returns -38 on agnos (no symlinks) regardless of dirfd.
-    if (dirfd == k_at_fdcwd()) { return k_readlink(path, buf, bufsize); }
-    return 0 - 38;
+    var p = _fs_ap(dirfd, path, 0);
+    if (p == 0) { return 0 - 9; }
+    return k_readlink(p, buf, bufsize);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     #ifdef CYRIUS_ARCH_AARCH64
@@ -381,6 +372,17 @@ fn fs_readlinkat(dirfd, path, buf, bufsize): i64 {
     return syscall(267, dirfd, path, buf, bufsize);         # linux readlinkat #267
     #endif
     #endif
+}
+
+# 1 when `r`, what an lstat, a stat or an open answered, means that there is nothing there. ⛔ ONLY
+# ENOENT DOES: taking every failure for it wrote over a destination that could not be examined.
+# ⚠ agnos has one answer, -1, for every failure.
+fn fs_absent(r): i64 {
+    if (r == (0 - 2)) { return 1; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (r == (0 - 1)) { return 1; }
+    #endif
+    return 0;
 }
 
 # rename(2): rename within a filesystem. Cross-FS returns -EXDEV (-18),
@@ -394,18 +396,38 @@ fn fs_rename(oldpath, newpath): i64 {
     #endif
 }
 
-# renameat(2): rename rooted at explicit dirfds. SYS_RENAMEAT = 264.
-fn fs_renameat(old_dirfd, oldpath, new_dirfd, newpath): i64 {
+# renameat(2), rooted at open directories.
+fn fs_renameat(old_dirfd, old_path, new_dirfd, new_path): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # Path-based k_rename needs BOTH dirfds at AT_FDCWD (no relative resolution).
-    if (old_dirfd == k_at_fdcwd()) {
-        if (new_dirfd == k_at_fdcwd()) { return k_rename(oldpath, newpath); }
-    }
-    return 0 - 38;
+    var op = _fs_ap(old_dirfd, old_path, 0);
+    var np = _fs_ap(new_dirfd, new_path, 1);
+    if (op == 0) { return 0 - 9; }
+    if (np == 0) { return 0 - 9; }
+    return k_rename(op, np);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_renameat(old_dirfd, oldpath, new_dirfd, newpath);   # stdlib: x86 264, aarch64 38
+    return sys_renameat(old_dirfd, old_path, new_dirfd, new_path);
     #endif
+}
+
+# ...that never replaces: -EEXIST when `new_path` is there. ⭐ renameat2(2) with RENAME_NOREPLACE, so
+# a file made after the caller looked is safe too. ⚠ Where the file system or the kernel has no such
+# flag it is a look and then a rename, which is what every caller did by itself until 1.9.5.
+fn fs_renameat_new(old_dirfd, old_path, new_dirfd, new_path): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_ARCH_AARCH64
+    var r = syscall(276, old_dirfd, old_path, new_dirfd, new_path, 1);
+    #endif
+    #ifndef CYRIUS_ARCH_AARCH64
+    var r = syscall(316, old_dirfd, old_path, new_dirfd, new_path, 1);
+    #endif
+    if (r != (0 - 22) && r != (0 - 38) && r != (0 - 95)) { return r; }     # EINVAL, ENOSYS, EOPNOTSUPP
+    #endif
+    var st[144];
+    var lr = fs_lstat_at(new_dirfd, new_path, &st);
+    if (lr == 0) { return 0 - 17; }
+    if (fs_absent(lr) == 0) { return lr; }
+    return fs_renameat(old_dirfd, old_path, new_dirfd, new_path);
 }
 
 fn fs_close(fd): i64 {
@@ -473,17 +495,16 @@ fn fs_dent_is_dotdot(ent): i64 {
 #                              last component is treated as "would-be
 #                              created here" so the canonical path is
 #                              defined even if the target doesn't yet).
-#   FS_REALPATH_ALLOW_MISSING  no component need exist; once we hit
-#                              an ENOENT, we stop lstat'ing and append
-#                              the rest as text (`realpath -m`).
+#   FS_REALPATH_ALLOW_MISSING  no component need exist; one that cannot be
+#                              looked at is taken as no symlink, and the walk
+#                              goes on (`realpath -m`).
 #
-# Returns the result LENGTH (excluding the null terminator) on success.
-# Returns a negative -errno on failure:
+# Returns the path, or a negative errno:
 #   -ENOENT (-2)         a required component is missing per `mode`.
-#   -ENAMETOOLONG (-36)  result wouldn't fit in `out_bufsize`.
+#   -ENOTDIR (-20)       a component used as a directory is not one.
 #   -ELOOP (-40)         more than 40 symlink resolutions (cycle or
 #                        pathologically deep chain).
-#   other negative errno propagated from lstat/readlink/getcwd.
+#   -ENOMEM, and whatever lstat, readlink or getcwd answered.
 
 enum FsRealpathMode {
     FS_REALPATH_REQUIRE_ALL    = 0;
@@ -518,6 +539,58 @@ fn _fs_strip_last_component(result, ri): i64 {
     return p;
 }
 
+# ── A buffer that grows ──────────────────────────────────────────────
+# Two words, zero to begin with: its block, and the block's size. The ones below belong to the
+# process and are used again by every call. ⛔ Until 1.9.5 `fs_realpath` took 32 KiB of new memory
+# per call and 64 KiB more per symlink, none of it given back: `realpath` over 50,000 names used
+# 1.6 GB, and died of SIGSEGV under a memory limit.
+
+# Room for `need` bytes, keeping the first `used`. The block, or 0 when there is no memory.
+fn _fs_room(b, used, need): i64 {
+    var cap = load64(b + 8);
+    if (need <= cap) { return load64(b); }
+    var ncap = _fs_grow_cap(4096, need);
+    var nb = alloc(ncap);
+    if (nb == 0) { return 0; }
+    if (used > 0) { memcpy(nb, load64(b), used); }
+    store64(b, nb);
+    store64(b + 8, ncap);
+    return nb;
+}
+
+# The `n` bytes at `s`, and a NUL, at offset `at`. The block, or 0.
+fn _fs_put(b, at, s, n): i64 {
+    var p = _fs_room(b, at, at + n + 1);
+    if (p == 0) { return 0; }
+    memcpy(p + at, s, n);
+    store8(p + at + n, 0);
+    return p;
+}
+
+var _fs_par[2];
+
+# The directory `path`'s last component is in, as text: all of `path` before it, or `.`. In one
+# buffer, which the next call uses again.
+fn fs_parent_path(path): i64 {
+    var n = path_basename_ptr(path) - path;
+    if (n == 0) { return "."; }
+    return _fs_put(&_fs_par, 0, path, n);
+}
+
+# 1 when `a` in `adfd` and `b` in `bdfd` are one DIRECTORY ENTRY: the same last component in the same
+# directory, however each was spelled (`f`, `./f`, `d/../f`). ⚠ Not "the same file": two hard links are
+# one file and two entries, and moving one of them aside leaves the other.
+fn fs_same_entry(adfd, a, bdfd, b): i64 {
+    var n = path_basename_len(a);
+    if (path_basename_len(b) != n) { return 0; }
+    if (memeq(path_basename_ptr(a), path_basename_ptr(b), n) == 0) { return 0; }
+    var sa[144];
+    var sb[144];
+    if (fs_fstatat(adfd, fs_parent_path(a), &sa, 0) != 0) { return 0; }
+    if (fs_fstatat(bdfd, fs_parent_path(b), &sb, 0) != 0) { return 0; }
+    return fs_same_file(&sa, &sb);
+}
+
 # Smallest doubling of `cap` that reaches `need`.
 fn _fs_grow_cap(cap, need): i64 {
     var c = cap;
@@ -526,313 +599,240 @@ fn _fs_grow_cap(cap, need): i64 {
     return c;
 }
 
-# Copy `used` bytes of `buf` into a fresh `need`-byte allocation.
-# ⚠ Bump allocation, so the old block is not reclaimed. `realpath` is one-shot
-# per process and grows at most a handful of times, so the waste is bounded and
-# the alternative (a free-list for a path buffer) is not worth the machinery.
-fn _fs_regrow(buf, used, need): i64 {
-    var nb = alloc(need);
-    memcpy(nb, buf, used);
-    return nb;
+var _fs_cwd[2];
+
+# The working directory as a string that lasts until the next call, or a negative errno.
+fn fs_getcwd(): i64 {
+    var b = _fs_room(&_fs_cwd, 0, 4096);
+    if (b == 0) { return 0 - 12; }
+    var n = k_getcwd(b, 4096);
+    if (n > 0) { return b; }
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (n == (0 - 36)) { return _fs_getcwd_walk(); }       # ENAMETOOLONG: the kernel stops at 4096
+    if (n == (0 - 34)) { return _fs_getcwd_walk(); }       # ERANGE
+    #endif
+    return n;
 }
 
-fn fs_realpath(input, mode, out_buf, out_bufsize): i64 {
+#ifndef CYRIUS_TARGET_AGNOS
+# The working directory by name, from the inside out, as glibc's `getcwd` finds one the kernel will
+# not print: in each `..`, the entry that is the directory the walk came from. ⛔ Without it `pwd`,
+# `realpath .` and `rm file` all failed inside a tree deeper than 4,096 bytes, which `rm -r` and
+# `find` handle from outside.
+fn _fs_getcwd_walk(): i64 {
+    var root[144];
+    var here[144];
+    var up[144];
+    var r = fs_fstatat(fs_at_fdcwd(), "/", &root, 0);
+    if (r < 0) { return r; }
+    # Built from its end: `at` is where the path starts.
+    var cap: i64 = 8192;
+    var buf = alloc(cap);
+    if (buf == 0) { return 0 - 12; }
+    var at = cap - 1;
+    store8(buf + at, 0);
+    var dents = alloc(8192);
+    if (dents == 0) { return 0 - 12; }
+    var fd = fs_openat(fs_at_fdcwd(), ".", FS_O_PATH | FS_O_DIRECTORY | FS_O_CLOEXEC, 0);
+    if (fd < 0) { return fd; }
+    r = fs_fstatat(fd, "", &here, 4096);                   # AT_EMPTY_PATH
+    while (r == 0 && fs_same_file(&here, &root) == 0) {
+        var pfd = fs_openat(fd, "..", FS_O_DIRECTORY | FS_O_CLOEXEC, 0);
+        fs_close(fd);
+        if (pfd < 0) { return pfd; }
+        fd = pfd;
+        r = fs_fstatat(fd, "", &up, 4096);
+        var name = 0;
+        if (r == 0) {
+            # `..` of a root that is not `/`: the directory is outside the tree, and has no name.
+            if (fs_same_file(&up, &here) == 1) { r = 0 - 2; }
+        }
+        while (r == 0 && name == 0) {
+            var nb = fs_getdents64(fd, dents, 8192);
+            if (nb == 0) { r = 0 - 2; }
+            elif (nb < 0) { if (nb != (0 - 4)) { r = nb; } }
+            var off: i64 = 0;
+            while (off < nb && name == 0) {
+                var ent = dents + off;
+                if (fs_dent_is_dotdot(ent) == 0) {
+                    # ⚠ `d_ino` of a mount point is the directory under it, so ask the name.
+                    var st[144];
+                    if (fs_lstat_at(fd, fs_dent_name(ent), &st) == 0) {
+                        if (fs_same_file(&st, &here) == 1) { name = fs_dent_name(ent); }
+                    }
+                }
+                off = off + fs_dent_reclen(ent);
+            }
+        }
+        if (r == 0) {
+            var nl = strlen(name);
+            if (nl + 1 > at) {
+                var ncap = _fs_grow_cap(cap * 2, cap + nl + 1);
+                var nbuf = alloc(ncap);
+                if (nbuf == 0) { fs_close(fd); return 0 - 12; }
+                memcpy(nbuf + ncap - (cap - at), buf + at, cap - at);
+                at = ncap - (cap - at);
+                buf = nbuf;
+                cap = ncap;
+            }
+            at = at - nl;
+            memcpy(buf + at, name, nl);
+            at = at - 1;
+            store8(buf + at, 47);
+            memcpy(&here, &up, 144);
+        }
+    }
+    fs_close(fd);
+    if (r < 0) { return r; }
+    if (at == cap - 1) { return "/"; }
+    if (_fs_put(&_fs_cwd, 0, buf + at, cap - 1 - at) == 0) { return 0 - 12; }
+    return load64(&_fs_cwd);
+}
+#endif
+
+var _frp_res[2];           # the path resolved so far
+var _frp_rem[2];           # what is left to resolve
+var _frp_new[2];           # ...the next one, after a symlink
+var _frp_lnk[2];           # a symlink's text
+
+#ifdef CYRIUS_TARGET_AGNOS
+# The relative `path` with every `name/..` taken out, or `path` itself where it has none.
+fn _fs_text_of(path): i64 {
+    var i: i64 = 0;
+    var named: i64 = 0;
+    while (load8(path + i) != 0) {
+        var s = i;
+        while (load8(path + i) != 0 && load8(path + i) != 47) { i = i + 1; }
+        var up: i64 = 0;
+        if (i - s == 2) { if (memeq(path + s, "..", 2) == 1) { up = 1; } }
+        if (up == 1 && named == 1) { return path_normalize(path); }
+        if (up == 0 && i > s) { if (i - s > 1 || load8(path + s) != 46) { named = 1; } }
+        while (load8(path + i) == 47) { i = i + 1; }
+    }
+    return path;
+}
+#endif
+
+# `input` made canonical under `mode` (see above): a string that lasts until the next call, or a
+# negative errno.
+#
+# The rules, each measured against GNU:
+#   - `..` says that what precedes it is a directory, and so does a `/` after a component, whether it
+#     was typed (`f/`, `f/.`) or came with a symlink's text (`l -> f/`): ENOTDIR for a regular file.
+#     Popping the text alone answered `dir` for `dir/file/..`. ALLOW_MISSING asserts neither.
+#   - ALLOW_MISSING takes a component it cannot look at, for ANY reason, as one that is not a
+#     symlink, and KEEPS GOING: `-m nope/../link/f` resolves `link`. Stopping there, or refusing a
+#     symlink loop, made `ln -sr` write a link to a different file.
+#   - After 40 symlinks the strict modes answer ELOOP; ALLOW_MISSING follows no more of them.
+fn fs_realpath(input, mode): i64 {
     if (input == 0)        { return 0 - 2; }
     if (load8(input) == 0) { return 0 - 2; }
-
-    # ⭐ SIZED FROM THE INPUT, NOT A FIXED CEILING. v1.1.11 bounded the previously
-    # unchecked seed copies, which turned a silently wrong answer into an honest
-    # ENAMETOOLONG — but it left kriya refusing 16 KiB operands that GNU resolves
-    # fine. The buffer was never a limit worth having; it was a constant nobody
-    # had revisited. Starting from the operand's own length removes the refusal,
-    # and `_fs_grow_cap` handles the symlink expansion beyond it.
-    var in_len = strlen(input);
-    var BUFSZ = _fs_grow_cap(16384, in_len + 2);
-    var result    = alloc(BUFSZ);
-    var remaining = alloc(BUFSZ);
-    var ri: i64 = 0;
-
-    # Seed result + remaining.
-    #
-    # ⛔ THE SEED COPIES ARE BOUNDS-CHECKED, AND THEY DID NOT USED TO BE. The
-    # append path at the bottom of the segment loop has always answered
-    # ENAMETOOLONG when `result` would overflow, which made the whole function
-    # look guarded — but `input` came straight from argv and went into a fixed
-    # 16 KiB `remaining` with no check at all. Measured: a 16,427-byte operand
-    # made `kriya realpath -m` print `…/rp/d/.d` where GNU printed `…/rp/d/f`,
-    # AND EXIT 0. Not a crash — a wrong canonical path reported as success, which
-    # is worse, because `realpath`/`readlink -f` output is normally fed straight
-    # into the next command.
-    if (path_is_absolute(input) == 1) {
-        store8(result, 47);
-        store8(result + 1, 0);
-        ri = 1;
-        var ilen = in_len;                   # BUFSZ was sized from this
-        memcpy(remaining, input + 1, ilen);  # also copies the null
-    } else {
-        var n = k_getcwd(result, BUFSZ);
-        if (n < 0) { return n; }
-        ri = n - 1;  # SYS_GETCWD returns length INCLUDING null
-        if (ri < 1) { ri = 1; }
-        var ilen = in_len;                   # BUFSZ was sized from this
-        memcpy(remaining, input, ilen + 1);
+    var from = "/";
+    if (path_is_absolute(input) == 0) {
+        from = fs_getcwd();
+        if (from < 0) { return from; }
     }
-
-    var loop_count: i64 = 0;
-    # ⚠ REQUIRE_PARENT-last only. ALLOW_MISSING used to set this too and that was
-    # the bug: it stops resolving, so a symlink AFTER a missing component was
-    # never followed. GNU keeps going.
-    var stopped: i64 = 0;
+    var ri = strlen(from);                                 # `res` ends here
+    var res = _fs_put(&_frp_res, 0, from, ri);
+    var rem = _fs_put(&_frp_rem, 0, input, strlen(input));
+    if (res == 0) { return 0 - 12; }
+    if (rem == 0) { return 0 - 12; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    # ⛔ The kernel reads a relative name as text, so there `link/../x` is `x`, whatever the link names, and
+    # `realpath` printed another file than the one `cat` opened (1.9.5). What a symlink says it walks on disk.
+    if (path_is_absolute(input) == 0) {
+        var clean = _fs_text_of(input);
+        if (clean != input) {
+            rem = _fs_put(&_frp_rem, 0, clean, strlen(clean));
+            if (_k_end(input) != 0) { rem = _fs_put(&_frp_rem, strlen(clean), "/", 1); }
+        }
+    }
+    #endif
+    var links: i64 = 0;
+    var ended: i64 = 0;                                    # REQUIRE_PARENT met its missing last one
     var rp: i64 = 0;
-
-    while (load8(remaining + rp) != 0) {
-        # Skip leading slashes (collapses "//").
-        while (load8(remaining + rp) == 47) { rp = rp + 1; }
-        if (load8(remaining + rp) == 0) { rp = rp; }
-        else {
-            # Find end of segment.
-            var seg_end = rp;
-            var sc: i64 = 1;
-            while (sc == 1) {
-                var c = load8(remaining + seg_end);
-                if (c == 0) { sc = 0; }
-                else {
-                    if (c == 47) { sc = 0; }
-                    else { seg_end = seg_end + 1; }
+    while (load8(rem + rp) != 0) {
+        var e = rp;
+        while (load8(rem + e) != 0 && load8(rem + e) != 47) { e = e + 1; }
+        var seg = rem + rp;
+        var sl = e - rp;
+        rp = e;
+        if (sl == 0) {
+            rp = e + 1;                                    # a slash
+        } elif (sl == 1 && load8(seg) == 46) {
+            # `.`
+        } elif (sl == 2 && load8(seg) == 46 && load8(seg + 1) == 46) {
+            if (mode != FS_REALPATH_ALLOW_MISSING) {
+                var ust[144];
+                var ur = fs_fstatat(fs_at_fdcwd(), res, &ust, 0);
+                if (ur != 0) { return ur; }
+                if (fs_is_dir(&ust) == 0) { return 0 - 20; }
+            }
+            ri = _fs_strip_last_component(res, ri);
+        } else {
+            var before = ri;
+            if (ri > 1) {
+                res = _fs_put(&_frp_res, ri, "/", 1);
+                if (res == 0) { return 0 - 12; }
+                ri = ri + 1;
+            }
+            res = _fs_put(&_frp_res, ri, seg, sl);
+            if (res == 0) { return 0 - 12; }
+            ri = ri + sl;
+            var st[144];
+            var sr: i64 = 0;
+            if (ended == 0) { sr = fs_lstat_at(fs_at_fdcwd(), res, &st); }
+            if (ended == 1) {
+                # Nothing more to look at.
+            } elif (sr != 0) {
+                if (mode != FS_REALPATH_ALLOW_MISSING) {
+                    if (sr != (0 - 2)) { return sr; }
+                    if (mode == FS_REALPATH_REQUIRE_ALL) { return sr; }
+                    var q = e;
+                    while (load8(rem + q) == 47) { q = q + 1; }
+                    if (load8(rem + q) != 0) { return sr; }
+                    ended = 1;
                 }
-            }
-            var seg_len = seg_end - rp;
-
-            # Classify.
-            var is_dot: i64 = 0;
-            var is_dotdot: i64 = 0;
-            if (seg_len == 1) {
-                if (load8(remaining + rp) == 46) { is_dot = 1; }
-            }
-            if (seg_len == 2) {
-                if (load8(remaining + rp) == 46) {
-                    if (load8(remaining + rp + 1) == 46) { is_dotdot = 1; }
-                }
-            }
-
-            if (is_dot == 1) {
-                rp = seg_end;
             } else {
-                if (is_dotdot == 1) {
-                    # ⛔ `..` IS A DIRECTORY ASSERTION ABOUT WHAT PRECEDES IT.
-                    # Popping the text unconditionally is how `base/plainfile/..`
-                    # used to answer `/…/base` with exit 0 — a canonical path
-                    # invented by walking THROUGH a regular file. GNU says
-                    # ENOTDIR, and so does `cd`. ⚠ Only the strict modes assert
-                    # it: `realpath -m base/plainfile/..` answers `/…/base`, and
-                    # that is measured, not assumed.
-                    if (mode != 2) {
-                        if (stopped == 0) {
-                            var dst[144];
-                            var dr = fs_fstatat(0 - 100, result, &dst, 0);
-                            if (dr != 0) { return dr; }
-                            if (fs_is_dir(&dst) == 0) { return 0 - 20; }
-                        }
+                var is_link = fs_is_lnk(&st);
+                if (is_link == 1 && links >= 40) {
+                    if (mode != FS_REALPATH_ALLOW_MISSING) { return 0 - 40; }
+                    is_link = 0;
+                }
+                if (is_link == 1) {
+                    links = links + 1;
+                    var lcap: i64 = 4096;
+                    var ln = lcap;
+                    var lb = 0;
+                    while (ln == lcap) {                   # cut short: longer text than the room
+                        lcap = lcap * 2;
+                        lb = _fs_room(&_frp_lnk, 0, lcap);
+                        if (lb == 0) { return 0 - 12; }
+                        ln = fs_readlinkat(fs_at_fdcwd(), res, lb, lcap);
                     }
-                    ri = _fs_strip_last_component(result, ri);
-                    rp = seg_end;
-                } else {
-                    # Build candidate by appending seg to result.
-                    var sep: i64 = 1;
-                    if (ri == 1) {
-                        if (load8(result) == 47) { sep = 0; }
-                    }
-                    # Grow rather than refuse. Only `result` carries state here;
-                    # `remaining` is read-only until the symlink branch replaces
-                    # it wholesale, and the scratch buffers are freshly allocated.
-                    if (ri + sep + seg_len + 1 > BUFSZ) {
-                        var need = ri + sep + seg_len + 1;
-                        BUFSZ = _fs_grow_cap(BUFSZ, need);
-                        result = _fs_regrow(result, ri + 1, BUFSZ);
-                    }
-                    if (sep == 1) {
-                        store8(result + ri, 47);
-                        ri = ri + 1;
-                    }
-                    memcpy(result + ri, remaining + rp, seg_len);
-                    var candidate_end = ri + seg_len;
-                    store8(result + candidate_end, 0);
-
-                    if (stopped == 1) {
-                        ri = candidate_end;
-                        rp = seg_end;
-                    } else {
-                        var st[144];
-                        var sr = fs_lstat_at(0 - 100, result, &st);
-                        if (sr != 0) {
-                            var errno = 0 - sr;
-                            # ⛔ ALLOW_MISSING TOLERATES ANY LSTAT FAILURE, not
-                            # only ENOENT — and it KEEPS GOING rather than
-                            # appending the rest untouched. Both halves were
-                            # wrong, and both are measured against GNU's
-                            # `realpath -m`, which is the same mode:
-                            #
-                            #   `realpath -m nonexistent/../slink/sub/f` — GNU
-                            #   resolves `slink` AFTER the missing component and
-                            #   answers `real/sub/f`; stopping answered
-                            #   `slink/sub/f`.
-                            #
-                            #   `realpath -m loopa` on a symlink loop — GNU
-                            #   answers the path; refusing anything but ENOENT
-                            #   made it an error (ELOOP), and `ln -sr` then fell
-                            #   back to the raw operand and wrote a link that
-                            #   silently pointed at a DIFFERENT REAL FILE.
-                            #
-                            # ⚠ gnulib calls this CAN_MISSING and the rule is
-                            # simply "a component we cannot lstat is not a
-                            # symlink" — so commit it and carry on. ENOTDIR and
-                            # EACCES land here too, and both are ordinary.
-                            if (mode == 2) {
-                                ri = candidate_end;
-                                rp = seg_end;
-                            } else {
-                                if (errno != 2) { return sr; }
-                                # ENOENT — is this the last segment of remaining?
-                                var is_last: i64 = 1;
-                                var pp = seg_end;
-                                while (load8(remaining + pp) == 47) { pp = pp + 1; }
-                                if (load8(remaining + pp) != 0) { is_last = 0; }
-
-                                if (mode == 0) { return 0 - 2; }  # REQUIRE_ALL
-                                if (mode == 1) {
-                                    if (is_last == 0) { return 0 - 2; }  # REQUIRE_PARENT, not last
-                                }
-                                # REQUIRE_PARENT on the last segment: commit, stop.
-                                ri = candidate_end;
-                                stopped = 1;
-                                rp = seg_end;
-                            }
-                        } else {
-                            var is_link = fs_is_lnk(&st);
-                            # ⛔ THE LOOP LIMIT IS AN ERROR IN THE STRICT MODES AND
-                            # A STOPPING POINT IN ALLOW_MISSING. `realpath -m` on a
-                            # symlink loop answers the path under GNU rather than
-                            # failing — and when it failed here, `ln -sr` fell back
-                            # to the raw operand and wrote a link that silently
-                            # pointed at a DIFFERENT REAL FILE. ⚠ `loop_count` is
-                            # per-call and never resets, so refusing to follow any
-                            # further symlink still terminates.
-                            if (is_link == 1) {
-                                if (loop_count >= 40) {
-                                    if (mode == 2) { is_link = 0; }
-                                }
-                            }
-                            if (is_link == 1) {
-                                loop_count = loop_count + 1;
-                                if (loop_count > 40) { return 0 - 40; }
-
-                                var link_buf = alloc(BUFSZ);
-                                var ln = fs_readlinkat(0 - 100, result, link_buf, BUFSZ - 1);
-                                if (ln < 0) { return ln; }
-                                store8(link_buf + ln, 0);
-
-                                # Strip the segment we just appended (the symlink).
-                                ri = candidate_end - seg_len - sep;
-                                if (ri < 1) { ri = 1; }
-                                store8(result + ri, 0);
-
-                                # If link is absolute, reset result to "/".
-                                if (path_is_absolute(link_buf) == 1) {
-                                    store8(result, 47);
-                                    store8(result + 1, 0);
-                                    ri = 1;
-                                }
-
-                                # Build new remaining = link_target + "/" + (old remaining past seg_end).
-                                var new_remaining = alloc(BUFSZ);
-                                var copy_off: i64 = 0;
-                                var tl = ln;
-                                if (path_is_absolute(link_buf) == 1) {
-                                    memcpy(new_remaining, link_buf + 1, tl);
-                                    tl = tl - 1;
-                                } else {
-                                    memcpy(new_remaining, link_buf, tl);
-                                }
-                                var rest_off = seg_end;
-                                # ⛔ REMEMBER WHETHER A SEPARATOR FOLLOWED THE
-                                # LINK. `flink/` expands to the target and the
-                                # slash-skipping below then DROPS the slash, so
-                                # the directory assertion at the commit never
-                                # sees it and `realpath flink/` answered the
-                                # regular file with exit 0. ⚠ The slash is the
-                                # whole statement being made about the path.
-                                var had_sep: i64 = 0;
-                                if (load8(remaining + seg_end) == 47) { had_sep = 1; }
-                                while (load8(remaining + rest_off) == 47) { rest_off = rest_off + 1; }
-                                var rest_len = strlen(remaining + rest_off);
-                                # ⚠ `tl` is bounded by the readlink limit and `rest_len` by
-                                # BUFSZ, so their SUM can approach twice BUFSZ — and each round
-                                # of expansion grows `remaining`, so a chain of links is the
-                                # natural way to reach it. Grow rather than refuse; the ELOOP
-                                # counter above (40) is what actually bounds the chain.
-                                if (tl + rest_len + 2 > BUFSZ) {
-                                    BUFSZ = _fs_grow_cap(BUFSZ, tl + rest_len + 2);
-                                    new_remaining = _fs_regrow(new_remaining, tl, BUFSZ);
-                                }
-                                if (rest_len > 0) {
-                                    store8(new_remaining + tl, 47);
-                                    memcpy(new_remaining + tl + 1, remaining + rest_off, rest_len + 1);
-                                } else {
-                                    if (had_sep == 1) {
-                                        store8(new_remaining + tl, 47);
-                                        store8(new_remaining + tl + 1, 0);
-                                    } else {
-                                        store8(new_remaining + tl, 0);
-                                    }
-                                }
-
-                                remaining = new_remaining;
-                                rp = 0;
-                            } else {
-                                # ⛔ A SEPARATOR AFTER A COMPONENT IS A DIRECTORY
-                                # ASSERTION ABOUT THAT COMPONENT. `d/f/`, `d/f/.`
-                                # and `d/f/x` all say "f is a directory", and
-                                # `open(2)` agrees — GNU answers ENOTDIR for all
-                                # three. ⭐ Asserted HERE, at the commit, rather
-                                # than on the operand text afterwards, because
-                                # the separator can arrive from a SYMLINK'S OWN
-                                # TARGET: `slashlink -> d/f/` is ENOTDIR under
-                                # GNU, and a check that reads argv cannot see it.
-                                # ⭐ Free — `st` is the lstat the walk just did,
-                                # and at the commit the entry is never a symlink.
-                                if (mode != 2) {
-                                    if (load8(remaining + seg_end) == 47) {
-                                        if (fs_is_dir(&st) == 0) { return 0 - 20; }
-                                    }
-                                }
-                                # Regular file/dir — commit.
-                                ri = candidate_end;
-                                rp = seg_end;
-                            }
-                        }
-                    }
+                    if (ln < 0) { return ln; }
+                    if (ln == 0) { return 0 - 2; }
+                    # What is left is the link's text and the rest, its `/` included.
+                    if (_fs_put(&_frp_new, 0, lb, ln) == 0) { return 0 - 12; }
+                    if (_fs_put(&_frp_new, ln, rem + e, strlen(rem + e)) == 0) { return 0 - 12; }
+                    var sp = load64(&_frp_rem);
+                    var sc = load64(&_frp_rem + 8);
+                    store64(&_frp_rem, load64(&_frp_new));
+                    store64(&_frp_rem + 8, load64(&_frp_new + 8));
+                    store64(&_frp_new, sp);
+                    store64(&_frp_new + 8, sc);
+                    rem = load64(&_frp_rem);
+                    rp = 0;
+                    ri = before;
+                    if (load8(rem) == 47) { ri = 1; }
+                    store8(res + ri, 0);
+                } elif (mode != FS_REALPATH_ALLOW_MISSING && load8(rem + e) == 47) {
+                    if (fs_is_dir(&st) == 0) { return 0 - 20; }
                 }
             }
         }
     }
-
-    # ⚠ THE TRAILING-SLASH ASSERTION USED TO LIVE HERE, reading the LAST BYTE OF
-    # THE OPERAND. It caught `realpath flink/` and missed three things that are
-    # the same statement in different spellings: `flink/.` (a `.` after the
-    # component, no trailing slash on the operand), `flink/./.`, and a separator
-    # arriving from a SYMLINK'S TARGET (`slashlink -> d/f/`, which argv never
-    # sees). ⭐ Moved into the walk, where the separator is visible however it
-    # got there and the stat is already in hand.
-    #
-    # ⚠ Two exemptions survive there, both measured: ALLOW_MISSING never
-    # asserts (`-m flink/` answers the file), and a component tolerated as
-    # missing is never committed, so `-E base/nope/` still answers the path
-    # while `-e base/nope/` is already ENOENT from the walk.
-
-    if (ri + 1 > out_bufsize) { return 0 - 36; }
-    memcpy(out_buf, result, ri);
-    store8(out_buf + ri, 0);
-    return ri;
+    return res;
 }
 
 # Absolute, textually-normalized form of `operand`, as a heap cstring.
@@ -844,15 +844,10 @@ fn fs_realpath(input, mode, out_buf, out_bufsize): i64 {
 # `path_normalize`.
 #
 # Beyond the cwd lookup it is text-only: `..` resolves TEXTUALLY and symlinks are
-# NOT dereferenced. Both callers depend on that for different reasons:
-#
-#   - `protected_canonicalize` (ADR 0004) — `rm` never follows symlinks
-#     (ADR 0003 hard rule #1), so the root guard must judge the operand by the
-#     name the user typed, not by wherever a link happens to point.
-#   - `_cp_recursive_one` — the copy-a-directory-into-itself check needs both
-#     operands expressed in one comparable frame before `path_is_under` can rule
-#     on them; `cp -r /tmp/x/a a/sub` from /tmp/x is the same mistake as
-#     `cp -r a a/sub` and only shares a prefix once both sides are absolute.
+# NOT dereferenced. `protected_canonicalize` (ADR 0004) depends on that: `rm` never
+# follows symlinks (ADR 0003 hard rule #1), so the root guard must judge the operand
+# by the name the user typed, not by wherever a link happens to point. ⚠ Text cannot
+# say whether one directory is inside another: `_cp_dir_holds` climbs by inode instead.
 #
 # On a `getcwd` failure it falls back to normalizing the operand as given: still
 # exactly right for an already-absolute path, and merely non-matching for a
@@ -868,95 +863,11 @@ fn fs_path_absolute(operand): i64 {
     if (path_is_absolute(operand) == 1) {
         return path_normalize(operand);
     }
-    var cwd_buf[4096];
-    var n = k_getcwd(&cwd_buf, 4096);
-    if (n < 0) {
+    var cwd = fs_getcwd();
+    if (cwd < 0) {
         return path_normalize(operand);
     }
-    var joined = path_join(&cwd_buf, operand);
-    return path_normalize(joined);
-}
-
-# Resolve `cmd` to a path to hand `execve`, searching `path_env` (a PATH-shaped
-# `a:b:c` cstring, or 0 when the variable is unset).
-#
-# Returns the resolved cstring, or **0 when nothing was found** — callers must
-# treat 0 as "command not found" and report it (POSIX exit 127) rather than
-# passing anything to exec.
-#
-# ⛔ RETURNING THE BARE NAME ON FAILURE IS A SANDBOX ESCAPE, NOT A CONVENIENCE.
-# `execve("ls", …)` with no slash is resolved by the KERNEL relative to the
-# current directory — there is no PATH search at the syscall layer. So both
-# "PATH is unset" and "searched PATH and found nothing" used to end in
-# `execve("ls")`, which runs `./ls` if one happens to be sitting there.
-# Demonstrated: a directory containing an attacker-supplied `./ls`, then
-# `printf 'ITEM\n' | env -u PATH xargs ls` printed `PWNED-FROM-CWD ITEM`, while
-# GNU xargs ran /usr/bin/ls. Reachable the same way through `find -exec`.
-#
-# ⭐ An UNSET PATH falls back to `/bin:/usr/bin` — the value glibc's `execvp`
-# uses from `confstr(_CS_PATH)`, so kriya lands where GNU lands.
-#
-# ⚠ An EMPTY PATH is different from an unset one and is left alone: POSIX
-# defines a zero-length prefix as the current working directory, so `PATH=`
-# legitimately means "." and is resolved as such — but explicitly, through the
-# same access/stat check as any other entry, instead of by falling out of the
-# bottom of the function.
-#
-# A `cmd` that already contains a slash is returned unchanged: POSIX says such a
-# name is used as given, with no PATH search.
-fn fs_resolve_in_path(cmd, path_env): i64 {
-    if (cmd == 0) { return 0; }
-    var i: i64 = 0;
-    var has_slash: i64 = 0;
-    while (load8(cmd + i) != 0) {
-        if (load8(cmd + i) == 47) { has_slash = 1; }
-        i = i + 1;
-    }
-    if (has_slash == 1) { return cmd; }
-
-    var pe = path_env;
-    if (pe == 0) { pe = "/bin:/usr/bin"; }
-
-    var pp: i64 = 0;
-    var done: i64 = 0;
-    var found: i64 = 0;
-    while (done == 0) {
-        var seg_end = pp;
-        var scanning: i64 = 1;
-        while (scanning == 1) {
-            var c = load8(pe + seg_end);
-            if (c == 0) { scanning = 0; }
-            elif (c == 58) { scanning = 0; }              # ':'
-            else { seg_end = seg_end + 1; }
-        }
-        var slen = seg_end - pp;
-        var entry: i64 = 0;
-        if (slen == 0) {
-            entry = alloc(2);
-            store8(entry, 46);                            # '.' — POSIX zero-length prefix
-            store8(entry + 1, 0);
-        } else {
-            entry = alloc(slen + 1);
-            memcpy(entry, pe + pp, slen);
-            store8(entry + slen, 0);
-        }
-        var candidate = path_join(entry, cmd);
-        # k_access: X_OK on Linux, existence check on agnos (no permission model).
-        if (k_access(candidate, 1) == 0) {
-            var st[144];
-            if (k_stat(candidate, &st) == 0) {
-                if (fs_is_reg(&st) == 1) {
-                    found = candidate;
-                    done = 1;
-                }
-            }
-        }
-        if (done == 0) {
-            if (load8(pe + seg_end) == 0) { done = 1; }
-            else { pp = seg_end + 1; }
-        }
-    }
-    return found;
+    return path_normalize(path_join(cwd, operand));
 }
 
 # --- (dev, ino) set -------------------------------------------------
@@ -979,7 +890,7 @@ fn fs_resolve_in_path(cmd, path_env): i64 {
 #
 # Linear probing, power-of-two capacity, doubling at half load. ⚠ Growth
 # re-allocates and rehashes; the old table is NOT reclaimed (bump
-# allocator, the same reasoning `_fs_regrow` above records). A tree with
+# allocator, which frees nothing). A tree with
 # a million hard links leaves ~64 MB of dead tables behind across the
 # doublings — accepted, because the alternative is a free-list for a
 # table that lives exactly as long as the process does.
@@ -999,10 +910,9 @@ enum FsInoSet {
 
 # Mix (dev, ino) into a non-negative i64.
 #
-# ⛔ EVERY INTERMEDIATE HAS TO STAY POSITIVE. Cyrius `>>` is an ARITHMETIC
-# shift, so a multiply that overflows into the sign bit poisons every mask
-# below it and the index comes back negative — a load off the front of the
-# array rather than a wrong-but-harmless bucket. The multipliers are sized
+# ⛔ EVERY INTERMEDIATE HAS TO STAY POSITIVE: an index that comes back negative
+# is a load off the front of the array rather than a wrong-but-harmless
+# bucket. The multipliers are sized
 # so that the widest input (a 32-bit half of `ino`) cannot push the running
 # sum past 2^56.
 #
@@ -1285,6 +1195,110 @@ fn fs_dev(stat_buf):   i64 { return load64(stat_buf + FS_STAT_DEV); }
 fn fs_ino(stat_buf):   i64 { return load64(stat_buf + FS_STAT_INO); }
 fn fs_rdev(stat_buf):  i64 { return load64(stat_buf + FS_STAT_RDEV); }
 
+# 1 when `path` is a directory, or a symlink to one.
+fn fs_is_dir_path(path): i64 {
+    var st[144];
+    if (k_stat(path, &st) != 0) { return 0; }
+    return fs_is_dir(&st);
+}
+
+# `drwxr-xr-x`: the type and the permissions of `mode`, 10 bytes into `buf`. Returns 10.
+fn fs_symperm(mode, buf): i64 {
+    var typ = mode & FS_S_IFMT;
+    # ⚠ `?` for a mode with no type (1.9.5): a `-` said "a regular file" of an eventfd, and of an entry
+    # whose type nobody could tell.
+    var c: i64 = 63;
+    if (typ == FS_S_IFREG) { c = 45; }  # '-'
+    if (typ == FS_S_IFDIR) { c = 100; }  # 'd'
+    if (typ == FS_S_IFLNK) { c = 108; }  # 'l'
+    if (typ == FS_S_IFCHR) { c = 99; }  # 'c'
+    if (typ == FS_S_IFBLK) { c = 98; }  # 'b'
+    if (typ == FS_S_IFIFO) { c = 112; }  # 'p'
+    if (typ == FS_S_IFSOCK) { c = 115; }  # 's'
+    store8(buf, c);
+
+    # User
+    var dash: i64 = 45;
+    if ((mode & 0o400) != 0) { store8(buf + 1, 114); } else { store8(buf + 1, dash); }  # r/-
+    if ((mode & 0o200) != 0) { store8(buf + 2, 119); } else { store8(buf + 2, dash); }  # w/-
+    var ux: i64 = mode & 0o100;
+    var setuid: i64 = mode & 0o4000;  # S_ISUID
+    if (setuid != 0) {
+        if (ux != 0) { store8(buf + 3, 115); } else { store8(buf + 3, 83); }  # s / S
+    } else {
+        if (ux != 0) { store8(buf + 3, 120); } else { store8(buf + 3, dash); }  # x / -
+    }
+
+    # Group
+    if ((mode & 0o040) != 0) { store8(buf + 4, 114); } else { store8(buf + 4, dash); }
+    if ((mode & 0o020) != 0) { store8(buf + 5, 119); } else { store8(buf + 5, dash); }
+    var gx = mode & 0o010;
+    var setgid: i64 = mode & 0o2000;  # S_ISGID
+    if (setgid != 0) {
+        if (gx != 0) { store8(buf + 6, 115); } else { store8(buf + 6, 83); }
+    } else {
+        if (gx != 0) { store8(buf + 6, 120); } else { store8(buf + 6, dash); }
+    }
+
+    # Other
+    if ((mode & 0o004) != 0) { store8(buf + 7, 114); } else { store8(buf + 7, dash); }
+    if ((mode & 0o002) != 0) { store8(buf + 8, 119); } else { store8(buf + 8, dash); }
+    var ox = mode & 0o001;
+    var sticky: i64 = mode & 0o1000;  # S_ISVTX
+    if (sticky != 0) {
+        if (ox != 0) { store8(buf + 9, 116); } else { store8(buf + 9, 84); }  # t / T
+    } else {
+        if (ox != 0) { store8(buf + 9, 120); } else { store8(buf + 9, dash); }
+    }
+    return 10;
+}
+
+# 1 when two stat buffers are of one file.
+fn fs_same_file(a, b): i64 {
+    if (fs_ino(a) != fs_ino(b)) { return 0; }
+    if (fs_dev(a) != fs_dev(b)) { return 0; }
+    return 1;
+}
+
+# 1 when the symlink `link` leads to `dst`, whose lstat is `dst_st`, and `dst` is that file's own name: put in
+# its place, the link would lead to itself. ⚠ Not for another hard link of the file, whose own name stays.
+fn fs_link_ends_at(link, dst, dst_st): i64 {
+    var to[144];
+    if (k_stat(link, &to) != 0) { return 0; }
+    # ⚠ On agnos no stat says which file system it is about, so two files can agree in every number there.
+    if (fs_same_file(&to, dst_st) == 0) { return 0; }
+    if (K_HAVE_ATFAMILY == 1 && fs_nlink(dst_st) < 2) { return 1; }
+    var real = fs_realpath(link, FS_REALPATH_REQUIRE_ALL);
+    if (real < 0) { return 1; }
+    return fs_same_entry(k_at_fdcwd(), real, k_at_fdcwd(), dst);
+}
+
+# The mount point `path` is under: the highest directory above it still on device `dev`, its own. An
+# absolute canonical path, cut in place; the same pointer back. 0 when it lies where the path is too long
+# for the kernel, so that no directory there can be looked at.
+fn fs_mount_point(path, dev): i64 {
+    var st[144];
+    var unseen: i64 = 0;
+    var at = strlen(path);
+    while (at > 1) {
+        # The parent, by cutting the last component off; put back when it is on another device.
+        var k = at - 1;
+        while (k > 0 && load8(path + k) != 47) { k = k - 1; }
+        if (k == 0) { k = 1; }
+        var was = load8(path + k);
+        store8(path + k, 0);
+        at = k;
+        var r = k_stat(path, &st);
+        if (r == (0 - 36)) { unseen = 1; }                 # ENAMETOOLONG
+        elif (r != 0 || fs_dev(&st) != dev) {
+            if (unseen == 1) { return 0; }
+            store8(path + k, was);
+            at = 0;
+        } else { unseen = 0; }
+    }
+    return path;
+}
+
 # glibc's `gnu_dev_major` / `gnu_dev_minor`: a `dev_t` split into its two
 # numbers. ⚠ `(dev >> 8) & 0xfff` and `dev & 0xff` are the OLD 16-bit layout and
 # drop the high bits of both — `stat %t`/`%T` did exactly that before 1.6.12.
@@ -1389,17 +1403,20 @@ fn fs_fd_setxattr(fd, name, value, size, flags): i64 {
 # `du -lL` counts that directory through both of them. Only membership of the
 # CURRENT PATH means "descending here would not terminate".
 #
-# Linear scan, because the depth of a directory tree is tens, not thousands, and
-# a hash would cost more to maintain across push/pop than it saves.
+# ⭐ A stack threaded with a hash (1.9.5). Each entry points at the one it hid in its bucket, and the
+# last pushed is always the head of its bucket, so a pop is one store. A linear scan made `find -L`
+# quadratic in the depth of the tree: 7.0 s on a chain of 60,000 directories, now 0.4 s.
 
 enum FsDirStack {
-    FS_DSTK_CAP    = 0;    # header: entry capacity
+    FS_DSTK_CAP    = 0;    # header: entry capacity, a power of two, and the number of buckets
     FS_DSTK_N      = 8;    # header: entries in use
     FS_DSTK_BUF    = 16;   # header: pointer to the entry array
-    FS_DSTK_HDRSZ  = 24;
+    FS_DSTK_HEADS  = 24;   # header: pointer to the buckets, each an entry's index + 1 or 0
+    FS_DSTK_HDRSZ  = 32;
     FS_DSTK_E_DEV  = 0;
     FS_DSTK_E_INO  = 8;
-    FS_DSTK_E_SZ   = 16;
+    FS_DSTK_E_NEXT = 16;   # the entry this one hid, its index + 1 or 0
+    FS_DSTK_E_SZ   = 24;
     FS_DSTK_CAP0   = 64;   # 64 deep before the first grow
 }
 
@@ -1407,28 +1424,43 @@ fn fs_dirstack_new(): i64 {
     var st = alloc(FS_DSTK_HDRSZ);
     if (st == 0) { return 0; }
     var buf = alloc(FS_DSTK_CAP0 * FS_DSTK_E_SZ);
+    var heads = alloc(FS_DSTK_CAP0 * 8);
     if (buf == 0) { return 0; }
-    store64(st + FS_DSTK_CAP, FS_DSTK_CAP0);
-    store64(st + FS_DSTK_N,   0);
-    store64(st + FS_DSTK_BUF, buf);
+    if (heads == 0) { return 0; }
+    memset(heads, 0, FS_DSTK_CAP0 * 8);
+    store64(st + FS_DSTK_CAP,   FS_DSTK_CAP0);
+    store64(st + FS_DSTK_N,     0);
+    store64(st + FS_DSTK_BUF,   buf);
+    store64(st + FS_DSTK_HEADS, heads);
     return st;
+}
+
+fn _fs_dirstack_bucket(st, dev, ino): i64 {
+    return load64(st + FS_DSTK_HEADS) + (_fs_inoset_hash(dev, ino) & (load64(st + FS_DSTK_CAP) - 1)) * 8;
 }
 
 # 1 when (dev, ino) is a directory this walk is currently inside.
 fn fs_dirstack_has(st, dev, ino): i64 {
     if (st == 0) { return 0; }
-    var n   = load64(st + FS_DSTK_N);
     var buf = load64(st + FS_DSTK_BUF);
-    var i: i64 = 0;
-    var found: i64 = 0;
-    while (i < n) {
-        var e = buf + i * FS_DSTK_E_SZ;
-        if (load64(e + FS_DSTK_E_DEV) == dev) {
-            if (load64(e + FS_DSTK_E_INO) == ino) { found = 1; }
+    var k = load64(_fs_dirstack_bucket(st, dev, ino));
+    while (k != 0) {
+        var e = buf + (k - 1) * FS_DSTK_E_SZ;
+        if (load64(e + FS_DSTK_E_INO) == ino) {
+            if (load64(e + FS_DSTK_E_DEV) == dev) { return 1; }
         }
-        i = i + 1;
+        k = load64(e + FS_DSTK_E_NEXT);
     }
-    return found;
+    return 0;
+}
+
+# Entry `i`, already holding its (dev, ino), becomes the head of its bucket.
+fn _fs_dirstack_link(st, i): i64 {
+    var e = load64(st + FS_DSTK_BUF) + i * FS_DSTK_E_SZ;
+    var b = _fs_dirstack_bucket(st, load64(e + FS_DSTK_E_DEV), load64(e + FS_DSTK_E_INO));
+    store64(e + FS_DSTK_E_NEXT, load64(b));
+    store64(b, i + 1);
+    return 0;
 }
 
 # Push a directory as the walk descends. Returns 0, or -1 if it could not grow —
@@ -1439,17 +1471,23 @@ fn fs_dirstack_push(st, dev, ino): i64 {
     var cap = load64(st + FS_DSTK_CAP);
     var n   = load64(st + FS_DSTK_N);
     if (n >= cap) {
-        var new_cap = cap * 2;
-        var nb = alloc(new_cap * FS_DSTK_E_SZ);
+        var nb = alloc(cap * 2 * FS_DSTK_E_SZ);
+        var nh = alloc(cap * 2 * 8);
         if (nb == 0) { return 0 - 1; }
+        if (nh == 0) { return 0 - 1; }
         memcpy(nb, load64(st + FS_DSTK_BUF), n * FS_DSTK_E_SZ);
-        store64(st + FS_DSTK_CAP, new_cap);
-        store64(st + FS_DSTK_BUF, nb);
+        memset(nh, 0, cap * 2 * 8);
+        store64(st + FS_DSTK_CAP,   cap * 2);
+        store64(st + FS_DSTK_BUF,   nb);
+        store64(st + FS_DSTK_HEADS, nh);
+        # In the order they were pushed, so the newest is again the head of its bucket.
+        var i: i64 = 0;
+        while (i < n) { _fs_dirstack_link(st, i); i = i + 1; }
     }
-    var buf = load64(st + FS_DSTK_BUF);
-    var e = buf + n * FS_DSTK_E_SZ;
+    var e = load64(st + FS_DSTK_BUF) + n * FS_DSTK_E_SZ;
     store64(e + FS_DSTK_E_DEV, dev);
     store64(e + FS_DSTK_E_INO, ino);
+    _fs_dirstack_link(st, n);
     store64(st + FS_DSTK_N, n + 1);
     return 0;
 }
@@ -1460,13 +1498,12 @@ fn fs_dirstack_push(st, dev, ino): i64 {
 fn fs_dirstack_pop(st): i64 {
     if (st == 0) { return 0; }
     var n = load64(st + FS_DSTK_N);
-    if (n > 0) { store64(st + FS_DSTK_N, n - 1); }
+    if (n <= 0) { return 0; }
+    var e = load64(st + FS_DSTK_BUF) + (n - 1) * FS_DSTK_E_SZ;
+    store64(_fs_dirstack_bucket(st, load64(e + FS_DSTK_E_DEV), load64(e + FS_DSTK_E_INO)),
+      load64(e + FS_DSTK_E_NEXT));
+    store64(st + FS_DSTK_N, n - 1);
     return 0;
-}
-
-fn fs_dirstack_depth(st): i64 {
-    if (st == 0) { return 0; }
-    return load64(st + FS_DSTK_N);
 }
 
 # --- extended-attribute copy ----------------------------------------
@@ -1694,34 +1731,34 @@ fn fs_xattr_copy(src_fd, dst_fd, out): i64 {
     return load64(out + FS_XR_FAILED);
 }
 
-# 1 when `path` is an empty directory, 0 when it holds anything, and a negative
-# errno when it could not be read.
-#
-# ⚠ `.` and `..` are entries too — the dotdot filter is the whole subtlety, and
-# `fs_dent_is_dotdot` above already answers it for both.
-fn fs_dir_is_empty(path): i64 {
-    var fd = fs_openat(fs_at_fdcwd(), path, FS_O_DIRECTORY, 0);   # O_RDONLY|O_DIRECTORY
-    if (fd < 0) { return fd; }
-    var buf = alloc(4096);
-    var empty: i64 = 1;
-    var loop:  i64 = 1;
-    while (loop == 1) {
-        var nb = fs_getdents64(fd, buf, 4096);
+# 1 when the directory open on `fd` is empty, 0 when it holds anything, and a negative errno when it
+# could not be read. Closes `fd`.
+# ⛔ THREE ANSWERS, AND A CALLER HAS TO LOOK FOR EACH (1.9.5). A read error used to come back as
+# "empty" here, and `mv` read "could not open it" as empty too: across file systems it then copied
+# over the contents of a directory it may write but not list.
+fn fs_fd_is_empty(fd): i64 {
+    var buf[4096];
+    var answer: i64 = 2;
+    while (answer == 2) {
+        var nb = fs_getdents64(fd, &buf, 4096);
         if (nb < 0) {
-            if ((0 - nb) != 4) { loop = 0; }                # not EINTR: stop
+            answer = nb;
+        } elif (nb == 0) {
+            answer = 1;
         } else {
-            if (nb == 0) { loop = 0; }
-            else {
-                var off: i64 = 0;
-                while (off < nb) {
-                    var ent = buf + off;
-                    if (fs_dent_is_dotdot(ent) == 0) { empty = 0; }
-                    off = off + fs_dent_reclen(ent);
-                }
-                if (empty == 0) { loop = 0; }
+            var off: i64 = 0;
+            while (off < nb) {
+                if (fs_dent_is_dotdot(&buf + off) == 0) { answer = 0; }
+                off = off + fs_dent_reclen(&buf + off);
             }
         }
     }
     fs_close(fd);
-    return empty;
+    return answer;
+}
+
+fn fs_dir_is_empty(path): i64 {
+    var fd = fs_openat(fs_at_fdcwd(), path, FS_O_DIRECTORY | FS_O_CLOEXEC, 0);
+    if (fd < 0) { return fd; }
+    return fs_fd_is_empty(fd);
 }

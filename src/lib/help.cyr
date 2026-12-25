@@ -10,10 +10,9 @@
 # are declared per utility with the `help_*` calls below, next to the flags they
 # describe.
 #
-# ⚠ `-h` IS NOT HELP. ADR 0002 reassigns it per utility — `du -h`, `ls -h` and
-# `sort -h` all mean human-readable — and gives `--help` sole help duty. A `-h`
-# that means help on 35 utilities and something else on 3 is worse than one that
-# never means help.
+# ⚠ `-h` IS NOT HELP. ADR 0002 reassigns it per utility — human-readable sizes in
+# `du`, `df`, `ls` and `sort`, no file names in `grep`, a header style in `nl`, the
+# link itself in `touch` — and gives `--help` sole help duty.
 #
 # Section order is fixed by ADR 0002: NAME, SYNOPSIS, DESCRIPTION, OPTIONS,
 # EXIT CODES, EXAMPLES. Wrapped at 80 columns. ANSI only on a tty.
@@ -139,11 +138,7 @@ fn help_no_options(): i64 {
 # --- rendering -------------------------------------------------------
 
 fn _help_sp(n): i64 {
-    var i: i64 = 0;
-    while (i < n) {
-        k_write( 1, " ", 1);
-        i = i + 1;
-    }
+    if (n > 0) { k_write_fill(1, 32, n); }
     return 0;
 }
 
@@ -193,6 +188,29 @@ fn _help_wrap(text, indent): i64 {
     return 0;
 }
 
+# What an option takes: nothing, a value that must be there, or one only `--name=VALUE` gives it.
+# ⛔ The third kind is a FLAG_BOOL to the parser, so until 1.9.5 `--check`, `--follow`, `--preserve`
+# and the others were printed as if they took nothing, and `"kind": "bool"` said the same.
+enum HelpValue {
+    HELP_VAL_NONE     = 0;
+    HELP_VAL_REQUIRED = 1;
+    HELP_VAL_OPTIONAL = 2;
+}
+
+fn _help_value(long, ty): i64 {
+    if (ty != FLAG_BOOL) { return HELP_VAL_REQUIRED; }
+    if (long == 0) { return HELP_VAL_NONE; }
+    if (_kriya_optval_find(long, strlen(long)) >= 0) { return HELP_VAL_OPTIONAL; }
+    return HELP_VAL_NONE;
+}
+
+# How the page shows that value.
+fn _help_value_text(v): i64 {
+    if (v == HELP_VAL_REQUIRED) { return " VALUE"; }
+    if (v == HELP_VAL_OPTIONAL) { return "[=VALUE]"; }
+    return "";
+}
+
 # Width of the widest "-x, --long" cell, so descriptions align in one column.
 fn _help_opt_width(spec): i64 {
     if (spec == 0) { return 0; }
@@ -202,14 +220,12 @@ fn _help_opt_width(spec): i64 {
     var i: i64 = 0;
     while (i < count) {
         var ep = entries + i * FLAGS_ENTRY_SIZE;
-        var cw: i64 = 0;
-        if (load64(ep) != 0) { cw = cw + 4; }              # "-x, " or "-x  "
-        else { cw = cw + 4; }                              # aligned blank
+        var cw: i64 = 2;                                   # "-x"
         var ln = load64(ep + 8);
         if (ln != 0) {
-            if (strlen(ln) > 0) { cw = cw + 2 + strlen(ln); }
+            if (strlen(ln) > 0) { cw = 6 + strlen(ln); }   # "-x, --long", or blanks for the "-x, "
         }
-        if (load64(ep + 16) != 0) { cw = cw + 6; }          # " VALUE"
+        cw = cw + strlen(_help_value_text(_help_value(ln, load64(ep + 16))));
         if (cw > w) { w = cw; }
         i = i + 1;
     }
@@ -217,10 +233,8 @@ fn _help_opt_width(spec): i64 {
 }
 
 fn _help_render_options(spec): i64 {
-    # ⚠ Ten utilities walk argv themselves and have no spec (`find`, `seq`,
-    # `env`, `du`, `df`, `date`, `echo`, `sleep`, `yes`, `true`, `false`). Their
-    # pages carry every other section; OPTIONS is simply absent rather than
-    # empty, because there is no table to read back.
+    # ⚠ `sleep`, `yes`, `true` and `false` take no options and have no spec: OPTIONS is
+    # absent from their pages rather than empty.
     if (spec == 0) { return 0; }
     var entries = load64(spec);
     var count   = load64(spec + 16);
@@ -241,36 +255,23 @@ fn _help_render_options(spec): i64 {
         }
         _help_sp(2);
         if (sh != 0) {
-            var sb[4];
+            var sb[2];
             store8(&sb, 45);
             store8(&sb + 1, sh);
             k_write( 1, &sb, 2);
-            # ⚠ The comma joins two forms — an option with only a short form
-            # would otherwise render as a dangling `-l,`.
-            if (has_long == 1) { k_write( 1, ", ", 2); }
-            else { _help_sp(2); }
-            used = 4;
-        } else {
-            _help_sp(4);
-            used = 4;
-        }
+        } else { _help_sp(2); }
+        used = 2;
         if (has_long == 1) {
+            # ⚠ The comma joins two forms: alone, `-l` has none, and a value follows it directly.
+            if (sh != 0) { k_write( 1, ", ", 2); }
+            else { _help_sp(2); }
             k_write( 1, "--", 2);
             k_write( 1, ln, strlen(ln));
-            used = used + 2 + strlen(ln);
+            used = 6 + strlen(ln);
         }
-        if (ty != 0) {
-            k_write( 1, " VALUE", 6);
-            used = used + 6;
-        }
-        # ⚠ An option whose cell overflows the column gets its description on the
-        # next line rather than a ragged single line.
-        if (used > colw) {
-            k_write( 1, "\n", 1);
-            _help_sp(2);
-            used = 0;
-        }
-        _help_sp(colw - used + 2);
+        var val = _help_value_text(_help_value(ln, ty));
+        k_write( 1, val, strlen(val));
+        _help_sp(colw - used - strlen(val) + 2);
         if (hp != 0) { k_write( 1, hp, strlen(hp)); }
         k_write( 1, "\n", 1);
         i = i + 1;
@@ -367,7 +368,7 @@ fn _json_u_esc(c): i64 {
 # Write `s[0..n)` as a JSON string literal, surrounding quotes included, escaped
 # per RFC 8259.
 #
-# ⛔ THIS IS NOT OPTIONAL. Six help strings already contain a literal backslash
+# ⛔ THIS IS NOT OPTIONAL. Some help strings contain a literal backslash
 # (`printf '%s=%d\n'`, `tr -d '\r'`, stat's `\-escapes`); emitted raw they
 # produce invalid JSON that a strict parser rejects outright. Quotes are handled
 # for the same reason even though no help string carries one today.
@@ -467,11 +468,9 @@ fn _json_kind(ty): i64 {
 
 fn _json_options(spec): i64 {
     # ⛔ THREE-WAY, NOT TWO. `null` means "this utility's option table is not
-    # machine-declared" — the ten hand-rolled parsers (`find`'s expression
-    # grammar, `date`'s `+FORMAT`, `du`/`df`/`env`/`echo`/`seq`) have real
-    # options that simply are not in a spec to read back. `[]` means "genuinely
-    # accepts no options". Collapsing them would tell an agent that `du` has no
-    # `-h`, which is a lie; saying `null` tells it to read the human page.
+    # machine-declared", and tells a reader to use the human page; `[]` means
+    # "genuinely accepts no options". No utility needs `null` any longer, and it
+    # stays for the next one whose options are not in a spec (ADR 0002).
     if (spec == 0) {
         if (_help_opts_none == 1) { k_write( 1, "[]", 2); }
         else { k_write( 1, "null", 4); }
@@ -501,6 +500,12 @@ fn _json_options(spec): i64 {
         } else { k_write( 1, "null", 4); }
         k_write( 1, ", \"kind\": ", 10);
         _json_kind(load64(ep + 16));
+        # ⚠ Beside `kind`, which is "bool" for `--check[=HOW]`: additive within v1 (1.9.5).
+        k_write( 1, ", \"value\": ", 11);
+        var v = _help_value(ln, load64(ep + 16));
+        if (v == HELP_VAL_REQUIRED) { _json_str("required"); }
+        elif (v == HELP_VAL_OPTIONAL) { _json_str("optional"); }
+        else { _json_str("none"); }
         k_write( 1, ", \"description\": ", 17);
         _json_str(load64(ep + 40));
         k_write( 1, " }", 2);
@@ -675,15 +680,15 @@ fn help_format_dispatch(spec, tok): i64 {
     var fmt = tok + 7;             # past "--help="
     if (streq(fmt, "json") == 1) {
         help_render_json(spec);
-        if (k_write_failed() == 1) { syscall(SYS_EXIT, 1); }
-        syscall(SYS_EXIT, 0);
+        k_exit(0);
     }
     # ⚠ Naming the valid set matters more here than anywhere else: the caller is
     # an agent that guessed, and the reply is its only chance to guess right.
-    k_write( 2, "kriya: error: unknown --help format '", 37);
-    k_write( 2, fmt, strlen(fmt));
-    k_write( 2, "'; valid formats: json\n", 23);
-    syscall(SYS_EXIT, 2);
+    _report_prefix(_help_name);
+    k_write( 2, "error: unknown --help format ", 29);
+    quote_put(2, fmt);
+    k_write( 2, "; valid formats: json\n", 22);
+    k_exit(2);
     return 0;
 }
 
@@ -709,24 +714,27 @@ fn help_if_requested(spec, start: i64): i64 {
     # was never addressed to us. Measured: `find . -exec echo --help {} \;`
     # printed FIND's help instead of running the exec.
     # `find --help` is the shape that means help; anything later belongs to
-    # whatever is being expressed or executed.
+    # whatever is being expressed or executed — unless the utility's own walk
+    # meets it where one of its options could stand (`help_if_token`).
     var n = kriya_argv_count();
     if (start >= n) { return 0; }
-    var tok = load64(kriya_argv_flat() + start * 8);
+    return help_if_token(spec, load64(kriya_argv_flat() + start * 8));
+}
+
+# Render and exit if `tok` is `--help`, `--help=FORMAT` or `--version`.
+fn help_if_token(spec, tok): i64 {
     var hw = _kriya_tok_is_help(tok, strlen(tok));
     if (hw == 0) { hw = _kriya_tok_is_version(tok, strlen(tok)); }
     if (hw == 1) {
         help_render(spec);
-        if (k_write_failed() == 1) { syscall(SYS_EXIT, 1); }
-        syscall(SYS_EXIT, 0);
+        k_exit(0);
     }
     if (hw == 2) {
         help_format_dispatch(spec, tok);
     }
     if (hw == 3) {
         help_render_version();
-        if (k_write_failed() == 1) { syscall(SYS_EXIT, 1); }
-        syscall(SYS_EXIT, 0);
+        k_exit(0);
     }
     return 0;
 }

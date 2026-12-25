@@ -100,7 +100,7 @@ fn _posix_run(args, out_buf, bufsz): i64 {
         }
     }
     sys_close(rfd);
-    var stbuf[1];
+    var stbuf[4];
     sys_waitpid(pid, &stbuf, 0);
     var st = load32(&stbuf);
     var exit_code: i64 = 0 - 1;

@@ -40,8 +40,10 @@ answer — not a tty, or a tty reporting zero columns — which is exactly when 
 there is.
 
 **The value is a decimal non-negative integer. `0` means unlimited.** That holds for `-w 0` and for
-`COLUMNS=0` alike. Anything else — a sign, a non-digit, a value past i64 — is a usage error with
-exit 2 for the flag, and is ignored in favour of 80 for the variable.
+`COLUMNS=0` alike. Leading blanks and one `+` are read past, as GNU's reader does, and a value past
+i64 is no limit, for the flag and the variable alike (both since 1.9.5). Anything else — a `-`, a
+non-digit, a hexadecimal form — is a usage error with exit 2 for the flag, and is ignored in favour
+of 80 for the variable, with a warning.
 
 Scope: this is about `ls`. Any future utility that grows a width control adopts the same three
 rules rather than re-deriving them.
@@ -58,14 +60,13 @@ rules rather than re-deriving them.
   finish.
 - **Negative** — two divergences from GNU on the value, both refusals. GNU parses the width with a
   base-0, unsigned, saturating reader: it takes `-w 0x20` as 32, **`-w 040` as 32**, and clamps
-  anything past 2^64. kriya refuses the hex form, reads `040` as FORTY, and exits 2 past i64.
+  anything past 2^64. kriya refuses the hex form and reads `040` as FORTY.
   ⭐ Every one of these is kriya declining to act rather than acting on a different number than the
   one written — `040` under GNU is the failure mode this avoids.
 - **Neutral** — an invalid `$COLUMNS` falls back to 80 as GNU's does, but GNU also warns
   (`ls: ignoring invalid width in environment variable COLUMNS: 'abc'`) and kriya is silent. That
   is a new stderr shape and has to answer to
-  [architecture 001](../architecture/001-errno-message-policy.md) first; filed at roadmap
-  1.6.10.
+  [architecture 001](../architecture/001-errno-message-policy.md) first.
   > **Resolved at 1.6.12.** kriya warns, in architecture 001's frame — rule 8, `report_note` —
   > with GNU's words and the value in the operand slot: `kriya ls: abc: ignoring invalid width in
   > environment variable COLUMNS`.

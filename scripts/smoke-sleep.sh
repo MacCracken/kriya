@@ -98,8 +98,9 @@ in_range "sleep 1 bare integer"     950  1800 "$(elapsed_ms 1)"
 in_range "sleep 1s suffix"          950  1800 "$(elapsed_ms 1s)"
 in_range "sleep 0.02m minutes"      1150 2000 "$(elapsed_ms 0.02m)"
 
-# Sub-millisecond fractions truncate rather than surprising: 0.0001s is a no-op.
-in_range "sleep 0.0001 truncates"   0    "$ZERO_CEIL" "$(elapsed_ms 0.0001)"
+# ⚠ That a sub-millisecond operand sleeps at all is asserted in tests/kriya.tcyr, which can time it;
+# a process start costs more than the sleep.
+in_range "sleep 0.0001 is short"    0    "$ZERO_CEIL" "$(elapsed_ms 0.0001)"
 
 # --- rejected forms ---------------------------------------------------
 # ⚠ Each of these must be a USAGE error, not a silent zero-length sleep — a
@@ -130,6 +131,12 @@ in_range "a bad operand returns AT ONCE, before sleeping the good one" \
 expect_exit "...with a usage error"  2 "$BIN" sleep 3600 bogus
 expect_eq "...and every bad operand is named, not just the first" "3" \
           "$("$BIN" sleep bad1 bad2 bad3 2>&1 | grep -c 'invalid duration')"
+
+# ⛔ An operand is quoted in its diagnostic: a newline in one made two lines, and an escape sequence
+# went to the terminal as it was (1.9.5).
+_bad=$(printf 'x\ny\033[31m')
+expect_eq "a bad operand's report is one line" "1" "$("$BIN" sleep "$_bad" 2>&1 | wc -l | tr -d ' ')"
+expect_eq "...with no raw escape in it" "0" "$("$BIN" sleep "$_bad" 2>&1 | grep -c "$(printf '\033')" || true)"
 
 # ⛔ SUB-MILLISECOND OPERANDS SUM. Truncating each to whole milliseconds BEFORE
 # adding them is a wrong answer that summing made reachable: these two thousand

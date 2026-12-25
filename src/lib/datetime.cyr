@@ -2,14 +2,17 @@
 #
 # ⭐ A PORT OF GNULIB'S `parse_datetime` (parse-datetime.y, as coreutils 9.12 builds it), rule for
 # rule, rather than a subset of its own: the lexer (`yylex`), the word tables (`lookup_word`), the
-# grammar, and the arithmetic of `parse_datetime_body`. Every string GNU accepts under `TZ=UTC` is
-# accepted with GNU's answer, every one it refuses is refused, and `difffuzz-date.py` compares the
-# two. GNU's quirks come with it, on purpose: `+90 minutes` after a time is read as a zone offset
-# first (and fails), a lone `x` is the military zone X, and `2024` alone is 20:24.
+# grammar, and the arithmetic of `parse_datetime_body`. Every string GNU refuses under `TZ=UTC` is
+# refused, and every one it accepts is accepted with GNU's answer, but for the departures below;
+# `difffuzz-date.py` compares the two. GNU's quirks come with it, on purpose: `+90 minutes` after a
+# time is read as a zone offset first (and fails), a lone `x` is the military zone X, and `2024`
+# alone is 20:24.
 #
-# Two departures, both because kriya keeps no time zone data (ADR 0007):
+# Three departures. The first two are because kriya keeps no time zone data (ADR 0007):
 #   - everything is UTC: the "local" zone is UTC, so GNU's local-zone words never arise;
-#   - a leading `TZ="..."` is refused (`KDT_TZ`), where GNU loads that zone.
+#   - a leading `TZ="..."` is refused (`KDT_TZ`), where GNU loads that zone;
+#   - a minute or a second past 59 is refused whatever its size. GNU stores both in an `int` first,
+#     so `10:4294967326` wraps to 10:30 there. (Its hour does not wrap.)
 #
 # The grammar is LALR(1) in GNU, and its shift/reduce conflicts resolve by shifting. Each item here
 # makes the same choice with the same one-token look ahead, and fails where bison would.
@@ -80,15 +83,17 @@ fn _kdt_push(k, v, d, neg, ns): i64 {
 
 var _kdt_w = 0;      # the word, upper-cased
 
-fn _kdt_streq(a, b): i64 { return streq(a, b); }
-
 # Find `w` in a list of names "A\0B\0...\0\0"; returns the index or -1.
 fn _kdt_find(names, w): i64 {
     var p = names;
     var i: i64 = 0;
-    while (load8(p) != 0) {
-        if (streq(p, w) == 1) { return i; }
-        p = p + strlen(p) + 1;
+    var c = load8(w);
+    var b = load8(p);
+    while (b != 0) {
+        if (b == c) { if (streq(p, w) == 1) { return i; } }
+        while (load8(p) != 0) { p = p + 1; }
+        p = p + 1;
+        b = load8(p);
         i = i + 1;
     }
     return 0 - 1;
@@ -150,19 +155,20 @@ fn _kdt_lookup(w, k_p): i64 {
     var i: i64 = 0;
     while (load8(p) != 0) {
         var hit: i64 = 0;
-        if (abbrev == 1) {
-            if (load8(p) == load8(w)) {
+        if (load8(p) == load8(w)) {
+            if (abbrev == 1) {
                 if (load8(p + 1) == load8(w + 1)) {
                     if (load8(p + 2) == load8(w + 2)) { hit = 1; }
                 }
-            }
-        } elif (streq(p, w) == 1) { hit = 1; }
+            } elif (streq(p, w) == 1) { hit = 1; }
+        }
         if (hit == 1) {
             if (load8(mdk + i) == 77) { store64(k_p, KT_MONTH); }
             else { store64(k_p, KT_DAY); }
             return load8(mdv + i);
         }
-        p = p + strlen(p) + 1;
+        while (load8(p) != 0) { p = p + 1; }
+        p = p + 1;
         i = i + 1;
     }
     var zk[8];
@@ -380,6 +386,12 @@ fn _kdt_lex(s): i64 {
                             var sec = value;
                             if (sign < 0) {
                                 if (ns != 0) {
+                                    # ⛔ The least i64 has nothing below it (1.9.5): it wrapped to the
+                                    # greatest, and `touch -d @-9223372036854775808.5` stamped that.
+                                    if (_kdt_sub_ovf(sec, 1) == 1) {
+                                        _kdt_push(KT_BAD, 0, 0, 0, 0);
+                                        return 0;
+                                    }
                                     sec = sec - 1;
                                     ns = 1000000000 - ns;
                                 }
@@ -567,7 +579,14 @@ fn _kdt_hhmm(t, mm): i64 {
         if (v > 153722867280912930) { return 0; }
         if (v < (0 - 153722867280912930)) { return 0; }
         n_minutes = v * 60;
-        if (neg == 1) { n_minutes = n_minutes - mm; } else { n_minutes = n_minutes + mm; }
+        # ⛔ Checked, as GNU's `ckd_add` is (1.9.5): a sum that wrapped came back inside the day.
+        if (neg == 1) {
+            if (_kdt_sub_ovf(n_minutes, mm) == 1) { return 0; }
+            n_minutes = n_minutes - mm;
+        } else {
+            if (_kdt_add_ovf(n_minutes, mm) == 1) { return 0; }
+            n_minutes = n_minutes + mm;
+        }
     }
     if (n_minutes < (0 - 1440)) { return 0; }
     if (n_minutes > 1440) { return 0; }
@@ -820,7 +839,7 @@ fn _kdt_item(i): i64 {
     if (k == KT_SNUM) {
         var ku = _kdt_kind(i + 1);
         if (_kdt_isunit(ku) == 0) { return 0 - 1; }
-        if (_kdt_rel_unit(&rel, ku, _kdt_val(i + 2 - 1), _kdt_val(i), 0) == 0) { return 0 - 1; }
+        if (_kdt_rel_unit(&rel, ku, _kdt_val(i + 1), _kdt_val(i), 0) == 0) { return 0 - 1; }
         return _kdt_rel_tail(&rel, i + 2);
     }
     if (k == KT_UDEC || k == KT_SDEC) {
@@ -1084,7 +1103,7 @@ fn kdt_parse(s, now_sec, now_ns, out): i64 {
         if (i < 0) { return KDT_BAD; }
     }
     var seen = load64(_kp + KP_TIMES) | load64(_kp + KP_DATES) | load64(_kp + KP_DAYS)
-      | (load64(_kp + KP_JZ) + load64(_kp + KP_ZONES));
+    | (load64(_kp + KP_JZ) + load64(_kp + KP_ZONES));
     if (seen > 1) { return KDT_BAD; }
     # GNU's `to_tm_year`: a two-digit year is 1969-2068.
     var year = load64(_kp + KP_YEAR);
@@ -1151,14 +1170,12 @@ fn kdt_parse(s, now_sec, now_ns, out): i64 {
     var rm = load64(_kp + KP_RMON);
     var rd = load64(_kp + KP_RDAY);
     if (ry != 0 || rm != 0 || rd != 0) {
-        # GNU adds them to `struct tm`'s int fields, and an int overflow there fails.
-        var ty = load64(&cv) - 1900;
-        if (_kdt_int_ovf(ty + ry) == 1) { return KDT_BAD; }
+        # GNU adds them to `struct tm`'s int fields, and a SUM past an int fails; the amount itself
+        # may be past one, as in `2024-01-15 -2147483650 days` (1.9.5). ⚠ A sum that wraps an i64 is
+        # caught by the same test: the field is an int, so the wrapped sum is far outside one.
+        if (_kdt_int_ovf(load64(&cv) - 1900 + ry) == 1) { return KDT_BAD; }
         if (_kdt_int_ovf(load64(&cv + 8) - 1 + rm) == 1) { return KDT_BAD; }
         if (_kdt_int_ovf(load64(&cv + 16) + rd) == 1) { return KDT_BAD; }
-        if (_kdt_int_ovf(ry) == 1) { return KDT_BAD; }
-        if (_kdt_int_ovf(rm) == 1) { return KDT_BAD; }
-        if (_kdt_int_ovf(rd) == 1) { return KDT_BAD; }
         var ny = load64(&cv) + ry;
         var nm = load64(&cv + 8) - 1 + rm;
         var nd = load64(&cv + 16) + rd;

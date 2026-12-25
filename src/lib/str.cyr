@@ -1,40 +1,29 @@
-# str.cyr — C-string backslash-escape decoding, and unsigned digits, shared.
+# str.cyr — backslash escapes, digits and UTF-8, shared.
 #
-# ⭐ LIFTED OUT OF `src/cmd/printf.cyr` so printf's FORMAT path, printf's `%b`
-# and (next) `echo -e` decode escapes through ONE table. printf carried two
-# near-identical decoders and they HAD ALREADY DRIFTED — measured byte-for-byte
-# against GNU coreutils 9.11 and 9.4, which agree with each other, so none of
-# this is version drift:
+# ⭐ ONE ESCAPE TABLE, for printf's FORMAT, its `%b` and `echo -e`. printf carried two near-identical
+# decoders and they had drifted apart, measured against GNU 9.4 and 9.11, which agree:
 #
-#   `\e`     absent from BOTH copies, so it printed a literal `e`. GNU added it
-#            to printf and echo in coreutils 8.1 (2009-11-18).
+#   `\e`     absent from both copies, so it printed a literal `e`.
 #   `\c`     honoured in `%b`, a literal `c` in FORMAT.
 #   `\xHH`   honoured in FORMAT, a literal `x41` in `%b`.
-#   `\0101`  the `%b` copy applied FORMAT's octal rule and printed
-#            backspace-then-`1` where GNU prints `A`.
+#   `\0101`  the `%b` copy applied FORMAT's octal rule and printed backspace-then-`1`, not `A`.
 #   `\q`     both copies dropped the backslash; GNU keeps it and prints `\q`.
-#   `\777`   both copies refused the third digit rather than overflow and left a
-#            literal `7`; GNU takes three digits and truncates to `0xff`.
+#   `\777`   both copies refused the third digit; GNU takes it and truncates to `0xff`.
 #
-# ⛔ Six divergences and NOT ONE is a flaw in the decoding logic — every one is a
-# line present in one copy and missing from the other, or a rule copied onto a
-# path where it does not belong. That is what two escape tables in one binary
-# cost, and nobody notices which half is wrong until a script hits it.
-# `glob.cyr` was lifted out of `find` for exactly this reason.
+# ⛔ Not one was a flaw in the decoding: each was a line present in one copy and missing from the
+# other, or a rule copied onto a path where it does not belong. That is what two tables cost.
 #
-# ⚠ This is a PURE decoder: bytes in, one verdict out. It writes to no fd, holds
-# no state, and knows nothing about printf's format engine — emitting is the
-# CALLER's business, which is what lets one call serve a caller that writes a
-# byte at a time and one that buffers.
+# ⚠ A PURE decoder: bytes in, one verdict out. It writes to no fd and holds no state; what a verdict
+# looks like on the output, and what an error says, is the caller's business.
 
-# Verdicts. ⚠ Four, not two: a caller cannot simply "emit the byte", because two
-# of the four cases are not one byte. An unknown escape is TWO (GNU keeps the
-# backslash) and `\c` is none.
+# Verdicts. ⚠ A caller cannot simply "emit the byte": an unknown escape is TWO (GNU keeps the
+# backslash), `\c` is none, and a code point is one to four.
 enum StrEscVerdict {
     STR_ESC_BYTE    = 0;   # emit the decoded byte
     STR_ESC_LITERAL = 1;   # emit `\` and THEN the decoded byte
     STR_ESC_STOP    = 2;   # `\c` — cancel the rest of the output entirely
-    STR_ESC_ERR     = 3;   # malformed `\x`; the decoder writes NO diagnostic
+    STR_ESC_ERR     = 3;   # `\x`, `\u` or `\U` short of digits; the decoder writes NO diagnostic
+    STR_ESC_CODE    = 4;   # `\u` or `\U`: emit the code point, any 32-bit value, surrogates included
 }
 
 # Mode bits. ⚠ Each is a place two REAL callers disagree; there is nothing
@@ -57,13 +46,49 @@ enum StrEscMode {
     # `printf '\"'` emits `"`, `echo -e '\"'` emits `\"`. A shared decoder that
     # hard-codes either one is wrong for the other caller.
     STR_ESC_DQUOTE       = 8;
+    # `\uHHHH` and `\UHHHHHHHH`, exactly four and eight hex digits (1.9.5). In both of GNU's
+    # `printf` paths; its `echo` and `stat` do not have them.
+    STR_ESC_ALLOW_U      = 16;
 }
 
 # Out-box layout — declare as `var box[STR_ESC_OUT_SIZE]`.
 enum StrEscOut {
-    STR_ESC_O_BYTE   = 0;    # decoded byte, 0-255
+    STR_ESC_O_BYTE   = 0;    # decoded byte, 0-255, or the code point of STR_ESC_CODE
     STR_ESC_O_LEN    = 8;    # INPUT bytes consumed, the backslash included
     STR_ESC_OUT_SIZE = 16;
+}
+
+# A copy of the string `s`, for one that lives in a buffer the next call writes over.
+fn str_copy(s): i64 {
+    var n = strlen(s);
+    var c = alloc(n + 1);
+    memcpy(c, s, n + 1);
+    return c;
+}
+
+# The value of the hex digit `c`, in either case, or -1.
+fn str_hexval(c): i64 {
+    if (c >= 48 && c <= 57)  { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70)  { return c - 55; }
+    return 0 - 1;
+}
+
+# The UTF-8 of the code point `cp`, 0 to 0x10FFFF, into `buf`, which holds 4 bytes; how many.
+fn str_utf8_put(cp, buf): i64 {
+    if (cp < 0x80) { store8(buf, cp); return 1; }
+    var n: i64 = 2;
+    if (cp >= 0x800) { n = 3; }
+    if (cp >= 0x10000) { n = 4; }
+    var i = n - 1;
+    var rest = cp;
+    while (i > 0) {
+        store8(buf + i, 0x80 | (rest & 63));
+        rest = rest >> 6;
+        i = i - 1;
+    }
+    store8(buf, ((0xF00 >> n) & 0xFF) | rest);              # C0, E0 or F0
+    return n;
 }
 
 # Decode ONE escape sequence. `s + i` must point AT the backslash. `slen` bounds
@@ -149,38 +174,27 @@ fn str_escape_decode(s, i, slen, mode, out): i64 {
         }
     }
 
-    # --- \xHH : 1-2 hex digits ---
-    if (nx == 120) {
-        if ((mode & STR_ESC_ALLOW_X) != 0) {
-            var hv: i64 = 0;
-            var ndigx: i64 = 0;
-            var hp = i + 2;
-            var hscan: i64 = 1;
-            while (hscan == 1) {
-                if (ndigx >= 2) { hscan = 0; }
-                elif (hp >= slen) { hscan = 0; }
-                else {
-                    var hc = load8(s + hp);
-                    var d: i64 = 0 - 1;
-                    if (hc >= 48) { if (hc <= 57)  { d = hc - 48; } }
-                    if (hc >= 97) { if (hc <= 102) { d = hc - 87; } }
-                    if (hc >= 65) { if (hc <= 70)  { d = hc - 55; } }
-                    if (d < 0) { hscan = 0; }
-                    else {
-                        hv = hv * 16 + d;
-                        ndigx = ndigx + 1;
-                        hp = hp + 1;
-                    }
-                }
-            }
-            if (ndigx == 0) {
-                store64(out + STR_ESC_O_LEN, 2);
-                return STR_ESC_ERR;
-            }
-            store64(out + STR_ESC_O_BYTE, hv & 255);
-            store64(out + STR_ESC_O_LEN, 2 + ndigx);
-            return STR_ESC_BYTE;
+    # --- \xHH : 1-2 hex digits; \uHHHH and \UHHHHHHHH : exactly 4 and 8 ---
+    var most: i64 = 0;
+    if (nx == 120 && (mode & STR_ESC_ALLOW_X) != 0) { most = 2; }
+    if (nx == 117 && (mode & STR_ESC_ALLOW_U) != 0) { most = 4; }
+    if (nx == 85  && (mode & STR_ESC_ALLOW_U) != 0) { most = 8; }
+    if (most > 0) {
+        var hv: i64 = 0;
+        var nh: i64 = 0;
+        var hscan: i64 = 1;
+        while (hscan == 1) {
+            var h: i64 = 0 - 1;
+            if (nh < most && i + 2 + nh < slen) { h = str_hexval(load8(s + i + 2 + nh)); }
+            if (h < 0) { hscan = 0; }
+            else { hv = hv * 16 + h; nh = nh + 1; }
         }
+        store64(out + STR_ESC_O_LEN, 2 + nh);
+        if (nh == 0) { return STR_ESC_ERR; }
+        if (nx != 120 && nh < most) { return STR_ESC_ERR; }
+        store64(out + STR_ESC_O_BYTE, hv);
+        if (nx == 120) { return STR_ESC_BYTE; }
+        return STR_ESC_CODE;
     }
 
     # --- unknown escape ---
@@ -192,7 +206,7 @@ fn str_escape_decode(s, i, slen, mode, out): i64 {
     return STR_ESC_LITERAL;
 }
 
-# --- unsigned digits ---
+# --- digits ---
 
 # `v` as UNSIGNED digits in `base` (8, 10 or 16) into `buf`, which must hold 22
 # bytes; returns how many. `upper` = 1 for `A`-`F`.
@@ -204,28 +218,44 @@ fn str_escape_decode(s, i, slen, mode, out): i64 {
 # ⚠ `>>` is LOGICAL in Cyrius; base 10 halves first so that the division is of
 # a non-negative number — `(v >> 1) / 5` is `v / 10` read unsigned.
 fn str_u64_digits(v, base, upper, buf): i64 {
-    if (v == 0) { store8(buf, 48); return 1; }
     var tmp[24];
-    var n: i64 = 0;
+    var at: i64 = 24;
     var rem = v;
-    while (rem != 0) {
+    var more: i64 = 1;
+    while (more == 1) {
         var q: i64 = 0;
-        if (base == 16) { q = rem >> 4; }
-        elif (base == 8) { q = rem >> 3; }
-        else { q = (rem >> 1) / 5; }
+        if (base == 10) { q = (rem >> 1) / 5; }
+        elif (base == 16) { q = rem >> 4; }
+        else { q = rem >> 3; }
         var d = rem - q * base;
         var c = 48 + d;
         if (d > 9) {
             if (upper == 1) { c = 55 + d; } else { c = 87 + d; }
         }
-        store8(&tmp + n, c);
+        at = at - 1;
+        store8(&tmp + at, c);
         rem = q;
+        if (rem == 0) { more = 0; }
+    }
+    var n: i64 = 0;
+    while (at < 24) {                                       # a call to `memcpy` costs more than this
+        store8(buf + n, load8(&tmp + at));
+        at = at + 1;
         n = n + 1;
     }
-    var i: i64 = 0;
-    while (i < n) {
-        store8(buf + i, load8(&tmp + n - 1 - i));
-        i = i + 1;
-    }
     return n;
+}
+
+# The digits at `s + i` as a width or a precision in a `printf` format, SATURATING at 2^31, one past
+# the largest there is. Stored at `out_p` only when there is one; returns the index after them.
+fn str_field_digits(s, i, out_p): i64 {
+    var v: i64 = 0;
+    var at = i;
+    while (load8(s + at) >= 48 && load8(s + at) <= 57) {
+        v = v * 10 + (load8(s + at) - 48);
+        if (v > 2147483648) { v = 2147483648; }
+        at = at + 1;
+    }
+    if (at > i) { store64(out_p, v); }
+    return at;
 }

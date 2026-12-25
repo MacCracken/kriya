@@ -26,8 +26,8 @@
 # every call that can descend, and iterate with `wk_next` only — a level's read buffer goes back
 # to a shared pool when the level is saved.
 #
-# ⚠ agnos has no open-relative-to-a-descriptor, so its walks open by path and nothing is closed
-# early there.
+# ⚠ agnos gives a process 32 descriptors, so its budget is smaller (`cp -R` runs two walks), and its
+# `*at` calls go by path (`_fs_ap` in fs.cyr); the check on the way back up is the same.
 #
 # ⭐ EVERY WALKER IS A LOOP, not a recursion: `rm -r` since 1.8.6, `find`, `du`, `cp -R` and
 # `grep -r` since 1.8.9. A recursive walk that no longer runs out of descriptors runs out of STACK
@@ -37,8 +37,14 @@
 # removed the recursion and the guard with it. A walker's per-directory state is the level's four
 # slots (`wk_u`), and its paths the walk's one buffer (`wk_path_push`).
 
+#ifdef CYRIUS_TARGET_AGNOS
+enum WkBudget { WK_BUDGET = 12; }      # directories one walk keeps open
+#endif
+#ifndef CYRIUS_TARGET_AGNOS
+enum WkBudget { WK_BUDGET = 32; }
+#endif
+
 enum WkLayout {
-    WK_BUDGET    = 32;     # directories one walk keeps open
     WK_DBUF      = 4096;   # one getdents64 read
     WK_MAXWALKS  = 4;      # walks that can be asked to give a descriptor back (EMFILE)
     WK_POOLMAX   = 256;
@@ -113,6 +119,9 @@ fn wk_new(kind, util): i64 {
     }
     return w;
 }
+
+# Whose name the messages of this walk carry: `rm`'s code removes for `mv` too.
+fn wk_set_util(w, util): i64 { store64(w + WK_H_UTIL, util); return 0; }
 
 # Room for level `depth`. 0, or -ENOMEM.
 fn _wk_grow(w, depth): i64 {
@@ -222,9 +231,7 @@ fn _wk_drain(L, fd): i64 {
     if (load64(L + WK_L_ERR) != 0) { reading = 0; }
     while (reading == 1) {
         var nb = fs_getdents64(fd, _wk_scratch, WK_DBUF);
-        if (nb == (0 - 4)) {
-            # EINTR — retry.
-        } elif (nb < 0) {
+        if (nb < 0) {
             store64(L + WK_L_ERR, 0 - nb);
             reading = 0;
         } elif (nb == 0) {
@@ -309,7 +316,7 @@ fn _wk_evict_low(w, below): i64 {
     return closed;
 }
 
-# EMFILE: any walk gives back one descriptor, never its deepest level's. 1 if one did.
+# Any walk gives back one descriptor, never its deepest level's. 1 if one did.
 fn _wk_evict_any(): i64 {
     var done: i64 = 0;
     var k: i64 = 0;
@@ -326,42 +333,34 @@ fn _wk_evict_any(): i64 {
     return done;
 }
 
-# openat, asking the walks for a descriptor back while the process is out of them. ⭐ Public
-# for the files a walk opens: the descriptors the walks hold must not starve the work they do
-# (`cp -R` under `ulimit -n 64` failed every file more than about 30 levels down).
+# Is the call that returned `r` worth making again? 1 when it failed for want of a descriptor and a
+# walk gave one back. ⭐ THE DESCRIPTORS THE WALKS HOLD MUST NOT STARVE THE WORK THEY DO: not the
+# files a walk opens (`cp -R` under `ulimit -n 64` failed every file more than about 30 levels
+# down), nor the pipe a command it runs needs (`find -exec`). ⚠ Never the deepest level's, so the
+# descriptor of an entry's parent stays good.
+fn wk_made_room(r): i64 {
+    if (r == (0 - 24) || r == (0 - 23)) { return _wk_evict_any(); }    # EMFILE, ENFILE
+    return 0;
+}
+
+# openat, asking the walks for a descriptor back while the process is out of them.
 fn wk_openat(pdfd, name, flags, mode): i64 {
     var r = fs_openat(pdfd, name, flags, mode);
-    var trying: i64 = 1;
-    while (trying == 1) {
-        var full: i64 = 0;
-        if (r == (0 - 24)) { full = 1; }       # EMFILE
-        if (r == (0 - 23)) { full = 1; }       # ENFILE
-        if (full == 0) {
-            trying = 0;
-        } elif (_wk_evict_any() == 1) {
-            r = fs_openat(pdfd, name, flags, mode);
-        } else {
-            trying = 0;
-        }
-    }
+    while (wk_made_room(r) == 1) { r = fs_openat(pdfd, name, flags, mode); }
     return r;
 }
 
 fn _wk_openat(pdfd, name, flags): i64 { return wk_openat(pdfd, name, flags, 0); }
 
-# `fs_open_entry_file`'s bargain (O_RDONLY | O_NOFOLLOW: dirfd-relative on Linux, by path on
-# agnos), through `wk_openat`.
-fn wk_open_entry_file(dirfd, fullpath, name): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return k_open(fullpath, FS_O_NOFOLLOW, 0);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return wk_openat(dirfd, name, FS_O_NOFOLLOW, 0);
-    #endif
-}
+# A file met during a walk, for reading: O_NOFOLLOW, since the walk classified it by lstat.
+fn wk_open_entry_file(dirfd, name): i64 { return wk_openat(dirfd, name, FS_O_NOFOLLOW | FS_O_CLOEXEC, 0); }
 
-# A destination directory: read-only first, and on EACCES alone the O_PATH form, which still
-# serves as a dirfd (`fs_opendir_dest`'s rule).
+# A destination directory. ⛔ `O_RDONLY` NEEDS THE READ BIT, AND CREATING ENTRIES DOES NOT: a
+# directory at 0300 is one its owner can put files into and not list, and GNU's `cp -R` merges into
+# it. So read-only first, a descriptor `fchmod` accepts, and on EACCES alone the O_PATH form, which
+# needs no permission on the directory and still serves as a dirfd. ⚠ On a symlink that form is
+# ENOTDIR, not a descriptor for the link, so ADR 0003 holds; and it refuses `fchmod`, `fchown`,
+# `futimens` and `fsetxattr` with EBADF, which the `fs_fd_*` helpers work around.
 fn _wk_opendest(pdfd, name, flags): i64 {
     var fd = _wk_openat(pdfd, name, flags);
     #ifndef CYRIUS_TARGET_AGNOS
@@ -374,14 +373,7 @@ fn _wk_opendest(pdfd, name, flags): i64 {
 # are the walker's (O_DIRECTORY, with O_NOFOLLOW unless it follows). The descriptor, or -errno.
 fn wk_open(w, depth, pdfd, name, flags): i64 {
     if (_wk_grow(w, depth) != 0) { return 0 - 12; }
-    var f = flags;
-    #ifndef CYRIUS_TARGET_AGNOS
-    f = f | FS_O_CLOEXEC;
-    #endif
-    #ifdef CYRIUS_TARGET_AGNOS
-    # No symlinks there, and `fs_opendir_nofollow` never passed the flag to agnos's open.
-    if ((f & FS_O_NOFOLLOW) != 0) { f = f - FS_O_NOFOLLOW; }
-    #endif
+    var f = flags | FS_O_CLOEXEC;
     var fd: i64 = 0;
     if (load64(w + WK_H_KIND) == WK_DEST) { fd = _wk_opendest(pdfd, name, f); }
     else { fd = _wk_openat(pdfd, name, f); }
@@ -408,7 +400,6 @@ fn wk_open(w, depth, pdfd, name, flags): i64 {
     store64(w + WK_H_TOP, depth);
     store64(w + WK_H_NOPEN, load64(w + WK_H_NOPEN) + 1);
     if (depth < load64(w + WK_H_LOW)) { store64(w + WK_H_LOW, depth); }
-    #ifndef CYRIUS_TARGET_AGNOS
     if (depth > 0) {
         # A followed open may have gone through a symlink, whose `..` is not the directory the
         # walk came from: then that directory stays open. ⚠ An lstat that fails says nothing
@@ -428,7 +419,6 @@ fn wk_open(w, depth, pdfd, name, flags): i64 {
             elif (_wk_evict_low(w, depth - 1) == 0) { over = 0; }
         }
     }
-    #endif
     return fd;
 }
 
@@ -438,6 +428,11 @@ fn _wk_restore(w, depth, display): i64 {
     var P = _wk_lv(w, depth - 1);
     var util = load64(w + WK_H_UTIL);
     var flags = FS_O_DIRECTORY | FS_O_NOFOLLOW | FS_O_CLOEXEC;
+    #ifdef CYRIUS_TARGET_AGNOS
+    # There `..` is the parent's own path, which for `cp -R link/` is a link to follow. What answers is
+    # compared with the directory that was closed, below.
+    flags = FS_O_DIRECTORY | FS_O_CLOEXEC;
+    #endif
     var nfd: i64 = 0;
     if (load64(w + WK_H_KIND) == WK_DEST) { nfd = _wk_opendest(load64(L + WK_L_FD), "..", flags); }
     else { nfd = _wk_openat(load64(L + WK_L_FD), "..", flags); }
@@ -469,19 +464,23 @@ fn _wk_restore(w, depth, display): i64 {
     return 0;
 }
 
+# Have the parent of level `depth` open again, while this level can still name it. 0, or -errno: the walk
+# is then broken (`wk_broken`). ⚠ For a walker that takes away its own search permission on this
+# directory before it leaves it, `cp` giving one its final mode: `..` could not be opened after that.
+fn wk_parent(w, depth, display): i64 {
+    if (depth == 0) { return 0; }
+    if (load64(w + WK_H_BROKEN) != 0) { return 0; }
+    if (load64(_wk_lv(w, depth - 1) + WK_L_FD) >= 0) { return 0; }
+    if (load64(_wk_lv(w, depth) + WK_L_FD) < 0) { return 0; }
+    return _wk_restore(w, depth, display);
+}
+
 # Leave level `depth`, the deepest in use. Its parent's descriptor is restored FIRST, while
 # this one can still name it. `display` is this directory's path, for the diagnostics.
 # 0, or -errno when the parent could not be restored: the walk is then broken (`wk_broken`).
 fn wk_close(w, depth, display): i64 {
     var L = _wk_lv(w, depth);
-    var r: i64 = 0;
-    if (depth > 0) {
-        if (load64(w + WK_H_BROKEN) == 0) {
-            if (load64(_wk_lv(w, depth - 1) + WK_L_FD) < 0) {
-                if (load64(L + WK_L_FD) >= 0) { r = _wk_restore(w, depth, display); }
-            }
-        }
-    }
+    var r = wk_parent(w, depth, display);
     var fd = load64(L + WK_L_FD);
     if (fd >= 0) {
         fs_close(fd);
@@ -515,12 +514,6 @@ fn wk_reset(w): i64 {
 }
 
 fn wk_broken(w): i64 { return load64(w + WK_H_BROKEN); }
-
-# The deepest level in use, -1 for none.
-fn wk_top(w): i64 { return load64(w + WK_H_TOP); }
-
-# The utility the diagnostics name (`cp`'s walks serve `mv` too).
-fn wk_set_util(w, util): i64 { store64(w + WK_H_UTIL, util); return 0; }
 
 # Level `depth`'s descriptor; AT_FDCWD above level 0. ⚠ -EBADF for a closed level, so a call
 # made with it fails rather than acting on whatever directory now holds the number.
@@ -568,9 +561,7 @@ fn wk_next(w, depth): i64 {
             looking = 0;
         } else {
             var nb = fs_getdents64(load64(L + WK_L_FD), live, WK_DBUF);
-            if (nb == (0 - 4)) {
-                # EINTR — retry.
-            } elif (nb < 0) {
+            if (nb < 0) {
                 store64(L + WK_L_EOF, 1);
                 result = nb;
                 looking = 0;

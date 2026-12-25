@@ -25,35 +25,55 @@
 # ⚠ QUOTING IS NOT COSMETIC HERE. The reader of `kriya rm: a b: no such file or
 # directory` cannot tell whether one operand or two failed.
 
+# ⚠ The pieces below are one line and one `write`: `k_write` holds standard error until a newline.
+
+# The text of the POSITIVE `errno`, or `errno N` when the table has none.
+fn report_errno(errno): i64 {
+    if (errmsg_is_known(errno) == 1) {
+        var m = errmsg_for(errno);
+        k_write( 2, m, strlen(m));
+        return 0;
+    }
+    var nb[24];
+    var nl = fmt_int_buf(errno, &nb);
+    k_write( 2, "errno ", 6);
+    k_write( 2, &nb, nl);
+    return 0;
+}
+
+# `kriya <util>: `, or `kriya: ` for the dispatcher itself (`util` 0).
+fn _report_prefix(util): i64 {
+    k_write( 2, "kriya", 5);
+    if (util != 0) {
+        k_write( 2, " ", 1);
+        k_write( 2, util, strlen(util));
+    }
+    k_write( 2, ": ", 2);
+    return 0;
+}
+
 # `kriya <util>: <operand>: <message>` on stderr, with the trailing newline.
 #
 # ⚠ `errno` is the POSITIVE errno. Callers holding a negative syscall result
 # pass `0 - r`, as they always have.
 fn errmsg_report(util, operand, errno): i64 {
-    k_write( 2, "kriya ", 6);
-    k_write( 2, util, strlen(util));
+    _report_prefix(util);
+    report_operand(operand);
     k_write( 2, ": ", 2);
-    _report_operand(operand);
+    report_errno(errno);
+    k_write( 2, "\n", 1);
+    return 0;
+}
 
+# `kriya <util>: <what> '<operand>': <message>`, for a failure whose message alone would not say what
+# failed: GNU's *cannot access 'X'*, *cannot read directory 'X'*. The name is always quoted, as there.
+fn report_what(util, what, operand, errno): i64 {
+    _report_prefix(util);
+    k_write( 2, what, strlen(what));
+    k_write( 2, " ", 1);
+    quote_put(2, operand);
     k_write( 2, ": ", 2);
-    if (errmsg_is_known(errno) == 1) {
-        var m = errmsg_for(errno);
-        k_write( 2, m, strlen(m));
-    } else {
-        k_write( 2, "errno ", 6);
-        var buf[8];
-        var i: i64 = 7;
-        store8(&buf + i, 0);
-        i = i - 1;
-        var v = errno;
-        if (v == 0) { store8(&buf + i, 48); i = i - 1; }
-        while (v > 0) {
-            store8(&buf + i, 48 + (v - (v / 10) * 10));
-            v = v / 10;
-            i = i - 1;
-        }
-        k_write( 2, &buf + i + 1, 6 - i);
-    }
+    report_errno(errno);
     k_write( 2, "\n", 1);
     return 0;
 }
@@ -66,33 +86,111 @@ fn errmsg_report(util, operand, errno): i64 {
 # exactly the text that can hold a newline, so it gets the diagnostic quoting and
 # the line stays one line: `kriya ls: 'a'$'\n''b': ignoring invalid width …`.
 fn report_note(util, operand, message): i64 {
-    k_write( 2, "kriya ", 6);
-    k_write( 2, util, strlen(util));
-    k_write( 2, ": ", 2);
-    _report_operand(operand);
+    _report_prefix(util);
+    report_operand(operand);
     k_write( 2, ": ", 2);
     k_write( 2, message, strlen(message));
     k_write( 2, "\n", 1);
     return 0;
 }
 
-# Write `operand` in the diagnostic quoting style — `''` when it is empty.
-fn _report_operand(operand): i64 {
+# A usage error (ADR 0002, Appendix B): `kriya <util>: error: <message>`, with ` 'VALUE'` after the
+# message when `value` is not 0. Returns EXIT_USAGE, so a caller can `return` it.
+fn report_usage(util, message, value): i64 {
+    _report_prefix(util);
+    k_write( 2, "error: ", 7);
+    k_write( 2, message, strlen(message));
+    if (value != 0) {
+        k_write( 2, " ", 1);
+        quote_put(2, value);
+    }
+    k_write( 2, "\n", 1);
+    return EXIT_USAGE;
+}
+
+# GNU's `<util>: write error: <reason>`, for the failure `k_write` recorded.
+fn print_write_error(util): i64 {
+    _report_prefix(util);
+    k_write( 2, "write error", 11);
+    var e = k_write_errno();
+    if (e > 0) {
+        k_write( 2, ": ", 2);
+        report_errno(e);
+    }
+    k_write( 2, "\n", 1);
+    return 0;
+}
+
+# The status of a utility whose output was lost: GNU's `exit_failure`. `grep` and `sort` say 2, as
+# 1 is an answer there, and `env` 125.
+var _exit_lost = 1;
+
+fn exit_on_lost_output(code): i64 {
+    _exit_lost = code;
+    return 0;
+}
+
+# End the process with `code` — or, when output was lost and that is no failure of its own, with the
+# write error and `_exit_lost`. A 1 is an answer where `_exit_lost` is not 1.
+# ⛔ The only exit apart from `main`'s own: `k_write` holds output back, and a bare exit loses it.
+fn k_exit(code): i64 {
+    k_flush();
+    k_close_stdout();
+    if (k_write_failed() == 1) {
+        var lost: i64 = 0;
+        if (code == 0) { lost = 1; }
+        if (code < _exit_lost) { lost = 1; }
+        if (lost == 1) {
+            print_write_error(_help_name);
+            syscall(SYS_EXIT, _exit_lost);
+        }
+    }
+    syscall(SYS_EXIT, code);
+    return 0;
+}
+
+# Write `operand` in the diagnostic quoting style. An empty one is `''`: it is how an unset shell
+# variable announces itself, and nothing at all reads as a formatting slip.
+fn report_operand(operand): i64 {
     var olen: i64 = 0;
     if (operand != 0) { olen = strlen(operand); }
-    if (olen == 0) {
-        # ⛔ AN EMPTY OPERAND HAS TO BE VISIBLE. `QUOTE_IF_NEEDED` writes nothing
-        # for zero bytes — correct for `ls`, where the name is the payload —
-        # which left `kriya realpath: : no such file or directory` with a hole
-        # where the operand should be. GNU prints `''`, and that is the one
-        # spelling that shows the reader an empty string was passed rather than
-        # a formatting slip. ⚠ It is also how an unset shell variable announces
-        # itself, which is the case worth seeing.
-        k_write( 2, "''", 2);
-    } else {
-        var qbuf = alloc(quote_bufsz(olen));
-        var qn = quote_shell(operand, olen, QUOTE_DIAGNOSTIC, qbuf);
-        k_write( 2, qbuf, qn);
-    }
+    var qn = _q_render(operand, olen, QUOTE_DIAGNOSTIC);
+    k_write( 2, _q_tbuf, qn);
     return 0;
+}
+
+# --- asking ---------------------------------------------------------------
+
+# One line from `fd`: 1 when it starts with `y` or `Y`, 0 otherwise and at the end of the input.
+#
+# ⛔ THE WHOLE LINE, A BYTE AT A TIME (1.9.5). `rm -i`, `cp -i` and `mv -i` read 8 bytes per prompt,
+# and a terminal keeps the rest of the line for the next read: `no, not yet` answered this prompt  #skip-lint
+# with `no, not ` and the NEXT one with `yet`, which starts with y, and that file was deleted.
+# ⚠ A byte at a time because the rest of the input is not ours: another prompt, or a command, reads it.
+var _ask_eof = 0;              # 1 once an answer ended without a newline: no more are asked for
+
+fn ask_yes(fd): i64 {
+    var c[8];
+    var first: i64 = 0 - 1;
+    var reading: i64 = 1 - _ask_eof;
+    while (reading == 1) {
+        if (k_read( fd, &c, 1) < 1) { reading = 0; _ask_eof = 1; }
+        else {
+            if (first < 0) { first = load8(&c); }
+            if (load8(&c) == 10) { reading = 0; }
+        }
+    }
+    if (first == 121) { return 1; }
+    if (first == 89)  { return 1; }
+    return 0;
+}
+
+# `kriya <util>: <what> 'NAME'? ` on stderr, and the answer from standard input.
+fn ask(util, what, name): i64 {
+    _report_prefix(util);
+    k_write( 2, what, strlen(what));
+    k_write( 2, " ", 1);
+    quote_put(2, name);
+    k_write( 2, "? ", 2);
+    return ask_yes(0);
 }

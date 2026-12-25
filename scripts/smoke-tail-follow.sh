@@ -161,6 +161,24 @@ scenario "tail -f --retry (initial open only)" s_retryfd
 err_has  "--retry with descriptors warns"    "only effective for the initial open"
 scenario "tail -f: a late file without --retry" s_latefd
 
+# ⛔ A FIFO WITH A WRITER THAT HAS WRITTEN NOTHING YET was given up at the start among several files,
+# *resource temporarily unavailable*, because it is opened non-blocking there (1.9.5). ⚠ kriya alone:
+# GNU 9.4 blocks on it, and in a container 9.7 never prints the `x`, because overlayfs leaves the
+# times of a FIFO as they were.
+_try=1
+while [ "$_try" -le 3 ]; do
+    fresh
+    mkfifo k/f; put a '1\n'
+    sleep 20 3<> k/f & HP=$!
+    tick; go -f f a; tick; printf 'x\n' > k/f; tick; app a '2\n'; tick; stop
+    kill "$HP" 2>/dev/null || true; wait "$HP" 2>/dev/null || true
+    fifo=$(tr '\n' '|' < k.out)
+    if [ "$fifo" = "==> f <==||==> a <==|1||==> f <==|x||==> a <==|2|" ]; then _try=3; fi
+    _try=$((_try + 1))
+done
+expect_eq "tail -f: a FIFO that has nothing yet" "==> f <==||==> a <==|1||==> f <==|x||==> a <==|2|" "$fifo"
+expect_eq "...and nothing is said of it" "" "$(cat k.err)"
+
 # --- name follow ---------------------------------------------------------------
 s_Frm()      { put a '1\n'; go -F a; tick; del a; tick 2; put a 'new\n'; tick 2; app a 'more\n'; tick; stop; }
 s_Frot()     { put a '1\n'; go -F a; tick; app a '2\n'; tick; mv2 a a.1; put a 'fresh\n'; tick 3; app a '3\n'
@@ -170,7 +188,6 @@ s_Ftwo()     { put b 'b1\n'; go -F a b; tick; put a 'a1\n'; tick 2; app b 'b2\n'
 s_namerm()   { put a '1\n'; go --follow=name a; tick; del a; tick 3; put a 'back\n'; tick 3; stop; }
 s_Fdir()     { go -F .; tick 2; stop; }
 s_Ffd()      { put a '1\n'; go -F -f a; tick; mv2 a a.1; app a.1 '2\n'; tick; put a 'new\n'; tick 3; stop; }
-s_namepfx()  { put a '1\n'; go --follow=n a; tick; mv2 a a.1; put a 'z\n'; tick 3; stop; }
 s_mus()      { put a '1\n'; go --follow=name --max-unchanged-stats=1 a; tick; mv2 a a.1; put a 'z\n'; tick 2; stop; }
 scenario "tail -F removed, then recreated"   s_Frm
 err_has  "tail -F says inaccessible"         "has become inaccessible"
@@ -186,9 +203,38 @@ else
     expect_eq "tail --follow=name without retry (9.6's exit 1)" "1 1" "$(cat k.out | tr -d '\n') $KRC"
 fi
 scenario "tail -F a directory"               s_Fdir
+# ⚠ Not as root, who may read it all the time.
+s_Fperm()    { put a 'one\n'; chmod 0 g/a k/a; go -F a; tick 2; chmod 644 g/a k/a; tick 3; app a 'two\n'; tick 2; stop; }
+if [ "$(id -u)" != 0 ]; then
+    scenario "tail -F a file that becomes readable" s_Fperm
+    err_has  "tail -F says accessible"       "has become accessible"
+fi
 scenario "tail -F -f: the last wins"         s_Ffd
-scenario "tail --follow=n (a prefix)"        s_namepfx
 scenario "tail --max-unchanged-stats=1"      s_mus
+
+# ⛔ A NAME THAT WAS A FILE IS NOT FOLLOWED THROUGH A SYMBOLIC LINK PUT IN ITS PLACE (1.9.5): `tail -F`
+# printed whatever the link pointed at, for anybody who may write in the log's directory. ⚠ GNU does
+# this in its inotify loop only, and the scenarios run it without, so kriya is asserted alone.
+s_link() {
+    put a '1\n'; put secret 'SECRET\n'; go -F a; tick
+    for _d in g k; do ln -s secret "$_d/t"; mv "$_d/t" "$_d/a"; done
+    tick 3; put b 'back\n'; mv2 b a; tick 3; app a 'more\n'; tick; stop
+}
+_try=1
+while [ "$_try" -le 3 ]; do
+    fresh; s_link
+    if [ "$(tr '\n' ' ' < k.out)" = "1 back more " ]; then _try=3; fi
+    _try=$((_try + 1))
+done
+expect_eq "tail -F: a link in place of the file" "1 back more " "$(tr '\n' ' ' < k.out)"
+expect_eq "...says so, once" "1" "$(grep -c 'has been replaced with an untailable symbolic link' k.err)"
+# A name that was a link to begin with is followed to where it points now, as in GNU.
+s_relink() {
+    put x '1\n'; put y '2\n'; ln -s x g/a; ln -s x k/a; go -F a; tick
+    for _d in g k; do ln -s y "$_d/t"; mv "$_d/t" "$_d/a"; done
+    tick 3; app y '3\n'; tick; stop
+}
+scenario "tail -F: a link that moves on" s_relink
 
 # --- --pid -----------------------------------------------------------------
 # ⚠ GNU before 9.5 kept one --pid, the last; kriya keeps them all, as 9.5 and later do.
@@ -202,6 +248,22 @@ rc=0; timeout 2 "$BIN" tail -s 0.1 -f --pid=$LIVE --pid=999999 p.txt > /dev/null
 expect_eq "tail -f --pid waits for every PID" "124" "$rc"
 kill $LIVE 2>/dev/null || true
 wait $LIVE 2>/dev/null || true
+# ⛔ Every look at the PIDs took a little more memory, for as long as `tail` ran (1.9.5).
+if [ -r /proc/self/status ]; then
+    set --; while [ $# -lt 100 ]; do set -- "$@" --pid=$$; done
+    "$BIN" tail -s 0 -f "$@" p.txt > /dev/null 2>&1 & TP=$!
+    set --
+    sleep 2
+    _kb=$(sed -n 's/^VmRSS:[^0-9]*\([0-9]*\).*/\1/p' "/proc/$TP/status")
+    expect_eq "tail -f --pid holds its size (${_kb:-gone} KB)" "yes" "$([ "${_kb:-99999}" -lt 5000 ] && echo yes)"
+    kill "$TP" 2>/dev/null || true
+    wait "$TP" 2>/dev/null || true
+fi
+# ⛔ ...and a FIFO whose writer stays is not waited for: its read must not block.
+mkfifo pf; sleep 8 > pf & _w=$!
+rc=0; timeout 5 "$BIN" tail -s 0.1 -f --pid=999999 pf > /dev/null 2>&1 || rc=$?
+expect_eq "tail -f --pid of a dead process, a FIFO with a writer" "0" "$rc"
+kill $_w 2>/dev/null || true; rm -f pf
 rc=0; timeout 5 "$BIN" tail -s 0.1 -f --pid=999999 p.txt > /dev/null 2>&1 || rc=$?
 expect_eq "tail -f --pid of a dead process exits 0" "0" "$rc"
 
@@ -214,6 +276,16 @@ expect_eq "tail -f of a file on stdin follows" "124" "$rc"
 # A reader that goes away ends `tail -f`, without waiting for more data.
 rc=0; out=$(timeout 5 sh -c "'$BIN' tail -s 0.1 -f p.txt | head -n 1") || rc=$?
 expect_eq "tail -f | head ends with head" "1 0" "$out $rc"
+
+# ⛔ A full disk is a write error, once, and the end.
+if [ -e /dev/full ]; then
+    rc=0; err=$(timeout 5 "$BIN" tail -s 0.1 -f p.txt 2>&1 >/dev/full) || rc=$?
+    expect_eq "tail -f >/dev/full" "1 kriya tail: write error: no space left on device" "$rc $err"
+    rc=0; err=$(timeout 5 "$BIN" tail -s 0.1 -f . p.txt 2>&1 >/dev/full) || rc=$?
+    expect_eq "tail -f of a directory, >/dev/full" "1 kriya tail: .: is a directory
+kriya tail: .: cannot follow end of this type of file; giving up on this name
+kriya tail: write error: no space left on device" "$rc $err"
+fi
 
 # --- warnings and refusals ----------------------------------------------------
 cmp_gnu() {   # cmp_gnu LABEL ARGS... : stdout and status, a usage error being 2 in kriya

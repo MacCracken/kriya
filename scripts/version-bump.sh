@@ -40,12 +40,10 @@ echo "$NEW" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$' || {
     exit 1
 }
 
-if [ "$NEW" = "$OLD" ]; then
-    echo "Already at $OLD"
-    exit 0
-fi
-
-echo "Bumping $OLD -> $NEW"
+# At the same version it still regenerates src/version_str.cyr and syncs the pin, which is how the
+# generated file's header says to do it. Until 1.9.5 it stopped here.
+if [ "$NEW" = "$OLD" ]; then echo "Already at $OLD: regenerating"
+else echo "Bumping $OLD -> $NEW"; fi
 
 # 1. VERSION file — source of truth. cyrius.cyml reads this via
 #    `version = "${file:VERSION}"`; no edit needed there.
@@ -208,5 +206,5 @@ echo "  - cyrius build src/main.cyr build/kriya"
 echo "  - cyrius test"
 echo "  - update CHANGELOG.md: add a [$NEW] section, move [Unreleased] entries into it, set the release date"
 echo "  - fill in the docs/development/state.md [$NEW] entry (stub inserted above the previous release; prose is hand-written)"
-echo "  - git commit -am 'release: $NEW'"
-echo "  - git tag v$NEW"
+echo "  - git add -A && git commit -m 'release: $NEW'    # -a alone leaves new files out"
+echo "  - git tag $NEW    # no v: release.yml starts on a tag that begins with a digit"

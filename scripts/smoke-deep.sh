@@ -153,6 +153,29 @@ rm -rf g
 # levels down under `ulimit -n 64` before its file opens asked.
 wide t 40
 expect_eq "find under ulimit -n 8"  "$(find t)"        "$(lim 8 "$BIN" find t)"
+# The leaves are files; an empty directory at each level is what -empty has to open.
+find t -type d | sed 's|$|/none|' | xargs mkdir
+expect_eq "find -empty under ulimit -n 8" "$(find t -empty | cksum)" "$(lim 8 "$BIN" find t -empty | cksum)"
+expect_eq "find -depth -empty under ulimit -n 8" "$(find t -depth -empty | cksum)" "$(lim 8 "$BIN" find t -depth -empty | cksum)"
+# ⭐ So does the pipe a command needs before it can start, and the descriptor `-execdir … +` keeps.
+# ⛔ `cannot fork: too many open files` stopped find four levels down, the rest of the tree unseen.
+for _a in "-name [al] -exec echo {} ;" "-name [al] -execdir echo {} ;" "-name [al] -execdir printf %s\\n {} +" \
+          "-name [al] -exec echo {} +" "-depth -name [al] -exec echo {} ;" "-depth -name [al] -execdir printf %s\\n {} +" \
+          "-name l -exec false {} ; -o -print"; do
+    # shellcheck disable=SC2086
+    rc=0; _o=$(set -f; lim 8 "$BIN" find t $_a 2>&1) || rc=$?
+    # shellcheck disable=SC2086
+    expect_eq "find $_a under ulimit -n 8" "0 $(set -f; find t $_a | cksum)" "$rc $(printf '%s\n' "$_o" | cksum)"
+done
+# ⛔ -nouser read /etc/passwd at the first file it tested, and could not open it down there: the file
+# was then nobody's, with -delete behind it. ⚠ A bare chain, so that nothing is tested before the
+# deepest file: back from any other directory, the walk has a descriptor to spare.
+chain u 40
+for _a in "-nouser" "-nogroup" "-execdir echo {} +"; do
+    # shellcheck disable=SC2086
+    expect_eq "find -name f $_a at the bottom under ulimit -n 8" "$(find u -name f $_a)" "$(lim 8 "$BIN" find u -name f $_a 2>&1)"
+done
+rm -rf u
 expect_eq "du -a under ulimit -n 8" "$(du -a t)"       "$(lim 8 "$BIN" du -a t)"
 expect_eq "grep -r under ulimit -n 8" "$(grep -r hit t)" "$(lim 8 "$BIN" grep -r hit t)"
 rc=0; lim 8 "$BIN" cp -R t c 2>/dev/null || rc=$?
@@ -298,6 +321,22 @@ if [ "$HAVE_PY" = 1 ]; then
     expect_eq "rm -r over 30,000 levels" "0 no" "$rc $([ -e t ] || [ -e c ] && echo yes || echo no)"
 else
     SKIP=$((SKIP + 13))
+fi
+
+# --- the memory of a predicate does not grow with the tree -------------------------
+# ⛔ `-empty` took 4 KiB for each directory and gave none back: 33 MB for these 8,000.
+if [ "$HAVE_PY" = 1 ]; then
+    mkdir m; ( cd m; seq -f 'd%05g' 1 8000 | xargs mkdir )
+    expect_eq "find -empty over 8,000 directories stays small" "8000 small" "$(python3 -I - "$BIN" <<'X'
+import os, resource, subprocess, sys
+n = subprocess.run([sys.argv[1], 'find', 'm', '-mindepth', '1', '-empty'], stdout=subprocess.PIPE).stdout.count(b'\n')
+k = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+print(n, 'small' if k < 24000 else '%d KB' % k)
+X
+)"
+    rm -rf m
+else
+    SKIP=$((SKIP + 1))
 fi
 
 # --- summary ---

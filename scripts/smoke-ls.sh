@@ -19,8 +19,8 @@ unset QUOTING_STYLE
 # operands to a POSIX-strict GNU. kriya does not read the variable at all
 # (ADR 0011's reasoning), so the oracle must not either.
 unset POSIXLY_CORRECT
-# ⛔ ...and TIME_STYLE, LS_BLOCK_SIZE and BLOCK_SIZE, which GNU reads for `-l`'s
-# date and sizes and kriya does not (TIME_STYLE is roadmap 1.9.5).
+# ⛔ ...and LS_BLOCK_SIZE and BLOCK_SIZE, which GNU reads for `-l`'s sizes and kriya does
+# not, and TIME_STYLE, which both read since 1.9.5: the runner's would pick the format.
 unset TIME_STYLE LS_BLOCK_SIZE BLOCK_SIZE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +31,7 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+umask 022
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
@@ -91,9 +92,12 @@ expect_match "-a includes .hiddendir" "^\.hiddendir\$" "$out"
 
 # --- -A includes dotfiles but NOT . / .. ---
 out=$("$BIN" ls -A)
-if echo "$out" | grep -qE "^\.\$"; then FAIL=$((FAIL + 1)); echo "FAIL -A leaked ." >&2; else PASS=$((PASS + 1)); fi
-if echo "$out" | grep -qE "^\.\.\$"; then FAIL=$((FAIL + 1)); echo "FAIL -A leaked .." >&2; else PASS=$((PASS + 1)); fi
-expect_match "-A includes .hidden"  "^\.hidden\$" "$out"
+expected=".hidden
+.hiddendir
+mylink
+regfile
+sub"
+expect_eq "-A"                    "$expected" "$out"
 
 # --- -r reverse ---
 out=$("$BIN" ls -r)
@@ -189,14 +193,8 @@ mkdir realdir
 echo "should-not-be-walked-via-symlink" > realdir/target_only
 ln -s realdir symdir
 out=$("$BIN" ls -R 2>&1)
-# realdir should appear as a section
-expect_match "-R realdir section"    "^\./realdir:" "$out"
-# symdir section should NOT appear (we don't descend through symlinks)
-if echo "$out" | grep -qE "^\./symdir:"; then
-    FAIL=$((FAIL + 1)); echo "FAIL -R descended into symlink" >&2
-else
-    PASS=$((PASS + 1))
-fi
+# realdir is a section and symdir is not (we don't descend through symlinks)
+expect_eq "-R sections" ".: ./realdir: ./sub: " "$(echo "$out" | grep ':$' | tr '\n' ' ')"
 
 # --- multi-operand: non-dir entries first, then each dir section ---
 out=$("$BIN" ls regfile sub 2>&1)
@@ -207,7 +205,7 @@ expect_match "multi: sub contents"   "^inside\$" "$out"
 
 # --- errors ---
 expect_exit "missing operand"     1 "$BIN" ls ghost_file
-expect_exit "no args ok"          0 "$BIN" ls
+expect_eq "no args ok"            "$(LC_ALL=C ls)" "$("$BIN" ls || echo failed)"
 
 # Partial-failure: one good, one missing — exit 1, good one printed.
 rc=0
@@ -250,31 +248,18 @@ else
     expect_eq "M17g: exits 1" "1" "$rc"
     # ⭐ The TYPE character survives — it comes from the dirent, not the stat, which
     # is what lets a symlink still read as `l` when it could not be stat'd at all.
-    case "$out" in
-        *"d?????????"*) PASS=$((PASS + 1)) ;;
-        *) FAIL=$((FAIL + 1)); printf "FAIL M17g: dir row not d?????????: %s\n" "$out" >&2 ;;
-    esac
-    case "$out" in
-        *"l?????????"*) PASS=$((PASS + 1)) ;;
-        *) FAIL=$((FAIL + 1)); printf "FAIL M17g: symlink row not l?????????: %s\n" "$out" >&2 ;;
-    esac
-    case "$out" in
-        *"-?????????"*) PASS=$((PASS + 1)) ;;
-        *) FAIL=$((FAIL + 1)); printf "FAIL M17g: file row not -?????????: %s\n" "$out" >&2 ;;
-    esac
     # No fabricated values anywhere in the row.
-    case "$out" in
-        *"1970-01-01"*) FAIL=$((FAIL + 1)); printf "FAIL M17g: still fabricates an epoch date\n" >&2 ;;
-        *) PASS=$((PASS + 1)) ;;
-    esac
+    expect_eq "M17g: the rows" "total 0
+d????????? ? ? ? ?            ? adir
+-????????? ? ? ? ?            ? afile
+l????????? ? ? ? ?            ? alink" "$out"
     case "$err" in
         *"cannot access"*) PASS=$((PASS + 1)) ;;
         *) FAIL=$((FAIL + 1)); printf "FAIL M17g: no 'cannot access' on stderr: %s\n" "$err" >&2 ;;
     esac
-    # A healthy listing is untouched — same fields, exit 0.
 fi
-
-expect_exit "M17g: healthy listing still exits 0" 0 "$BIN" ls -l .
+# A healthy listing is untouched: the same fields, exit 0.
+expect_eq "M17g: a healthy listing" "$(TZ=UTC LC_ALL=C ls -l .)" "$(TZ=UTC "$BIN" ls -l . || echo failed)"
 
 # --- owner / group NAMES in -l, and -n (1.5.0) --------------------------
 #
@@ -461,32 +446,17 @@ expect_eq "color: LS_COLORS unset emits nothing" "$gu" "$ku"
 col_same "LS_COLORS empty"    "" -1 -d sub plain
 # ⚠ ...and it must really be nothing, not merely equal — a pair of
 # both-broken implementations would pass the comparison above.
-case "$ku" in
-    *033*) FAIL=$((FAIL + 1)); printf 'FAIL color: unset LS_COLORS still emitted an escape\n' >&2 ;;
-    *)     PASS=$((PASS + 1)) ;;
-esac
+expect_eq "color: ...and it is nothing" "$(printf 'plain\nsub\n' | od -An -c)" "$ku"
 
-# --color=never / the default must never colour.
-col_never=$(cd cdir && LS_COLORS="$CB" "$BIN" ls --color=never -1 -d sub | od -An -c)
-case "$col_never" in
-    *033*) FAIL=$((FAIL + 1)); printf 'FAIL color: --color=never emitted an escape\n' >&2 ;;
-    *)     PASS=$((PASS + 1)) ;;
-esac
-col_default=$(cd cdir && LS_COLORS="$CB" "$BIN" ls -1 -d sub | od -An -c)
-case "$col_default" in
-    *033*) FAIL=$((FAIL + 1)); printf 'FAIL color: default emitted an escape\n' >&2 ;;
-    *)     PASS=$((PASS + 1)) ;;
-esac
-# ⚠ `--color=auto` off a tty is the CI condition and must be plain.
-col_auto=$(cd cdir && LS_COLORS="$CB" "$BIN" ls --color=auto -1 -d sub | od -An -c)
-case "$col_auto" in
-    *033*) FAIL=$((FAIL + 1)); printf 'FAIL color: --color=auto coloured off a tty\n' >&2 ;;
-    *)     PASS=$((PASS + 1)) ;;
-esac
-# Aliases and a bad value.
-for w in always yes force auto tty if-tty never no none; do
-    rc=0; (cd cdir && LS_COLORS="$CB" "$BIN" ls --color=$w -1 -d sub) >/dev/null 2>&1 || rc=$?
-    expect_eq "color: --color=$w accepted" "0" "$rc"
+# The default must never colour, nor `never` and its aliases, nor `auto` off a tty, which is the CI
+# condition. ⚠ The bytes, not the exit status: a value taken and ignored exits 0 too.
+expect_eq "color: none by default" "sub" "$(cd cdir && LS_COLORS="$CB" "$BIN" ls -1 -d sub)"
+for w in never no none auto tty if-tty; do
+    expect_eq "color: --color=$w is plain" "sub" "$(cd cdir && LS_COLORS="$CB" "$BIN" ls --color=$w -1 -d sub)"
+done
+for w in always yes force; do
+    expect_eq "color: --color=$w colours" "$(cd cdir && LS_COLORS="$CB" ls --color=always -1 -d sub)" \
+        "$(cd cdir && LS_COLORS="$CB" "$BIN" ls --color=$w -1 -d sub)"
 done
 rc=0; (cd cdir && "$BIN" ls --color=bogus -1 -d sub) >/dev/null 2>&1 || rc=$?
 expect_eq "color: --color=bogus is a usage error" "2" "$rc"
@@ -588,13 +558,8 @@ expect_eq "quote: unknown style refused" "2" "$rc"
 expect_eq "quote: piped default is unquoted" \
     "$(cd qdir && env -u QUOTING_STYLE LC_ALL=C ls -1)" \
     "$(cd qdir && env -u QUOTING_STYLE LC_ALL=C "$BIN" ls -1 $K_RAW)"
-# ⚠ Look for a WRAPPED name, not for a quote character: one fixture is literally
-# called `it's`, so raw output contains a `'` legitimately.
-praw=$(cd qdir && env -u QUOTING_STYLE "$BIN" ls -1)
-case "$praw" in
-    *"'a b'"*) FAIL=$((FAIL + 1)); printf 'FAIL quote: piped ls quoted a name\n' >&2 ;;
-    *)         PASS=$((PASS + 1)) ;;
-esac
+expect_eq "quote: ...and with no option at all" "1" \
+    "$(cd qdir && env -u QUOTING_STYLE "$BIN" ls -1 | grep -cx 'a b' || true)"
 
 # ⚠ The pty now covers ONE bit: does a terminal turn quoting on? `command -v
 # script` is satisfied by BusyBox's applet too and `-qec` is util-linux syntax
@@ -815,8 +780,10 @@ same_fmt() {  # same_fmt <name> <arg...>
     # ⚠ CLASSIFIES THE WHOLE OUTPUT, NOT LINE 1. A long listing opens with
     # `total N` — GNU's always did, kriya's since 1.6.12 — so a line-1 test
     # reads long output as "not long" and every comparison inverts.
+    # ⛔ AND NOTHING IS NO FORMAT: it read as one per line, and a binary that prints nothing passed.
     _cls() {
         case "$1" in
+            "")      echo EMPTY ;;
             *"rw-"*) echo LONG ;;
             *", "*)  echo COMMAS ;;
             *) if [ "$(printf '%s' "$1" | sed -n '$p' | wc -w)" -gt 1 ]
@@ -853,12 +820,11 @@ expect_eq "GNU: -1 and --format=single-column differ after -l" "LONG/SINGLE" "$_
 # ⛔ `--width 32` FAILED WITH A DIAGNOSTIC ABOUT `--format`. Two options take a
 # separated value and one shared "skip the next token" flag sent both values
 # through the format parser, so a valid width was rejected by name of an option
-# the caller never typed. All four spellings must agree.
-_w32=$(env -u COLUMNS "$BIN" ls -C --width=32 colw)
-expect_eq "--width 32 separated"  "$_w32" "$(env -u COLUMNS "$BIN" ls -C --width 32 colw)"
-expect_eq "-w 32 separated"       "$_w32" "$(env -u COLUMNS "$BIN" ls -C -w 32 colw)"
-expect_eq "-w32 attached"         "$_w32" "$(env -u COLUMNS "$BIN" ls -C -w32 colw)"
-same_lsd "...and GNU agrees on it" colw -C --width 32
+# the caller never typed. All four spellings must agree, with GNU.
+same_lsd "--width=32 attached"    colw -C --width=32
+same_lsd "--width 32 separated"   colw -C --width 32
+same_lsd "-w 32 separated"        colw -C -w 32
+same_lsd "-w32 attached"          colw -C -w32
 
 # ⛔ `COLUMNS=0` IS UNLIMITED, and `atoi` could not tell it from `abc` or from
 # the empty string — all three read as 0 and fell through to 80.
@@ -872,7 +838,8 @@ done
 # catches the i64 wraparound that made the flag non-monotonic.
 expect_exit "-w -5 is a usage error" 2 env -u COLUMNS "$BIN" ls -C -w -5 colw
 expect_exit "...and GNU agrees"       2 env -u COLUMNS ls -C -w -5 colw
-expect_exit "-w past i64 is refused"  2 env -u COLUMNS "$BIN" ls -C -w 9223372036854775808 colw
+# ⚠ Refused until 1.9.5: a width past the range is no limit, as GNU's is.
+same_lsd "-w past i64 is no limit"    colw -C -w 9223372036854775808
 # ⚠ TWO DELIBERATE DIVERGENCES, asserted as kriya's OWN answer because GNU's
 # differs and kriya's is the safer of the two: GNU parses the width with a
 # base-0, unsigned, saturating reader, so it takes `0x20` as 32, `040` as 32,
@@ -880,7 +847,7 @@ expect_exit "-w past i64 is refused"  2 env -u COLUMNS "$BIN" ls -C -w 922337203
 # and refuses what it cannot represent — it never silently uses a DIFFERENT
 # width than the one written, which is the failure mode `040` has under GNU.
 expect_exit "-w 0x20 is refused (GNU: 32)" 2 env -u COLUMNS "$BIN" ls -C -w 0x20 colw
-expect_eq "-w 040 is FORTY, not 32"      "$(env -u COLUMNS "$BIN" ls -C -w 40 colw)" \
+expect_eq "-w 040 is FORTY, not 32"      "$(env -u COLUMNS ls -C -w 40 colw)" \
                                          "$(env -u COLUMNS "$BIN" ls -C -w 040 colw)"
 
 # --- ⛔ the ioctl beats $COLUMNS, and only a pty can say so -------------------
@@ -944,10 +911,10 @@ expect_eq "...while a space is still quoted" "1" \
 #
 # ⛔ ONE SANITISED ENVIRONMENT FOR BOTH SIDES. `TZ=UTC` because kriya's dates
 # are UTC by design (ADR 0007); `LC_ALL=C` because GNU localises month names and
-# quote marks and kriya has no locale; TIME_STYLE, LS_BLOCK_SIZE and BLOCK_SIZE
+# quote marks and kriya has no locale; LS_BLOCK_SIZE and BLOCK_SIZE
 # unset because GNU reads them and kriya does not — the QUOTING_STYLE lesson at
-# the top of this file. COLUMNS, TABSIZE, LS_COLORS, COLORTERM and TERM are
-# pinned because BOTH read them, so the runner's values would pick the answer;
+# the top of this file. COLUMNS, TABSIZE, TIME_STYLE, LS_COLORS, COLORTERM and TERM
+# are pinned because BOTH read them, so the runner's values would pick the answer;
 # a case that needs one sets it.
 # ⚠ STDERR IS COUNTED, NOT COMPARED: kriya's frame is `kriya ls: <operand>:
 # <message>` (architecture 001) and GNU's is `ls: ...`. The count still catches
@@ -1021,9 +988,46 @@ l612 "--full-time implies -l"                    "" --full-time old recent futur
 l612 "--time-style is inert without -l"          "" -1 --time-style=bogus
 expect_exit "-l --time-style=bogus is a usage error" 2 "$BIN" ls -l --time-style=bogus
 expect_exit "...and GNU agrees"                      2 ls -l --time-style=bogus
-# ⚠ `+FORMAT` IS REFUSED, NOT IGNORED — roadmap 1.9.5. GNU renders it; a silent
-# fallback to the default form would print a date the caller did not ask for.
-expect_exit "--time-style=+FORMAT is refused for now" 2 "$BIN" ls -l --time-style=+%Y
+# ⭐ `+FORMAT` AND `$TIME_STYLE` (1.9.5), refused and unread until `date`'s formatter was shared.
+# A newline separates the format for older files from the one for recent ones.
+l612 "--time-style=+FORMAT"                      "" -l "--time-style=+%F %T.%N|%-d|%5j" old recent future
+l612 "...an older and a recent one"              "" -l "--time-style=+old %Y
+new %H" old recent future
+l612 "...an empty one"                           "" -l --time-style=+ old recent
+l612 "...as wide as GNU's limit"                 "" -l --time-style=+%1000d old
+l612 "...past it: the seconds instead"           "" -l --time-style=+%1001d old
+l612 "...and a width past 2^63"                  "" -l --time-style=+%99999999999999999999d old
+l612 "...with -u, -R and columns after it"       "" -lR --time-style=+%s sub old
+expect_exit "three formats are a usage error" 2 "$BIN" ls -l "--time-style=+a
+b
+c"
+expect_exit "a style is spelled in full (ADR 0002)" 2 "$BIN" ls -l --time-style=lon old
+l612 "--full-time after --time-style"            "" -l --time-style=+%Y --full-time old
+l612 "--time-style after --full-time"            "" --full-time --time-style=+%Y old
+for _ts in +%F long-iso iso full-iso posix-long-iso posix-+%F locale; do
+    l612 "TIME_STYLE=$_ts"                       "TIME_STYLE=$_ts" -l old recent future
+    l612 "TIME_STYLE=$_ts, and an option"        "TIME_STYLE=$_ts" -l --time-style=iso old recent
+done
+l612 "TIME_STYLE is inert without -l"            "TIME_STYLE=bogus" -1 old
+l612 "TIME_STYLE is inert under an option"       "TIME_STYLE=bogus" --full-time old
+expect_exit "a bad TIME_STYLE is a usage error, as GNU's is" 2 env TIME_STYLE=bogus "$BIN" ls -l l612
+# A row whose stat failed: its `?` is as wide as the style's date.
+mkdir l612/shut; : > l612/shut/f; chmod 0444 l612/shut
+for _ts in locale long-iso full-iso +%Y +%20Y + +%1001d; do
+    l612 "a row that could not be read, $_ts"    "" -l "--time-style=$_ts" shut
+done
+chmod 0755 l612/shut; rm -r l612/shut
+# Years no date usually has: past 9999, before 0, and past what a struct tm holds. ⚠ Only a tmpfs
+# keeps them; elsewhere the file system clamps the time and this compares less.
+if [ -w /dev/shm ]; then
+    _far=$(mktemp -d /dev/shm/kriya-ls.XXXXXX)
+    _i=0
+    for _t in 253402300800 -99999999999 -62167219201 67768036191676799 67768036191676800 -67768040609740801; do
+        _i=$((_i + 1)); touch -d "@$_t" "$_far/f$_i"
+    done
+    for _ts in locale full-iso iso +%s; do l612 "far years, $_ts" "" -l "--time-style=$_ts" "$_far"; done
+    rm -r "$_far"
+fi
 # ⛔ `-g` AND `-o` ARE STICKY and ARE format members: each implies long, and a
 # later `-l` does not bring the dropped column back.
 l612 "-g drops the owner"                        "" -g
@@ -1282,8 +1286,7 @@ o18e() {  # o18e <name> <kriya's exit> <diagnostic text> <arg...>
     _n=$1; _x=$2; _m=$3; shift 3
     (cd o1810 && env -u COLUMNS TZ=UTC LC_ALL=C ls "$@") > o18.g 2>/dev/null || true
     _krc=0; (cd o1810 && env -u COLUMNS TZ=UTC LC_ALL=C "$BIN" ls "$@") > o18.k 2> o18.e || _krc=$?
-    expect_eq "$_n" "$(cat -A o18.g)" "$(cat -A o18.k)"
-    expect_eq "$_n: exit" "$_x" "$_krc"
+    expect_eq "$_n" "$(cat -A o18.g) rc=$_x" "$(cat -A o18.k) rc=$_krc"
     expect_match "$_n: diagnostic" "$_m" "$(cat o18.e)"
 }
 LI=--time-style=long-iso
@@ -1573,6 +1576,242 @@ z18 "--zero -F"                                --zero -F q
 z18 "--zero -i"                                --zero -i q
 z18 "-l --dired --zero is refused"             -l --dired --zero q
 z18 "--zero -l --dired too"                    --zero -l --dired q
+
+# --- 1.9.5: what is asked about an entry, what fails, and GNU's colour rules to the end ---
+#
+# Everything here is compared with GNU, stdout byte for byte, the number of diagnostics, and the
+# exit status: 2 from GNU for a file it cannot read is kriya's 1 (ADR 0008). The rules are the same in
+# GNU 9.4, 9.7 and 9.12.
+H5_ENV="-u COLUMNS -u TABSIZE -u LS_COLORS -u COLORTERM -u QUOTING_STYLE TERM=xterm TZ=UTC LC_ALL=C"
+h5() {    # h5 <name> <env-words> <arg...>, in o195
+    _n=$1; _e=$2; shift 2
+    _grc=0; (cd o195 && env $H5_ENV $_e ls "$@") > h5.g 2> h5.ge || _grc=$?
+    _krc=0; (cd o195 && env $H5_ENV $_e "$BIN" ls "$@") > h5.k 2> h5.ke || _krc=$?
+    if [ "$_grc" = 2 ]; then _grc=1; fi
+    expect_eq "1.9.5: $_n" "$(cat -A h5.g) rc=$_grc stderr=$(wc -l < h5.ge)" \
+        "$(cat -A h5.k) rc=$_krc stderr=$(wc -l < h5.ke)"
+}
+mkdir -p o195/d/s/t; : > o195/a; : > o195/d/f; ln -s nowhere o195/dang; ln -s a o195/la
+
+# ⛔ `--color` TAKES ITS VALUE ONLY WITH `=`: `ls --color DIR` said DIR was no colour, exit 2.
+h5 "--color, then a directory"                 "" --color d
+h5 "--color last"                              "" d a --color
+h5 "--color, then an option"                   "" --color -a d
+h5 "the last --color wins, bare or not"        "" --color=never --color d
+h5 "...the other way"                          "" --color --color=never d
+# ⛔ A bad value is refused wherever it stands. A later option hid it.
+for _o in --color= --color=bogus --quoting-style= --quoting-style=bogus --format= --format=bogus; do
+    expect_exit "1.9.5: $_o --color=never --quoting-style=c -1" 2 \
+        "$BIN" ls $_o --color=never --quoting-style=c -1 o195
+done
+expect_exit "1.9.5: -T past any tab size" 2 "$BIN" ls -C -T 99999999999999999999 o195
+expect_exit "...and GNU agrees"           2 ls -C -T 99999999999999999999 o195
+
+# The shape of the output is the command line's: a header for each directory of several operands,
+# whether or not another one failed.
+h5 "a header beside a failed operand"          "" nope d
+h5 "...and after it"                           "" d nope
+h5 "one operand, no header"                    "" d
+# A link that leads to itself is listed as the link it is, unless it is to be followed.
+ln -s ring o195/ring
+h5 "a link to itself"                          "" -1 ring
+h5 "...under -H"                               "" -1H ring
+# ⚠ A trailing slash is not doubled on the way down.
+h5 "-R d///"                                   "" -R d///
+
+# ⛔ EVERY FAILURE COUNTS WITHOUT AN OPERAND TOO: the listing of the implied `.` exited 0 whatever
+# happened in it.
+rc=0; (cd o195 && "$BIN" ls -lL) > /dev/null 2>&1 || rc=$?
+expect_eq "1.9.5: ls -lL over a dangling link" "1" "$rc"
+rc=0; (cd o195 && "$BIN" ls -lL .) > /dev/null 2>&1 || rc=$?
+expect_eq "...as with the operand ." "1" "$rc"
+# A directory that is gone is empty, not an error.
+mkdir o195/gone
+expect_eq "1.9.5: ls in a removed directory" "rc=0" \
+    "$(cd o195/gone && rmdir ../gone && "$BIN" ls 2>&1; echo "rc=$?")"
+
+# ⛔ A NAME IN A DIAGNOSTIC IS QUOTED: an escape sequence in a file name reached the terminal through
+# `cannot access`, and a newline forged a second line.
+_esc=$(printf 'e\033[31mx\ny')
+expect_eq "1.9.5: an operand's name in the diagnostic" \
+    "kriya ls: 'e'\$'\\033''[31mx'\$'\\n''y': no such file or directory" \
+    "$("$BIN" ls "$_esc" 2>&1 || true)"
+if [ "$SKIP_UNSTAT" = "0" ]; then
+    mkdir -p o195/x/sub o195/xn; : > o195/x/f; ln -s f o195/x/l; : > "o195/xn/$_esc"
+    chmod 444 o195/x o195/xn
+    expect_eq "1.9.5: an entry's name in the diagnostic" \
+        "kriya ls: cannot access 'o195/xn/e'\$'\\033''[31mx'\$'\\n''y': permission denied" \
+        "$("$BIN" ls -l o195/xn 2>&1 >/dev/null || true)"
+    # ⭐ A LISTING THAT SHOWS ONLY NAMES ASKS NOTHING ABOUT THE FILES, so a directory that can be read
+    # and not searched lists clean. kriya stat'd every entry, said `cannot access` for each, exit 1.
+    for _o in -1 -C -x -m -p -f; do h5 "$_o of an unsearchable directory" "" $_o x; done
+    h5 "-R of it: the directory below fails"   "" -R x
+    h5 "-F of it: files are asked about"       "" -F x
+    h5 "-l of it"                              "" -l x
+    # ⚠ What is not known is coloured by its type, which the directory read gave.
+    h5 "--color of it"                         "" --color=always x
+    h5 "--color -l of it"                      "" --color=always -l x
+    h5 "...with nothing to ask about files"    "LS_COLORS=ex=0:su=0:sg=0:tw=0:ow=0:st=0" --color=always x
+    h5 "...ln=target, not known"               "LS_COLORS=ln=target:or=31" --color=always x
+    chmod 755 o195/x o195/xn
+    # A symlink that is there and cannot be read says so. ⚠ Another user's process has one; as the
+    # user who may read it, both sides show it.
+    h5 "-l of a link that cannot be read"      "" -go --time-style=+ /proc/1/exe
+    h5 "-lF of it: no indicator"               "" -goF --time-style=+ /proc/1/exe
+    # ⛔ And so it does under colour, where the target's state is asked for. It was painted as a broken
+    # link, exit 0. ⚠ Not where nothing is asked of a target.
+    for _c in or=31 ln=target or=31:mi=32; do
+        h5 "$_c: links that cannot be read"    "LS_COLORS=$_c" -1 --color=always /proc/1
+        h5 "$_c: one as an operand"            "LS_COLORS=$_c" -dF --color=always /proc/1/exe
+    done
+    h5 "or=0:mi=31: no question, no error"     "LS_COLORS=or=0:mi=31" -1 --color=always /proc/1
+fi
+
+# ⭐ POSIX's flag after the mode, `+` for an access control list, in a column of its own.
+mkdir o195/acl o195/adir; : > o195/acl/p; : > o195/acl/q
+if setfacl -m u:1:r o195/acl/p 2>/dev/null && setfacl -d -m u:1:r o195/adir 2>/dev/null; then
+    h5 "an access control list"                "" -l acl
+    h5 "a directory's default list"            "" -ld adir a
+    h5 "a directory operand's sizes the files'" "" -l a adir
+    h5 "-g and -o, and the inode"              "" -lgoi acl
+    ln -s nowhere o195/acl/z
+    h5 "a row that could not be read, beside one" "" -lL acl
+    # The column counts for clear-to-EOL. ⚠ Several widths: a directory's size has as many digits as
+    # its file system gives it.
+    mkdir o195/acl/dddddddddddddddddddd
+    for _w in 33 34 35 36 52 53 54 55; do
+        h5 "a wrapped colour beside one, -w $_w" "" -go --color=always --time-style=long-iso -w $_w acl
+    done
+    expect_eq "...and the + is there" "1" "$("$BIN" ls -l o195/acl | grep -c '^-rw-r--r--+ ')"
+else
+    echo "note: no setfacl, or no ACLs on this file system: the '+' cases are skipped"
+fi
+
+# ⛔ `-F` QUOTES THE CHARACTERS IT WRITES, so that a file `b@` is not a symlink `b`. Not `-p`.
+mkdir o195/ind; for _f in 'a=' 'b@' 'c|' 'd>' 'e*' 'f/'; do : > "o195/ind/${_f%/}"; done
+for _q in literal shell shell-always shell-escape shell-escape-always c escape locale; do
+    h5 "-F --quoting-style=$_q"                "" -1F --quoting-style=$_q ind
+    h5 "-p --quoting-style=$_q"                "" -1p --quoting-style=$_q ind
+done
+mkdir 'o195/in@d'; : > 'o195/in@d/g@'
+h5 "...in a name, not in a header"             "" -RF --quoting-style=shell 'in@d'
+# `~` first in a name: double quotes serve, as after `#`. Later in it they do not.
+mkdir o195/tl; : > "o195/tl/~a'b"; : > "o195/tl/x~'y"; : > "o195/tl/#a'b"; : > "o195/tl/x#'y"
+h5 "a tilde and a quote"                       "" -1 --quoting-style=shell-escape tl
+
+# ⛔ A file with no type at all is a `?`, not the `-` of a regular file: what epoll and eventfd give.
+if python3 -I -c 'import os; os.eventfd' 2>/dev/null; then
+    notype() {    # notype <ls and its options...>, on such a descriptor
+        TZ=UTC LC_ALL=C python3 -I -c 'import os, sys
+f = os.eventfd(0, 0); os.set_inheritable(f, True); a = sys.argv[1:] + ["/proc/self/fd/%d" % f]
+os.execvp(a[0], a)' "$@"
+    }
+    expect_eq "1.9.5: ls -lL of a file with no type" "$(notype ls -lL --time-style=+)" \
+        "$(notype "$BIN" ls -lL --time-style=+)"
+    expect_eq "...and it is a ?" "?rw-" "$(notype "$BIN" ls -lL | cut -c1-4)"
+else
+    echo "note: no python3 with an eventfd: the case of a file with no type is skipped"
+fi
+
+# `-1f` writes each entry as it is read, but not where something has to come first.
+for _o in -1f -1fr -1fi -1fs -1fR -1fF -1fp; do h5 "$_o, in directory order" "" $_o ind d; done
+
+# The space before a name that is not quoted, when another one is: any operand counts.
+mkdir 'o195/q r'
+h5 "the pad: a directory operand is quoted"    "" -l --quoting-style=shell-escape a 'q r'
+h5 "...in columns"                             "" -C --quoting-style=shell-escape a la 'q r'
+h5 "...and one that could not be listed"       "" -l --quoting-style=shell-escape a 'no pe'
+# ⚠ An empty name is a quoted one: it is shown as `''`.
+for _q in shell shell-escape shell-always c literal; do
+    h5 "...an empty one, $_q"                  "" -l --quoting-style=$_q a '' la
+    h5 "...an empty one, $_q, in columns"      "" -C --quoting-style=$_q a '' la
+done
+# Names no wider than nothing still take a column's three positions.
+mkdir o195/zw; for _f in 1 2 3 4 5 6 7; do : > "o195/zw/$(printf "\\00$_f")"; done
+h5 "columns of names with no width"            "" -C --quoting-style=literal --show-control-chars zw
+h5 "...across"                                 "" -x --quoting-style=literal --show-control-chars -w 10 zw
+
+# ⭐ GNU's `get_color_indicator`, the rest of it.
+h5 "colour: mi=00 is no colour for a target"   "LS_COLORS=mi=00" -l --color=always dang
+h5 "colour: mi=0, so the target takes or"      "LS_COLORS=mi=0:or=31" -l --color=always dang
+h5 "colour: or alone"                          "LS_COLORS=or=31" -l --color=always dang la
+h5 "colour: ...in columns"                     "LS_COLORS=or=31" -C --color=always dang la
+h5 "colour: mi alone"                          "LS_COLORS=mi=31" -l --color=always dang la
+: > o195/run; chmod 755 o195/run; ln -s run o195/lrun
+h5 "colour: ln=target, and nothing else said"  "LS_COLORS=ln=target" -1 --color=always lrun la dang
+h5 "colour: ...with ex off"                    "LS_COLORS=ln=target:ex=0" -1 --color=always lrun la dang
+ln o195/a o195/a2; : > o195/one; ln -s one o195/lone
+h5 "colour: mh counts the link's own names"    "LS_COLORS=ln=target:mh=35" -1 --color=always la lone a
+mkdir o195/st; chmod 1777 o195/st
+h5 "colour: sticky, with tw and ow off"        "LS_COLORS=ow=0:tw=0" -d --color=always st
+h5 "colour: *= is every file"                  "LS_COLORS=*=35:*.c=36" -1 --color=always o195 a d
+mkdir o195/ext; for _f in a.tar b.TAR c.tar.gz d.Tar .tar tar; do : > "o195/ext/$_f"; done
+h5 "colour: a pattern and case"                "LS_COLORS=*.tar=31:*.gz=33" -1A --color=always ext
+for _c in '\x30\x31;35' '3\060' '3\x30' '\x39\x0a;\xAf' '\061;\x33\x35' '\x3g1' '^A35' '\e\?\_' '^~3^A'; do
+    h5 "colour: escapes, $_c"                  "LS_COLORS=*.tar=$_c" -1A --color=always ext
+done
+h5 "colour: two cases, each its own"           "LS_COLORS=*.TAR=31:*.tar=33" -1A --color=always ext
+# ⛔ The last pattern that matches wins even where an earlier one has the name's own case: kriya looked
+# for that one first. Case tells apart only patterns that differ in nothing else.
+h5 "colour: a shorter one, later"              "LS_COLORS=*.tar=31:*AR=33" -1A --color=always ext
+h5 "colour: a longer one, later"               "LS_COLORS=*.gz=33:*.TAR.GZ=31" -1A --color=always ext
+h5 "colour: three cases"                       "LS_COLORS=*AR=35:*.Tar=32:*.TAR=31:*.tar=33" -1A --color=always ext
+h5 "colour: two cases of one colour are one"   "LS_COLORS=*.Tar=32:*.TAR=33:*.tar=33" -1A --color=always ext
+h5 "colour: ...and stop at another"            "LS_COLORS=*.Tar=33:*.TAR=32:*.tar=33" -1A --color=always ext
+h5 "colour: the last of two"                   "LS_COLORS=*.tar.gz=31:*.gz=33:*.GZ=35" -1A --color=always ext
+# ⚠ Clear-to-EOL in `-l`, measured from GNU's column, which starts again after the owner and group.
+mkdir o195/long; : > "o195/long/$(printf 'n%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)"
+mkdir "o195/long/$(printf 'd%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)"
+ln -s "../long/$(printf 'n%.0s' 1 2 3 4 5 6 7 8 9 10)" o195/long/lnk
+for _w in 10 20 30 38 39 40 41 42 60; do
+    h5 "colour: clear-to-EOL in -l -w $_w"     "" -l --color=always -w $_w long
+    h5 "colour: ...in -go -w $_w"              "" -go --color=always -w $_w long
+done
+
+# ⚠ And GNU counts, for a link's target, the pad its name would have had.
+mkdir o195/tpad; : > 'o195/tpad/a b'; ln -s ../long/ o195/tpad/lnd
+for _w in 12 16 24 47 48 49; do
+    h5 "colour: ...of a target, padded -w $_w" "LS_COLORS=or=31" -go --quoting-style=shell --color=always \
+        --time-style=long-iso -w $_w tpad
+done
+
+# ⛔ An entry that shows `?` for its size and its date sorts as if both were 0. With `-L`, a dangling
+# link went by the link's own.
+mkdir o195/lk; printf 12345 > o195/lk/a; : > o195/lk/b; printf 123 > o195/lk/c
+ln -s nowhere-at-all o195/lk/d
+for _o in -1sSL -1sSrL -1stL -1strL; do h5 "a link to nowhere in $_o" "" $_o lk; done
+
+# The order of names that agree for eight bytes and more, that end inside them, and with high bytes.
+mkdir o195/ord
+for _f in abcdefg abcdefgh abcdefghi abcdefghj abcdefgH a ab b B "$(printf 'ab\303\251')" "$(printf '\377')" \
+    "$(printf 'abcdefgh\377')" "$(printf 'abcdefgh\001')" "$(printf 'abcdefg\177')" "$(printf 'abcdefg\200')"; do
+    : > "o195/ord/$_f"
+done
+TZ=UTC touch -d '2021-01-01 00:00:00.5' o195/ord/*; TZ=UTC touch -d '2021-01-01 00:00:00.4' o195/ord/b
+printf 123 > o195/ord/ab; TZ=UTC touch -d '1960-01-01' o195/ord/B
+for _o in -1 -1r -1t -1tr -1S -1Sr; do h5 "order: $_o" "" $_o ord; done
+
+# ⛔ AN INODE NUMBER HAS SIXTY-FOUR BITS. An overlay over two file systems sets the top one, and `-i`
+# wrote nothing at all for such a file. ⚠ It takes a user namespace that may mount: skipped without.
+_shm=
+if [ -d /dev/shm ]; then _shm=$(mktemp -d /dev/shm/kriya-ls.XXXXXX 2>/dev/null || true); fi
+if [ -n "$_shm" ]; then
+    trap 'rm -rf "$WORK" "$_shm"' EXIT
+    : > "$_shm/far"
+    mkdir -p o195/ov/low o195/ov/up o195/ov/work o195/ov/m; : > o195/ov/up/near
+    ov() {    # ov <ls and its options...>, over the mount
+        (cd o195/ov && _s=$_shm unshare -Urm sh -c 'mount -t overlay overlay \
+            -o "lowerdir=low:$_s,upperdir=up,workdir=work,xino=on,userxattr" m && exec "$@" m' - "$@") 2>/dev/null
+    }
+    if ov env LC_ALL=C ls -i1 | grep -q '^ *9[0-9]\{18\} far$'; then
+        expect_eq "1.9.5: -i of an inode past 2^63" "$(ov env LC_ALL=C ls -i1)" "$(ov "$BIN" ls -i1)"
+        expect_eq "...in -l" "$(ov env LC_ALL=C TZ=UTC ls -li)" "$(ov "$BIN" ls -li)"
+        expect_eq "...in columns" "$(ov env LC_ALL=C ls -iC -w 80)" "$(ov "$BIN" ls -iC -w 80)"
+    else
+        echo "note: no overlay with 64-bit inode numbers can be mounted here: those cases are skipped"
+    fi
+    chmod -R u+rwx o195/ov
+fi
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

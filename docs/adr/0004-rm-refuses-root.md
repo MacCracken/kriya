@@ -1,6 +1,6 @@
 # 0004 — `rm` refuses to operate on `/` — no escape hatch
 
-**Status**: Accepted
+**Status**: Accepted; amended at 1.9.5 (an operand that IS a protected directory is refused under any name)
 **Date**: 2026-05-17
 
 ## Context
@@ -99,6 +99,28 @@ This is the shell's expansion, not kriya's operand. A defense exists — refuse 
 > while the check is per-operand, and only for paths that always exist. A table entry for a path that
 > can be absent turns `rm -f` on it from a POSIX no-op into a usage error. See its Hard rules.
 
+### Amended at 1.9.5: by identity as well as by text
+
+⛔ **Text was the whole test, and a root with another name passed it.** With `/` bind-mounted on
+`/mnt`, `kriya rm -rf /mnt` emptied the root file system. `find conf/.. -delete`, with `conf` a
+symlink to `/etc`, started at `/`, because `..` was resolved as text.
+
+An operand is now refused when either is true:
+1. **Its device and inode are those of a protected path**, by `lstat`, so a symlink to `/` is still
+   only a link, and `rm` still unlinks it (ADR 0003).
+2. **Its text normalizes to one**, the test above. That catches `/nope/..`, which cannot be stat'ed.
+
+**And so is every directory the walk enters.** With `/` mounted at `a/b/mnt`, the operand `a` is no protected path,
+and removing it reached one. `rm -r` and `find -delete` refuse to enter such a directory, say so, remove the rest, and
+exit 1: unlike a refused operand, other files may be gone by then. `mv` across file systems, which copies and then
+removes, refuses the whole move before it copies anything.
+
+Without a working directory, only a relative operand that ends in `.` or `..` is refused; the others name something
+that is not `/`.
+
+This only tightens the rule, so hard rule 7 does not apply. `src/lib/protected.cyr` holds both tests
+for `rm` and `find -delete`.
+
 ## Consequences
 
 - **Positive**
@@ -109,7 +131,7 @@ This is the shell's expansion, not kriya's operand. A defense exists — refuse 
   - **No `--preserve-root` flag either** — the protection is not a toggle, so we don't ship a flag whose only purpose is to be the default. One less flag in `--help`.
 - **Negative**
   - **No legitimate use case for wiping `/` from within kriya is supported.** This is intentional and stated; the legitimate path is the OS installer or external boot media. Documented in `kriya rm --help` and in the project README.
-  - **Cross-utility consistency** — `mkdir`, `rmdir`, `touch`, `cp`, `mv`, `ln` do not check protected paths because they cannot do what `rm -rf /` does. The ADR's scope is `rm` only. Future expansion (e.g., `chmod -R 000 /`, when `chmod` lands) gets its own protected-path check, modeled on this one.
+  - **Cross-utility consistency** — `mkdir`, `rmdir`, `touch`, `cp`, `mv`, `ln` do not check protected paths because they cannot do what `rm -rf /` does (`mv` across file systems can, below its operand, and checks there since 1.9.5). The ADR's scope is `rm`, and since 1.8.2 `find -delete` (ADR 0027). Future expansion (e.g., `chmod -R 000 /`, when `chmod` lands) gets its own protected-path check, modeled on this one.
   - **`/*` shell expansion remains a known gap.** Documented above and slated for an architecture-note follow-up.
 - **Neutral**
   - **`protected_paths[]` is an extension point.** Future contributors can add `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev` without ADR overhead. Strictly tightening the policy needs no debate; loosening it (e.g., removing `/`) requires a new ADR.

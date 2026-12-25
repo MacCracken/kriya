@@ -46,13 +46,14 @@ Three choices differ from GNU, and `smoke-tail-follow.sh` asserts each:
   answers at once, and 0.2 s keeps kriya close to that. `-s` sets it.
 - **A bad `-s`, `--pid`, `--max-unchanged-stats` or `--follow=` value, and `-F` on standard input,
   exit 2**, kriya's usage error ([ADR 0008](0008-posix-exit-code-policy.md)). GNU exits 1.
-- **On agnos**, which has no fstat on a descriptor and no lseek, a file is stat'ed by name and a
-  truncated file is reopened.
+- **On agnos**, which has no fstat on a descriptor, a file is stat'ed by the name it was opened with. When
+  that name is another file by now, or none, the descriptor's own size is asked for with a seek, and `-f`
+  and `-F` go on as elsewhere (1.9.5; a truncated file was reopened before).
 
 ## Consequences
 
 - **Positive**
-  - Byte-identical stdout to GNU's polling loop in all 28 scenarios of `smoke-tail-follow.sh`, on
+  - Byte-identical stdout to GNU's polling loop in the scenarios of `smoke-tail-follow.sh`, on
     9.4, 9.7 and 9.12 (on 9.4 one exit status is asserted instead: 9.6 made `--follow=name` exit 1
     once every file is gone, and kriya does); the messages that carry meaning (*file truncated*, *has become
     inaccessible*, *has appeared*, *has been replaced*, *no files remaining*) are GNU's words.
@@ -65,6 +66,10 @@ Three choices differ from GNU, and `smoke-tail-follow.sh` asserts each:
   - Under rotation kriya says *has been replaced* where GNU's inotify loop says *has become
     inaccessible* and then *has appeared*; its polling loop says what kriya says.
 - **Neutral**
+  - Two answers are not the polling loop's (1.9.5). ⛔ A symbolic link put in place of a followed file is refused,
+    as GNU's inotify loop refuses it: whoever can write to the directory could aim `tail -F` at any file. A name
+    that was a link to begin with is followed. And a FIFO is read whatever its times say, since on overlayfs a
+    write does not move them.
   - GNU 9.4 kept only the last `--pid`; scripts that pass one see no difference.
 
 ## Alternatives considered

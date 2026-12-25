@@ -12,13 +12,18 @@
 #   -f LIST / --fields=LIST   extract delimited fields.
 #
 # Other flags:
-#   -d DELIM / --delimiter=DELIM   single-byte field delimiter (default TAB).
+#   -n                              (with -b) whole characters only: one is printed when its
+#                                   last byte is selected. Nothing to do under -c and -f.
+#   -d DELIM / --delimiter=DELIM   (with -f) single-byte field delimiter (default TAB); empty is
+#                                   NUL, and a newline makes the lines the fields.
 #   -s / --only-delimited          (with -f) skip lines that have no
 #                                   delimiter; default copies them
 #                                   through unchanged.
 #   --complement                    invert the LIST selection.
-#   --output-delimiter=STR         string to join output fields (default
-#                                   is the same delimiter as input).
+#        ⚠ Of every field, it leaves none, and a line without a delimiter is printed all the same, as POSIX has
+#        it for `-f`. GNU did so until 9.12, which prints an empty line for it, and with `-s` no line at all.
+#   --output-delimiter=STR         string to print between two selected ranges; empty is one NUL.
+#                                   Default: the input delimiter under -f, nothing under -b and -c.
 #   -z / --zero-terminated         line terminator is NUL instead of \n.
 #
 # LIST grammar (comma-separated ranges, 1-indexed, inclusive both ends):
@@ -32,6 +37,10 @@
 #
 # LIST shorthand like `1,2,3,5-8` is fully supported. There is no locale:
 # `-c` decodes UTF-8 unconditionally (see its note above).
+#
+# ⭐ STREAMED: a line is cut as it is read, a part at a time, so its length costs no memory. Held whole are the
+# first field, where a line without a delimiter is printed and that field is not (or with `-s` the other way
+# round), and each line under a `-d` that names the line end.
 
 var _cut_spec = 0;
 var _cut_b_idx = 0;
@@ -42,10 +51,19 @@ var _cut_s_idx = 0;
 var _cut_cmpl_idx = 0;
 var _cut_od_idx = 0;
 var _cut_z_idx = 0;
+var _cut_n_idx = 0;
 
-var _cut_read_buf = 0;
-var _CUT_READ_SZ  = 65536;
-var _CUT_LINE_SZ  = 65536;
+var _cut_in   = 0;             # the line reader
+var _cut_rp   = 0;             # the selected ranges (`_cut_set_ranges`)
+var _cut_term = 10;            # what ends a line
+# Where a line is, from one part of it to the next.
+var _cut_r    = 0;             # the range to print next, or the one being printed
+var _cut_at   = 0;             # the bytes (-b), characters (-c) or delimiters (-f) passed
+var _cut_was  = 0;             # 0 until something is printed; under -b the end of the last range printed from
+var _cut_seen = 0;             # -f: held bytes with no delimiter in them, or -1 when that is settled
+var _cut_left = 0;             # `_cut_chars_on`: how many characters short it came
+var _cut_od   = 0;             # the output delimiter
+var _cut_odl  = 0;             # its length
 
 fn _cut_init_spec(): i64 {
     if (_cut_spec != 0) { return 0; }
@@ -56,8 +74,9 @@ fn _cut_init_spec(): i64 {
     _cut_d_idx    = flags_add_str(s,  100, "delimiter",        0, "field delimiter (1 byte; default TAB)");
     _cut_s_idx    = flags_add_bool(s, 115, "only-delimited",   0, "skip lines without delimiter (-f)");
     _cut_cmpl_idx = flags_add_bool(s, 0,   "complement",       0, "invert LIST");
-    _cut_od_idx   = flags_add_str(s,  0,   "output-delimiter", 0, "join output fields with this string");
+    _cut_od_idx   = flags_add_str(s,  0,   "output-delimiter", 0, "print this between two selected ranges");
     _cut_z_idx    = flags_add_bool(s, 122, "zero-terminated",  0, "NUL-separated lines");
+    _cut_n_idx    = flags_add_bool(s, 110, 0,                  0, "whole characters only (-b)");
     _cut_spec = s;
     cut_help_declare();
     return 0;
@@ -78,24 +97,9 @@ fn cut_help_declare(): i64 {
     return 0;
 }
 
-fn _cut_buf_get(): i64 {
-    if (_cut_read_buf == 0) { _cut_read_buf = alloc(_CUT_READ_SZ); }
-    return _cut_read_buf;
-}
-
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
-fn _cut_report(operand, errno): i64 { return errmsg_report("cut", operand, errno); }
-
 # --- LIST parsing ---
 #
-# Ranges are stored as pairs (lo, hi) in a 16-byte-per-entry vec.
-# `hi == 0` means "open-ended" (N-).
-# `lo == 0` is used with hi != 0 to mean "-M" (1..M); we normalize to
-# (1, M) at parse time.
-# Position numbers are 1-indexed throughout.
+# A range is a pair, first and last position, numbered from 1; `N-` ends at KRIYA_COUNT_MAX.
 
 fn _cut_range_new(lo, hi): i64 {
     var r = alloc(16);
@@ -103,9 +107,6 @@ fn _cut_range_new(lo, hi): i64 {
     store64(r + 8, hi);
     return r;
 }
-
-fn _cut_range_lo(r): i64 { return load64(r + 0); }
-fn _cut_range_hi(r): i64 { return load64(r + 8); }
 
 # One LIST complaint in GNU's words, the LIST as the operand; returns 0 so a
 # parse failure is `return _cut_list_bad(...)`. `fields` picks the wording:
@@ -166,8 +167,7 @@ fn _cut_is_sep(c): i64 {
     return 0;
 }
 
-# Parse the LIST string into a vec of range records (`hi == 0` is an open
-# `N-`), or report it in GNU's words and return 0. `fields` is 1 for `-f`.
+# Parse the LIST string into a vec of ranges, or report it in GNU's words and return 0. `fields` is 1 for `-f`.
 #
 # ⛔ FIVE LISTS GNU REFUSES WERE READ AS SOMETHING ELSE, at exit 0 (1.6.16):
 # `0` and `00` as field 1, `2-1` as nothing (a blank line per line), `1-0` and
@@ -186,7 +186,7 @@ fn _cut_parse_list(s, fields): i64 {
         var has_hi: i64 = 0;
         var dash: i64 = 0;
         var lo: i64 = 1;
-        var hi: i64 = 0;
+        var hi: i64 = KRIYA_COUNT_MAX;
         var c: i64 = 0;
         if (load64(&off_box) < slen) { c = load8(s + load64(&off_box)); }
         if (c >= 48) {
@@ -242,43 +242,175 @@ fn _cut_parse_list(s, fields): i64 {
     return ranges;
 }
 
-# Is position `p` (1-indexed) covered by any range in `ranges`?
-fn _cut_range_covers(ranges, p): i64 {
-    var n = vec_len(ranges);
+fn _cut_by_lo(a, b): i64 { return load64(a) - load64(b); }
+
+# Put the ranges of `v` in order in `_cut_rp`, inverted for `--complement`, with a pair at the end that
+# no line reaches. ⭐ In order, so an emitter walks them along the line once: every position of every
+# line used to be looked up in the whole LIST (1.9.5).
+#
+# ⚠ RANGES THAT ONLY TOUCH STAY TWO WHEN `apart` IS 1, and overlapping ones are always one: that is what
+# `--output-delimiter` goes between, as in GNU (`-c1-4,5-6,7-8` makes `2026-12-24` of `20261224`).
+fn _cut_set_ranges(v, complement, apart): i64 {
+    vec_sort_by(v, &_cut_by_lo);
+    var n = vec_len(v);
+    _cut_rp = alloc((n + 2) * 16);
+    var last = _cut_rp - 16;
     var i: i64 = 0;
     while (i < n) {
-        var r = vec_get(ranges, i);
-        var lo = _cut_range_lo(r);
-        var hi = _cut_range_hi(r);
-        if (p >= lo) {
-            if (hi == 0) { return 1; }
-            if (p <= hi) { return 1; }
-        }
+        var lo = load64(vec_get(v, i));
+        var hi = load64(vec_get(v, i) + 8);
+        var joined: i64 = 0;
+        if (i > 0) { if (lo - 1 + apart <= load64(last + 8)) { joined = 1; } }
+        if (joined == 0) {
+            last = last + 16;
+            store64(last, lo);
+            store64(last + 8, hi);
+        } elif (hi > load64(last + 8)) { store64(last + 8, hi); }
         i = i + 1;
     }
+    var end = last + 16;
+    if (complement == 1) {
+        # What lies before each range, and after the last one, written over the ranges already read.
+        var from: i64 = 1;
+        var w = _cut_rp;
+        var r = _cut_rp;
+        while (r < end) {
+            var lo = load64(r);
+            var hi = load64(r + 8);
+            if (lo > from) {
+                store64(w, from);
+                store64(w + 8, lo - 1);
+                w = w + 16;
+            }
+            from = KRIYA_COUNT_MAX;
+            if (hi < KRIYA_COUNT_MAX) { from = hi + 1; }
+            r = r + 16;
+        }
+        if (from < KRIYA_COUNT_MAX) {
+            store64(w, from);
+            store64(w + 8, KRIYA_COUNT_MAX);
+            w = w + 16;
+        }
+        end = w;
+    }
+    store64(end, KRIYA_COUNT_MAX);
+    store64(end + 8, KRIYA_COUNT_MAX);
     return 0;
 }
 
 # --- per-line processors ---
+#
+# Each takes one part of a line, and goes on from where the part before it stopped.
 
-fn _cut_write_all(buf, n): i64 {
-    var w = 0;
-    while (w < n) {
-        var wr = k_write( 1, buf + w, n - w);
-        if (wr < 0) {
-            if ((0 - wr) == 4) {
-                # EINTR retry.
-            } else { return wr; }
-        } else { w = w + wr; }
-    }
+fn _cut_end_line(): i64 { return k_write( 1, &_cut_term, 1); }
+
+fn _cut_begin(): i64 {
+    _cut_r = _cut_rp;
+    _cut_at = 0;
+    _cut_was = 0;
+    _cut_seen = 0;
     return 0;
 }
 
-fn _cut_emit_byte(b): i64 {
-    var tb[2];
-    store8(&tb, b);
-    k_write( 1, &tb, 1);
+# `len`, less the bytes at the end of `p[0..len)` that begin a character and do not finish it.
+fn _cut_whole(p, len): i64 {
+    var back: i64 = 1;
+    while (back < 4 && back <= len) {
+        var c = load8(p + len - back);
+        if (c < 128) { return len; }
+        if (c >= 192) {
+            var size: i64 = 2;                             # what a character that starts with it takes
+            if (c >= 224) { size = 3; }
+            if (c >= 240) { size = 4; }
+            if (size > back) { return len - back; }
+            return len;
+        }
+        back = back + 1;
+    }
+    return len;
+}
+
+# The start of the character that byte `at` of `p[0..len)` is inside, or `at` when a character ends
+# there. ⭐ Three bytes back at most: a first byte never occurs inside a character.
+fn _cut_char_floor(p, at, len): i64 {
+    if (at >= len) { return len; }
+    var cp[8];
+    var back: i64 = 1;
+    while (back < 4 && back <= at) {
+        if (load8(p + at - back) >= 192) {
+            if (_cut_decode_char(p, at - back, len, &cp) > back) { return at - back; }
+            return at;
+        }
+        back = back + 1;
+    }
+    return at;
+}
+
+# Byte mode (-b). With `whole` 1 (-n) both ends of a range move back to the start of a character, which
+# prints a character exactly when its last byte is selected, as POSIX has it. ⚠ GNU 9.12 loses one of three
+# bytes or more when the LIST has its first and its last byte and not all between: `-n -b1,3` of a `€` (ADR 0037).
+fn _cut_bytes(p, len, whole): i64 {
+    var at = _cut_at;
+    var r = _cut_r;
+    var lo = load64(r) - at;
+    while (lo <= len) {
+        var from = lo - 1;
+        if (from < 0) { from = 0; }                        # a range that goes on
+        var hi = load64(r + 8);
+        var to = hi - at;
+        if (to > len) { to = len; }
+        if (whole == 1) {
+            from = _cut_char_floor(p, from, len);
+            to = _cut_char_floor(p, to, len);
+        }
+        if (to > from) {
+            # ⚠ A character that began in that range belongs to it as well: nothing goes between.
+            if (_cut_was > 0) { if (at + from >= _cut_was) { k_write( 1, _cut_od, _cut_odl); } }
+            k_write( 1, p + from, to - from);
+            _cut_was = hi;
+        }
+        lo = len + 1;
+        if (hi - at <= len) {
+            r = r + 16;
+            lo = load64(r) - at;
+        }
+    }
+    _cut_r = r;
+    _cut_at = at + len;
     return 0;
+}
+
+# The bytes the character at `line + off` takes: 1 to 4, and 1 for a byte that is not
+# part of a valid one. The code point goes to `cp_out`.
+#
+# ⛔ GNU's mbrtowc COUNTS EACH BAD BYTE BY ITSELF. The stdlib's strict decoder (cyrius
+# 6.7.23) refuses what GNU refuses — overlong forms, surrogates, values past U+10FFFF —
+# but answers a character cut short as ONE sequence of up to three bytes, 0 - n. Taking
+# that n made `cut -c2` on `x\xE3\x81y` print both bytes where GNU prints the first.
+fn _cut_decode_char(line, off, len, cp_out): i64 {
+    var n = unicode_decode_utf8(line, off, len, cp_out);
+    if (n < 1) { return 1; }
+    return n;
+}
+
+# The offset `k` characters on from `off`, or `len` when there are not that many: `_cut_left` more.
+fn _cut_chars_on(p, off, len, k): i64 {
+    var cp[8];
+    var i = off;
+    var left = k;
+    while (left > 0 && i < len) {
+        var step: i64 = 1;
+        var took: i64 = 1;
+        if (load8(p + i) >= 128) {
+            took = _cut_decode_char(p, i, len, &cp);
+        } elif (left >= 8 && len - i >= 8) {
+            if ((load64(p + i) & 0x8080808080808080) == 0) { step = 8; took = 8; }
+        }
+        left = left - step;
+        i = i + took;
+    }
+    _cut_left = left;
+    return i;
 }
 
 # Character mode (-c): positions count CODEPOINTS, not bytes.
@@ -298,297 +430,258 @@ fn _cut_emit_byte(b): i64 {
 # GNU does this (`cut -c2` on `a\xFFbc` emits the raw 0xFF). ⛔ The original bytes
 # are emitted, never the decoder's U+FFFD substitute — `cut` selects text, it
 # does not repair it.
-# The bytes the character at `line + off` takes: 1 to 4, and 1 for a byte that is not
-# part of a valid one. The code point goes to `cp_out`.
-#
-# ⛔ GNU's mbrtowc COUNTS EACH BAD BYTE BY ITSELF. The stdlib's strict decoder (cyrius
-# 6.7.23) refuses what GNU refuses — overlong forms, surrogates, values past U+10FFFF —
-# but answers a character cut short as ONE sequence of up to three bytes, 0 - n. Taking
-# that n made `cut -c2` on `x\xE3\x81y` print both bytes where GNU prints the first.
-fn _cut_decode_char(line, off, len, cp_out): i64 {
-    var n = unicode_decode_utf8(line, off, len, cp_out);
-    if (n < 1) { return 1; }
-    return n;
-}
-
-fn _cut_emit_chars(line, len, ranges, complement, term_byte): i64 {
-    var i: i64 = 0;
-    var pos: i64 = 0;
-    var cp[8];
-    while (i < len) {
-        var n = _cut_decode_char(line, i, len, &cp);
-        pos = pos + 1;
-        var covered = _cut_range_covers(ranges, pos);
-        var emit: i64 = covered;
-        if (complement == 1) { emit = 1 - covered; }
-        if (emit == 1) { k_write( 1, line + i, n); }
-        i = i + n;
-    }
-    var tb[2];
-    store8(&tb, term_byte);
-    k_write( 1, &tb, 1);
-    return 0;
-}
-
-# Bytes/chars mode: emit selected positions from `line[0..len)`.
-fn _cut_emit_bytes(line, len, ranges, complement, term_byte): i64 {
-    var i: i64 = 0;
-    while (i < len) {
-        var pos = i + 1;
-        var covered = _cut_range_covers(ranges, pos);
-        var emit: i64 = covered;
-        if (complement == 1) { emit = 1 - covered; }
-        if (emit == 1) { _cut_emit_byte(load8(line + i)); }
-        i = i + 1;
-    }
-    var tb[2];
-    store8(&tb, term_byte);
-    k_write( 1, &tb, 1);
-    return 0;
-}
-
-# Fields mode: split `line` by `delim` (one byte). Emit selected
-# fields joined by `out_delim`. If `only_delim` is 1 and the line has
-# no delim, skip the line entirely; otherwise pass it through.
-fn _cut_emit_fields(line, len, ranges, complement, delim, out_delim, out_delim_len, only_delim, term_byte): i64 {
-    # Check for delimiter presence.
-    var has_delim: i64 = 0;
-    var i: i64 = 0;
-    while (i < len) {
-        if (load8(line + i) == delim) { has_delim = 1; i = len; }
-        else { i = i + 1; }
-    }
-
-    if (has_delim == 0) {
-        if (only_delim == 1) { return 0; }
-        # Pass through unchanged.
-        if (len > 0) { k_write( 1, line, len); }
-        var tb[2];
-        store8(&tb, term_byte);
-        k_write( 1, &tb, 1);
-        return 0;
-    }
-
-    # Walk fields: each maximal run between delimiters is one field.
-    # 1-indexed.
-    var field_no: i64 = 1;
-    var field_start: i64 = 0;
-    var first_emit: i64 = 1;
-    var p: i64 = 0;
-    while (p <= len) {
-        var at_end: i64 = 0;
-        if (p == len) { at_end = 1; }
-        else { if (load8(line + p) == delim) { at_end = 1; } }
-        if (at_end == 1) {
-            # Field is line[field_start..p).
-            var covered = _cut_range_covers(ranges, field_no);
-            var emit: i64 = covered;
-            if (complement == 1) { emit = 1 - covered; }
-            if (emit == 1) {
-                if (first_emit == 0) {
-                    k_write( 1, out_delim, out_delim_len);
-                }
-                if (p > field_start) {
-                    k_write( 1, line + field_start, p - field_start);
-                }
-                first_emit = 0;
-            }
-            field_no = field_no + 1;
-            field_start = p + 1;
+fn _cut_chars(p, len, more): i64 {
+    var r = _cut_r;
+    var off: i64 = 0;
+    var pos = _cut_at;                                     # the characters in front of `off`
+    while (off < len && load64(r) < KRIYA_COUNT_MAX) {
+        var before = load64(r) - 1;
+        var hi = load64(r + 8);
+        if (before > pos) {
+            off = _cut_chars_on(p, off, len, before - pos);
+            pos = before - _cut_left;
         }
-        p = p + 1;
-    }
-    var tb[2];
-    store8(&tb, term_byte);
-    k_write( 1, &tb, 1);
-    return 0;
-}
-
-# Stream `in_fd`, accumulate lines, process each.
-fn _cut_run(in_fd, mode, ranges, complement, delim, out_delim, out_delim_len, only_delim, term_byte): i64 {
-    var read_buf = _cut_buf_get();
-    var line_buf = alloc(_CUT_LINE_SZ);
-    var line_len: i64 = 0;
-    var truncated_warned: i64 = 0;
-    var loop: i64 = 1;
-    while (loop == 1) {
-        var n = k_read( in_fd, read_buf, _CUT_READ_SZ);
-        if (n < 0) {
-            if ((0 - n) == 4) {
-                # EINTR retry.
-            } else { return n; }
-        } else {
-            if (n == 0) {
-                if (line_len > 0) {
-                    if (mode == 1) {
-                        _cut_emit_fields(line_buf, line_len, ranges, complement, delim, out_delim, out_delim_len,
-                          only_delim, term_byte);
-                    } else {
-                        if (mode == 2) {
-                            _cut_emit_chars(line_buf, line_len, ranges, complement, term_byte);
-                        } else {
-                            _cut_emit_bytes(line_buf, line_len, ranges, complement, term_byte);
-                        }
-                    }
-                }
-                loop = 0;
+        if (off < len) {
+            if (pos == before) {                           # it starts here, and does not go on
+                if (_cut_was == 1) { k_write( 1, _cut_od, _cut_odl); }
+                _cut_was = 1;
+            }
+            var from = off;
+            var rest: i64 = 0;                             # 1: the range takes all there is, uncounted
+            if (hi == KRIYA_COUNT_MAX) { rest = 1; }
+            if (more == 0) { if (hi - pos >= len - off) { rest = 1; } }
+            if (rest == 1) {
+                off = len;
+                pos = hi;
             } else {
-                var i: i64 = 0;
-                while (i < n) {
-                    var b = load8(read_buf + i);
-                    if (b == term_byte) {
-                        if (mode == 1) {
-                            _cut_emit_fields(line_buf, line_len, ranges, complement, delim, out_delim, out_delim_len,
-                              only_delim, term_byte);
-                        } else {
-                            if (mode == 2) {
-                                _cut_emit_chars(line_buf, line_len, ranges, complement, term_byte);
-                            } else {
-                                _cut_emit_bytes(line_buf, line_len, ranges, complement, term_byte);
-                            }
-                        }
-                        line_len = 0;
-                    } else {
-                        if (line_len < _CUT_LINE_SZ - 1) {
-                            store8(line_buf + line_len, b);
-                            line_len = line_len + 1;
-                        } else {
-                            if (truncated_warned == 0) {
-                                k_write( 2, "kriya cut: warning: line exceeds 64 KiB; truncating\n", 52);
-                                truncated_warned = 1;
-                            }
-                        }
-                    }
-                    i = i + 1;
+                off = _cut_chars_on(p, off, len, hi - pos);
+                pos = hi - _cut_left;
+                if (pos == hi) { r = r + 16; }
+            }
+            k_write( 1, p + from, off - from);
+        }
+    }
+    _cut_r = r;
+    _cut_at = pos;
+    return 0;
+}
+
+# Fields mode: the selected fields of the line, with the output delimiter between them. A line without
+# the delimiter is printed as it is, or not at all with `only` 1 (-s). Returns 1 when the line is one to end.
+#
+# ⭐ Field 1 goes the same way with a delimiter after it and without when it is printed and there is no -s, or is
+# not and there is. In the other two cases it is held until that is known.
+fn _cut_fields(p, len, delim, only, more): i64 {
+    var r = _cut_r;
+    if (_cut_seen >= 0) {
+        var first: i64 = 0;
+        if (load64(r) == 1) { first = 1; }
+        if (first == only) {
+            if (memchr(p + _cut_seen, delim, len - _cut_seen) < 0) {
+                if (more == 1) {
+                    _cut_seen = len;
+                    return lines_back(_cut_in, len);
                 }
+                if (only == 0) { k_write( 1, p, len); }
+                return 1 - only;
+            }
+        }
+        _cut_seen = 0 - 1;
+        _cut_was = first;
+    }
+    # With the delimiter going out as it came in, a range of fields is one piece of the line.
+    var runs: i64 = 0;
+    if (_cut_odl == 1) { if (load8(_cut_od) == delim) { runs = 1; } }
+    var off: i64 = 0;
+    var field = _cut_at + 1;                               # the one `off` is in
+    while (off < len) {
+        var lo = load64(r);
+        var hi = load64(r + 8);
+        var show: i64 = 0;
+        var k: i64 = 1;                                    # the delimiters to pass
+        if (lo <= field) {
+            show = 1;
+            if (runs == 1) { k = hi - field + 1; }
+        } elif (lo < KRIYA_COUNT_MAX) { k = lo - field; }
+        elif (field > only) { k = 0; }                     # nothing more to print, or to know
+        var took: i64 = 0 - 1;
+        if (k > 0) { took = bytes_nth(p + off, len - off, delim, k); }
+        if (took < 0) {
+            if (show == 1) { k_write( 1, p + off, len - off); }
+            field = field - 1 - took;
+            off = len;
+        } else {
+            if (show == 1) { k_write( 1, p + off, took - 1); }
+            off = off + took;
+            field = field + k;                             # and it starts here
+            if (show == 1) { if (field > hi) { r = r + 16; } }
+            if (load64(r) <= field) {
+                if (_cut_was == 1) { k_write( 1, _cut_od, _cut_odl); }
+                _cut_was = 1;
             }
         }
     }
+    _cut_r = r;
+    _cut_at = field - 1;
+    if (field <= only) { return 0; }
+    return 1;
+}
+
+# `-d` naming the byte that ends a line: the input is one record and its lines are the fields, so
+# `cut -d $'\n' -f2-3` is lines two and three. Without a line end anywhere in it, it has no delimiter.
+fn _cut_lines(only): i64 {
+    var r = _cut_rp;
+    var field: i64 = 0;
+    var shown: i64 = 0;
+    var got = lines_next(_cut_in, _cut_term);
+    while (got == 1) {
+        field = field + 1;
+        while (field > load64(r + 8)) { r = r + 16; }
+        var want: i64 = 0;
+        if (field >= load64(r)) { want = 1; }
+        if (field == 1) {
+            if (lines_term(_cut_in) == 0) {
+                if (only == 1) { return 0; }
+                want = 1;
+            }
+        }
+        if (want == 1) {
+            if (shown == 1) { k_write( 1, _cut_od, _cut_odl); }
+            k_write( 1, lines_ptr(_cut_in), lines_len(_cut_in));
+            shown = 1;
+        }
+        got = lines_next(_cut_in, _cut_term);
+    }
+    if (got < 0) { return got; }
+    # Nothing was read; or under -s it was one line, or the LIST is the `--complement` of everything.
+    if (shown == 0) {
+        if (field <= only) { return 0; }
+        if (only == 1) { if (load64(_cut_rp) == KRIYA_COUNT_MAX) { return 0; } }
+    }
+    _cut_end_line();
     return 0;
+}
+
+enum CutMode {
+    CUT_BYTES  = 1;
+    CUT_CHARS  = 2;
+    CUT_WHOLE  = 3;            # -b -n
+    CUT_FIELDS = 4;
+}
+
+# One input. 0 or a negative errno.
+fn _cut_run(fd, mode, delim, only): i64 {
+    lines_open(_cut_in, fd);
+    if (mode == CUT_FIELDS && delim == _cut_term) { return _cut_lines(only); }
+    _cut_begin();
+    var got = lines_part(_cut_in, _cut_term);
+    while (got == 1) {
+        var p = lines_ptr(_cut_in);
+        var len = lines_len(_cut_in);
+        var more = lines_more(_cut_in);
+        var ends: i64 = 1;
+        if (mode == CUT_FIELDS)  { ends = _cut_fields(p, len, delim, only, more); }
+        elif (mode == CUT_BYTES) { _cut_bytes(p, len, 0); }
+        else {
+            if (more == 1) {                               # a character is never looked at in halves
+                var whole = _cut_whole(p, len);
+                lines_back(_cut_in, len - whole);
+                len = whole;
+            }
+            if (mode == CUT_CHARS) { _cut_chars(p, len, more); }
+            else { _cut_bytes(p, len, 1); }
+        }
+        if (more == 0) {
+            if (ends == 1) { _cut_end_line(); }
+            _cut_begin();
+        }
+        got = lines_part(_cut_in, _cut_term);
+    }
+    return got;
 }
 
 fn cmd_cut(start: i64): i64 {
     _cut_init_spec();
     if (kriya_args_parse(_cut_spec, start) != 0) {
-        k_write( 2, "kriya cut: error: bad option (see ADR 0002 for accepted syntax)\n", 64);
         return EXIT_USAGE;
     }
 
-    var b_arg = flags_get_str(_cut_spec, _cut_b_idx);
-    var c_arg = flags_get_str(_cut_spec, _cut_c_idx);
-    var f_arg = flags_get_str(_cut_spec, _cut_f_idx);
-    var has_b: i64 = 0;
-    var has_c: i64 = 0;
-    var has_f: i64 = 0;
-    if (b_arg != 0) { if (load8(b_arg) != 0) { has_b = 1; } }
-    if (c_arg != 0) { if (load8(c_arg) != 0) { has_c = 1; } }
-    if (f_arg != 0) { if (load8(f_arg) != 0) { has_f = 1; } }
-
-    var n_modes = has_b + has_c + has_f;
-    if (n_modes == 0) {
-        k_write( 2, "kriya cut: error: must specify -b, -c, or -f\n", 45);
-        return EXIT_USAGE;
-    }
-    if (n_modes > 1) {
-        k_write( 2, "kriya cut: error: only one of -b/-c/-f allowed\n", 47);
-        return EXIT_USAGE;
-    }
-
-    # mode: 0 = bytes/chars, 1 = fields.
+    # ⛔ ONE LIST, AND AN EMPTY ONE IS A LIST. `-f1 -f2` selected field 2 only, `-b '' -f1` field 1, both
+    # at exit 0 (1.9.5); GNU refuses them.
+    # ⚠ And each -d is checked, not only the last, which stands.
     var mode: i64 = 0;
-    var list_arg: i64 = 0;
-    if (has_b == 1) { list_arg = b_arg; mode = 0; }
-    if (has_c == 1) { list_arg = c_arg; mode = 2; }
-    if (has_f == 1) { list_arg = f_arg; mode = 1; }
+    var list: i64 = 0;
+    var delim: i64 = 9;
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_cut_spec);
+    while (o >= 0) {
+        var m: i64 = 0;
+        if (o == _cut_b_idx) { m = CUT_BYTES; }
+        if (o == _cut_c_idx) { m = CUT_CHARS; }
+        if (o == _cut_f_idx) { m = CUT_FIELDS; }
+        if (m > 0) {
+            if (mode > 0) { return report_usage("cut", "only one of -b, -c or -f, and only once", 0); }
+            mode = m;
+            list = kriya_opt_value();
+        }
+        if (o == _cut_d_idx) {
+            delim = load8(kriya_opt_value());              # NUL when it is empty
+            if (strlen(kriya_opt_value()) > 1) {
+                return report_usage("cut", "--delimiter must be a single byte, not", kriya_opt_value());
+            }
+        }
+        o = kriya_opt_next(_cut_spec);
+    }
+    if (mode == 0) { return report_usage("cut", "must specify -b, -c, or -f", 0); }
+
+    var only = flags_get_bool(_cut_spec, _cut_s_idx);
+    if (mode != CUT_FIELDS) {
+        if (flags_get_str(_cut_spec, _cut_d_idx) != 0) { return report_usage("cut", "-d is only valid with -f", 0); }
+        if (only == 1)  { return report_usage("cut", "-s is only valid with -f", 0); }
+    }
+    if (flags_get_bool(_cut_spec, _cut_z_idx) == 1) { _cut_term = 0; }
 
     var fields: i64 = 0;
-    if (mode == 1) { fields = 1; }
-    var ranges = _cut_parse_list(list_arg, fields);
+    if (mode == CUT_FIELDS) { fields = 1; }
+    var ranges = _cut_parse_list(list, fields);
     if (ranges == 0) { return EXIT_USAGE; }
-    if (vec_len(ranges) == 0) {
-        k_write( 2, "kriya cut: error: empty LIST\n", 29);
-        return EXIT_USAGE;
-    }
 
-    var complement: i64 = 0;
-    if (flags_get_bool(_cut_spec, _cut_cmpl_idx) == 1) { complement = 1; }
-    var only_delim: i64 = 0;
-    if (flags_get_bool(_cut_spec, _cut_s_idx) == 1) { only_delim = 1; }
-    var zero_term: i64 = 0;
-    if (flags_get_bool(_cut_spec, _cut_z_idx) == 1) { zero_term = 1; }
-    var term_byte: i64 = 10;
-    if (zero_term == 1) { term_byte = 0; }
-
-    # Delimiter (1 byte). Default TAB.
-    var delim: i64 = 9;
-    var d_arg = flags_get_str(_cut_spec, _cut_d_idx);
-    if (d_arg != 0) {
-        if (load8(d_arg) != 0) {
-            if (load8(d_arg + 1) != 0) {
-                k_write( 2, "kriya cut: error: --delimiter must be a single byte\n", 52);
-                return EXIT_USAGE;
-            }
-            delim = load8(d_arg);
-        }
-    }
-
-    # Output delimiter: default is the input delimiter (or TAB if none).
-    var out_delim_buf[2];
-    store8(&out_delim_buf, delim);
-    var out_delim = &out_delim_buf;
-    var out_delim_len: i64 = 1;
+    # ⛔ `--output-delimiter` WAS FOR -f ONLY, dropped at exit 0 under -b and -c, and an empty one was
+    # taken for no option (1.9.5).
+    var apart: i64 = 0;
+    var one[2];
+    store8(&one, delim);
+    _cut_od = &one;
+    _cut_odl = fields;
     var od_arg = flags_get_str(_cut_spec, _cut_od_idx);
     if (od_arg != 0) {
-        if (load8(od_arg) != 0) {
-            out_delim = od_arg;
-            out_delim_len = strlen(od_arg);
-        }
+        apart = 1 - fields;
+        _cut_od = od_arg;
+        _cut_odl = strlen(od_arg);
+        if (_cut_odl == 0) { _cut_odl = 1; }               # its NUL
     }
+    _cut_set_ranges(ranges, flags_get_bool(_cut_spec, _cut_cmpl_idx), apart);
+    if (mode == CUT_BYTES) { if (flags_get_bool(_cut_spec, _cut_n_idx) == 1) { mode = CUT_WHOLE; } }
 
-    # -s is only meaningful with -f.
-    if (only_delim == 1) {
-        if (mode != 1) {
-            k_write( 2, "kriya cut: error: -s is only valid with -f\n", 43);
-            return EXIT_USAGE;
-        }
-    }
-
+    _cut_in = lines_new();
     var npos = flags_positional_count(_cut_spec);
-    var any_failed: i64 = 0;
-
-    if (npos < 1) {
-        var r = _cut_run(0, mode, ranges, complement, delim, out_delim, out_delim_len, only_delim, term_byte);
-        if (r != 0) { _cut_report("(stdin)", 0 - r); any_failed = 1; }
-        if (any_failed == 1) { return EXIT_FAILURE; }
-        return EXIT_SUCCESS;
-    }
-
+    var status: i64 = EXIT_SUCCESS;
     var i: i64 = 0;
-    while (i < npos) {
-        var p = flags_positional(_cut_spec, i);
-        var fd: i64 = 0;
-        var is_stdin: i64 = 0;
-        if (load8(p) == 45) {
-            if (load8(p + 1) == 0) { is_stdin = 1; }
-        }
-        if (is_stdin == 0) {
-            fd = k_open(p, 0, 0);
-            if (fd < 0) {
-                _cut_report(p, 0 - fd);
-                any_failed = 1;
-                i = i + 1;
-                continue;
-            }
-        }
-        var r = _cut_run(fd, mode, ranges, complement, delim, out_delim, out_delim_len, only_delim, term_byte);
-        if (r != 0) {
-            _cut_report(p, 0 - r);
-            any_failed = 1;
-        }
-        if (is_stdin == 0) { k_close( fd); }
+    while (i < npos || i == 0) {
+        var name = "-";                                    # standard input, and all there is without operands
+        if (npos > 0) { name = flags_positional(_cut_spec, i); }
         i = i + 1;
+        var fd: i64 = 0;
+        if (streq(name, "-") == 1) { name = "(stdin)"; }
+        else { fd = k_open(name, 0, 0); }
+        var r = fd;
+        if (fd >= 0) { r = _cut_run(fd, mode, delim, only); }
+        if (fd > 0) { k_close(fd); }
+        if (r < 0) {
+            errmsg_report("cut", name, 0 - r);
+            status = EXIT_FAILURE;
+        }
+        if (k_flush() < 0) { return EXIT_SUCCESS; }        # the output has gone: `main` reports it, exit 1
     }
-
-    if (any_failed == 1) { return EXIT_FAILURE; }
-    return EXIT_SUCCESS;
+    return status;
 }

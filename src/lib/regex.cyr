@@ -1,0 +1,600 @@
+# regex.cyr — a POSIX pattern, BRE or ERE, compiled for niyama (1.9.5).
+#
+# ⛔ `grep -E` HANDED ITS PATTERN TO NIYAMA'S RE2 ENGINE AS TYPED, and RE2's language is not POSIX's.
+# It read `a+?` as lazy, `(?i)` as a flag, `\d` and `\p{L}` as Perl's classes, `\<` as a `<`; refused
+# `]`, `}` and a tenth group; decoded UTF-8, so every byte that is not valid UTF-8 matched every
+# other one; and `.` did not match a newline under -z. All of it silently, where ADR 0005 rule 4
+# says the engines reject Perl's forms.
+#
+# ⭐ So kriya reads the pattern itself, one token at a time, and writes the same expression out for
+# niyama's BRE engine, which works in bytes, is leftmost-longest, and has back-references. An
+# unusual form becomes a plain one on the way: a `{` that starts no interval is a literal, a stray
+# backslash is dropped, a `[...]` is the set it stands for (src/lib/icase.cyr). What POSIX leaves
+# undefined and ADR 0022 refuses is refused here, by name.
+#
+# ⚠ The BRE engine has nine groups and no way to group without one. So a group is written out only
+# when something depends on it: it is repeated, holds a `|`, or is referred to. A pattern that still
+# needs more, and has no back-reference, is written for the RE2 engine instead, with groups that do
+# not capture. The groups are counted: a compile error never moves a pattern to the other engine
+# (ADR 0005 rule 3).
+#
+# ⛔ RE2 STEPS OVER A UTF-8 CHARACTER AT ONCE, and takes one byte that is no UTF-8 for another. Its
+# subject therefore has 0xff for every byte that is not ASCII (`_rx_ascii`), which is right as long
+# as the pattern does not tell one such byte from another. One that does is refused, like the other
+# things RE2 cannot say (`_rx_full`).
+
+enum RxFlag {
+    RX_ERE  = 1;       # the pattern is an ERE, else a BRE
+    RX_FOLD = 2;       # -i: the caller matches it against a folded subject (`icase_fold_bytes`)
+    RX_LINE = 4;       # a match must be the whole subject
+    RX_WORD = 8;       # a match must have no word character on either side
+    RX_OWN  = 16;      # compiled for `rx_find` even with no operator in it, and the caller's to keep
+}
+
+enum RxKind {
+    RX_LITERAL = 0;    # no operator in it: `RX_LIT` is all of it, and there is nothing compiled
+    RX_BRE     = 1;
+    RX_RE2     = 2;
+}
+
+# How the compiled pattern enforces RX_LINE and RX_WORD.
+enum RxWrap {
+    RX_WRAP_NONE  = 0;   # there is nothing to enforce
+    RX_WRAP_LINE  = 1;   # `\`\(PAT\)\'`: a match IS the whole subject
+    RX_WRAP_WORD  = 2;   # `[^w]\(PAT\)\([^w]\|\'\)`: group 1 is the word
+}
+
+enum RxH {
+    RX_KIND = 0;
+    RX_WRAP = 8;
+    RX_NFA  = 16;
+    RX_BOL  = 24;      # RX_WRAP_WORD: the same for a word that opens the subject
+    RX_BARE = 32;      # RX_WRAP_WORD: the pattern alone
+    RX_LIT  = 40;      # bytes every match holds, and how many: 0 when there are none for certain
+    RX_LLEN = 48;
+    RX_MS   = 56;      # for the caller: where its last match was
+    RX_ME   = 64;
+    RX_SZ   = 72;
+}
+
+# What stood before a token. ⚠ In this order: a repetition needs RX_P_ATOM or more.
+enum RxPrev {
+    RX_P_START  = 0;   # the start of the pattern, of a group or of an alternative
+    RX_P_LEAD   = 1;   # an anchor, and nothing before it but the start or another
+    RX_P_ANCHOR = 2;   # an anchor further on
+    RX_P_ATOM   = 3;
+    RX_P_REPEAT = 4;
+}
+
+enum RxLimit { RX_GROUPS = 9; RX_REPEAT = 1000; RX_ESC = 256; }
+
+var _rx_err    = 0;            # why the last `rx_compile` returned 0
+var _rx_stray: i64 = 0 - 1;    # a byte the last pattern escaped for no reason, -1 when there was none
+var _rx_groups: i64 = 0;
+var _rx_keep = 0;              # a byte for each group: 1 when it has to be one
+var _rx_open = 0;              # the groups that are open, by number
+var _rx_refs:   i64 = 0;       # 1: it has a back-reference
+var _rx_buf  = 0;              # the translation, and the pattern's literal bytes behind it
+var _rx_cap: i64 = 0;
+var _rx_lits = 0;
+var _rx_lits_n: i64 = 0;
+var _rx_plain:  i64 = 0;       # 1: the pattern had no operator
+var _rx_must:   i64 = 0;       # the longest run of literal bytes every match holds
+var _rx_must_n: i64 = 0;
+var _rx_lith = 0;              # the one handle every literal pattern is described in
+
+fn rx_err(): i64   { return _rx_err; }
+fn rx_stray(): i64 { return _rx_stray; }
+
+fn _rx_isin(c, chars): i64 {
+    if (memchr(chars, c, strlen(chars)) < 0) { return 0; }
+    return 1;
+}
+
+fn _rx_put(out, n, s): i64 {
+    var l = strlen(s);
+    memcpy(out + n, s, l);
+    return n + l;
+}
+
+fn _rx_fail(msg): i64 {
+    _rx_err = msg;
+    return 0 - 1;
+}
+
+# The refusal of what needs one of niyama's engines and more groups than it has.
+fn _rx_full(): i64 {
+    return _rx_fail(
+        "niyama has 9 groups (-x takes 1, -w 2), or more without \\1, \\<, \\>, non-ASCII bytes, a** and ()*");
+}
+
+# Where the interval that opens before `pat[p]` closes: the index past its `}` (`\}` in a BRE). 0
+# when it is not an interval, -1 when it has no end. `_rx_lo` and `_rx_hi` are its bounds, -1 for an
+# upper one that is open; a missing lower one is 0, as GNU has it.
+var _rx_lo: i64 = 0;
+var _rx_hi: i64 = 0;
+fn _rx_interval(pat, plen, p, ere): i64 {
+    var v: i64 = 0 - 1;
+    var commas: i64 = 0;
+    _rx_lo = 0 - 1;
+    while (p < plen) {
+        var c = load8(pat + p);
+        p = p + 1;
+        if (c >= 48 && c <= 57) {
+            if (v < 0) { v = 0; }
+            if (v < 100000) { v = v * 10 + (c - 48); }
+        } elif (c == 44 && commas == 0) {
+            commas = 1;
+            _rx_lo = v;
+            v = 0 - 1;
+        } else {
+            if (ere == 0) {
+                if (c != 92) { return 0; }
+                if (p >= plen) { return 0 - 1; }
+                c = load8(pat + p);
+                p = p + 1;
+            }
+            if (c != 125) { return 0; }
+            if (commas == 0) {
+                if (v < 0) { return 0; }
+                _rx_lo = v;
+            }
+            if (_rx_lo < 0) { _rx_lo = 0; }
+            _rx_hi = v;
+            return p;
+        }
+    }
+    return 0 - 1;
+}
+
+# The run of literal bytes that ends here, `drop` of them not: the longest is kept.
+fn _rx_run_end(run, drop): i64 {
+    var l = _rx_lits_n - run - drop;
+    if (l > _rx_must_n) {
+        _rx_must = run;
+        _rx_must_n = l;
+    }
+    return _rx_lits_n;
+}
+
+# What an anchor is to the token after it.
+fn _rx_anchor(prev): i64 {
+    if (prev <= RX_P_LEAD) { return RX_P_LEAD; }
+    return RX_P_ANCHOR;
+}
+
+# Write `pat` at `out[n]` in the language of niyama's engine `kind`, with the group numbers moved up
+# by `shift`. The new length, or -1 with the reason in `_rx_err`. ⚠ It takes two calls: the first one
+# finds the groups to keep, and only from the second one on are they in the text.
+fn _rx_translate(pat, plen, flags, kind, shift, out, n): i64 {
+    var ere = flags & RX_ERE;
+    var re2: i64 = 0;
+    if (kind == RX_RE2) { re2 = 1; }
+    var mode = ICASE_RANGE_PLAIN;
+    if ((flags & RX_FOLD) != 0) { mode = ICASE_MODE_FOLD; }
+    var set[256];
+    var serr: i64 = 0;
+    var depth: i64 = 0;
+    var prev = RX_P_START;
+    var run: i64 = 0;
+    var alt: i64 = 0;                                      # an alternative outside every group
+    var num[16];                                           # what \1 to \9 are called in the text
+    var kept: i64 = 0;
+    var closed: i64 = 0;                                   # the group that the last token closed
+    _rx_groups = 0;
+    _rx_refs = 0;
+    _rx_stray = 0 - 1;
+    _rx_lits_n = 0;
+    _rx_plain = 1;
+    _rx_must_n = 0;
+    var i: i64 = 0;
+    while (i < plen) {
+        var c = load8(pat + i);
+        i = i + 1;
+        # The token: an operator by its character, RX_ESC more for one that is spelled with a
+        # backslash in both languages, or 0 for the literal byte `c`.
+        var t: i64 = 0;
+        if (c != 92) {
+            if (_rx_isin(c, ".*[^$") == 1) { t = c; }
+            if (ere == 1) { if (_rx_isin(c, "()|+?{") == 1) { t = c; } }
+        } else {
+            if (i >= plen) { return _rx_fail("trailing backslash"); }
+            c = load8(pat + i);
+            i = i + 1;
+            if (_rx_isin(c, "123456789<>bB`'wWsS") == 1) { t = RX_ESC + c; }
+            elif (_rx_isin(c, "()|+?{") == 1) { if (ere == 0) { t = c; } }
+            elif (_rx_isin(c, ".*[^$]}\\") == 0) { _rx_stray = c; }
+        }
+        # The operators that are literals where they stand.
+        if (t == 94 && ere == 0 && prev != RX_P_START) { t = 0; }
+        if (t == 36 && ere == 0 && i < plen) {
+            t = 0;
+            if (load8(pat + i) == 92 && i + 1 < plen) {
+                if (load8(pat + i + 1) == 41 || load8(pat + i + 1) == 124) { t = 36; }
+            }
+        }
+        if (t == 41 && depth == 0) {
+            if (ere == 0) { return _rx_fail("unmatched ) or \\)"); }
+            t = 0;
+        }
+        var past: i64 = 0;
+        if (t == 123) {
+            past = _rx_interval(pat, plen, i, ere);
+            if (past <= 0 && ere == 1) { t = 0; }
+        }
+        if (t == 42 || t == 43 || t == 63 || t == 123) {
+            # ⛔ In a BRE a repetition is a literal at the start, an anchor before it or not, and it was
+            # one after `x\>` too (1.9.5). There GNU's grep has two answers: it selects lines as if the
+            # anchor were repeated, and -o prints them as if the `*` were a `*`.
+            if (ere == 0 && prev <= RX_P_LEAD) {
+                if (t != 42) { _rx_stray = t; }
+                t = 0;
+            } elif (prev < RX_P_ATOM) {
+                return _rx_fail(
+                    "a repetition operator repeats nothing (undefined in POSIX; write \\* for a literal *)");
+            } elif (prev == RX_P_REPEAT) {
+                if (ere == 1) {
+                    return _rx_fail("a repetition operator repeats a repetition (undefined in POSIX)");
+                }
+                if (re2 == 1) { return _rx_full(); }
+            }
+            if (closed > 0) { store8(_rx_keep + closed, 1); }
+        }
+        closed = 0;
+
+        if (t == 0) {
+            if ((flags & RX_FOLD) != 0) { c = icase_to_lower(c); }
+            if (re2 == 1 && c > 127) { return _rx_full(); }
+            if (depth == 0) {
+                store8(_rx_lits + _rx_lits_n, c);
+                _rx_lits_n = _rx_lits_n + 1;
+            }
+            if (c == 0) { n = _rx_put(out, n, "\\0"); }
+            else {
+                var special = _rx_isin(c, ".*[]\\^$");
+                if (re2 == 1) { special = special | _rx_isin(c, "()|+?{}"); }
+                if (special == 1) {
+                    store8(out + n, 92);
+                    n = n + 1;
+                }
+                store8(out + n, c);
+                n = n + 1;
+            }
+            prev = RX_P_ATOM;
+            continue;
+        }
+
+        _rx_plain = 0;
+        var is_repeat: i64 = 0;
+        if (t == 42 || t == 43 || t == 63 || t == 123) { is_repeat = 1; }
+        if (depth == 0) {
+            # The last literal before a repetition is that one's, and may be there no times. ⚠ Not even
+            # after a `\+`, in a BRE: `a\+*` repeats the repetition.
+            var drop: i64 = 0;
+            if (is_repeat == 1 && _rx_lits_n > run) {
+                drop = 1;
+                var after = i;
+                var least: i64 = 0;
+                if (t == 43)  { least = 1; }
+                if (t == 123) { least = _rx_lo; after = past; }
+                if (least > 0) {
+                    if (after >= plen) { drop = 0; }
+                    elif (_rx_isin(load8(pat + after), "*\\") == 0) { drop = 0; }
+                }
+            }
+            run = _rx_run_end(run, drop);
+        }
+        if (t == 40) {
+            _rx_groups = _rx_groups + 1;
+            store64(_rx_open + depth * 8, _rx_groups);
+            depth = depth + 1;
+            prev = RX_P_START;
+            if (load8(_rx_keep + _rx_groups) == 0) { continue; }
+            kept = kept + 1;
+            if (_rx_groups < 10) { store8(&num + _rx_groups, kept); }
+        }
+        if (t == 41) {
+            depth = depth - 1;
+            prev = RX_P_ATOM;
+            closed = load64(_rx_open + depth * 8);
+            if (load8(_rx_keep + closed) == 0) { continue; }
+        }
+        # An operator that the BRE language spells with a backslash and RE2's without.
+        if (re2 == 0 && _rx_isin(t, "()|+?{") == 1) {
+            store8(out + n, 92);
+            n = n + 1;
+        }
+        if (is_repeat == 1) {
+            prev = RX_P_REPEAT;
+            store8(out + n, t);
+            n = n + 1;
+            if (t == 123) {
+                if (past < 0) { return _rx_fail("unmatched \\{"); }
+                var bad: i64 = 0;
+                if (past == 0) { bad = 1; }
+                if (_rx_hi >= 0 && _rx_hi < _rx_lo) { bad = 1; }
+                if (bad == 1) { return _rx_fail("invalid content of \\{\\}"); }
+                if (_rx_lo > RX_REPEAT || _rx_hi > RX_REPEAT) {
+                    return _rx_fail("niyama repeats at most 1000 times");
+                }
+                n = n + fmt_int_buf(_rx_lo, out + n);
+                if (_rx_hi != _rx_lo) {
+                    store8(out + n, 44);
+                    n = n + 1;
+                    if (_rx_hi >= 0) { n = n + fmt_int_buf(_rx_hi, out + n); }
+                }
+                if (re2 == 0) {
+                    store8(out + n, 92);
+                    n = n + 1;
+                }
+                store8(out + n, 125);
+                n = n + 1;
+                i = past;
+            }
+        } elif (t == 40) {
+            if (re2 == 1) { n = _rx_put(out, n, "(?:"); }
+            else { n = _rx_put(out, n, "("); }
+        } elif (t == 41) {
+            n = _rx_put(out, n, ")");
+        } elif (t == 124) {
+            if (depth == 0) { alt = 1; }
+            else { store8(_rx_keep + load64(_rx_open + depth * 8 - 8), 1); }
+            prev = RX_P_START;
+            n = _rx_put(out, n, "|");
+        } elif (t == 46) {
+            prev = RX_P_ATOM;
+            n = _rx_put(out, n, ".");
+        } elif (t == 91) {
+            prev = RX_P_ATOM;
+            i = icase_parse_set(pat, plen, i - 1, &set, mode, &serr);
+            if (i < 0) { return _rx_fail(icase_err_msg(serr)); }
+            if (re2 == 1 && memchr(&set + 128, 1 - load8(&set + 128), 128) >= 0) { return _rx_full(); }
+            n = icase_put_set(out, n, &set, icase_neg);
+        } elif (t == 94 || t == RX_ESC + 96) {             # ^  \`
+            # ⚠ niyama's own `^` and `$` also hold beside a newline, which a -z record can have.
+            prev = _rx_anchor(prev);
+            if (re2 == 1) { n = _rx_put(out, n, "^"); }
+            else { n = _rx_put(out, n, "\\`"); }
+        } elif (t == 36 || t == RX_ESC + 39) {             # $  \'
+            prev = _rx_anchor(prev);
+            if (re2 == 1) { n = _rx_put(out, n, "$"); }
+            else { n = _rx_put(out, n, "\\'"); }
+        } elif (t < RX_ESC + 58) {                         # \1 .. \9
+            prev = RX_P_ATOM;
+            _rx_refs = 1;
+            if (c - 48 > _rx_groups) { return _rx_fail("invalid back reference"); }
+            store8(_rx_keep + c - 48, 1);
+            store8(out + n, 92);
+            store8(out + n + 1, 48 + load8(&num + c - 48) + shift);
+            n = n + 2;
+        } else {                                           # \< \> \b \B \w \W \s \S
+            if (_rx_isin(c, "wWsS") == 1) { prev = RX_P_ATOM; }
+            else { prev = _rx_anchor(prev); }
+            if (re2 == 1 && (c == 60 || c == 62)) { return _rx_full(); }
+            if (re2 == 1 && c == 115) { n = _rx_put(out, n, "[[:space:]]"); }
+            elif (re2 == 1 && c == 83) { n = _rx_put(out, n, "[^[:space:]]"); }
+            else {
+                store8(out + n, 92);
+                store8(out + n + 1, c);
+                n = n + 2;
+            }
+        }
+    }
+    if (depth > 0) { return _rx_fail("unmatched ( or \\("); }
+    if (_rx_plain == 0) {
+        _rx_run_end(run, 0);
+        if (alt == 1) { _rx_must_n = 0; }
+    }
+    store8(out + n, 0);
+    return n;
+}
+
+# Translate `pat` between `head` and `tail` and compile it: the NFA, or 0.
+fn _rx_build(pat, plen, flags, kind, shift, head, tail): i64 {
+    var n: i64 = 0;
+    if (kind == RX_RE2) { n = _rx_put(_rx_buf, 0, "(?s)"); }
+    n = _rx_put(_rx_buf, n, head);
+    n = _rx_translate(pat, plen, flags, kind, shift, _rx_buf, n);
+    if (n < 0) { return 0; }
+    n = _rx_put(_rx_buf, n, tail);
+    store8(_rx_buf + n, 0);
+    if (kind == RX_RE2) {
+        var r = niyama_re2_compile_opts(_rx_buf, RE2_FLAG_LONGEST);
+        if (r == 0) {
+            _rx_err = "pattern too large for niyama";
+            if (niyama_re2_last_error() == RE2_E_SYNTAX) { _rx_full(); }
+        }
+        return r;
+    }
+    var b = niyama_bre_compile(_rx_buf);
+    if (b == 0) {
+        _rx_err = "pattern too large for niyama";
+        if (niyama_bre_last_error() == BRE_E_BAD_BACKREF) { _rx_err = "invalid back reference"; }
+        if (niyama_bre_last_error() == BRE_E_SYNTAX) { _rx_err = "bad pattern"; }
+    }
+    return b;
+}
+
+# Compile the `plen` bytes at `pat` under the RX_ flags: a pattern for `rx_find`, or 0 with the
+# reason in `rx_err`. ⚠ An RX_LITERAL one is only described, not compiled: search for its bytes, and
+# copy them first, because it is good until the next call.
+#
+# ⛔ RX_WORD IS BUILT INTO THE PATTERN (1.6.14, BRE at 1.9.4), because checking one match after the
+# search was a wrong answer: GNU tries the shorter matches at the same start too, so `a\|a-b` on
+# `a-bc` selects the word `a`. `[^w]\(PAT\)\([^w]\|\'\)` makes the constraint part of the match, and
+# the matcher explores every alternative until one satisfies it. ⛔ A word that opens the subject has
+# no byte in front, and needs a pattern of its own, tried first. One pattern with `\(\`\|[^w]\)` in
+# front has two readings at offset 0, and leftmost-LONGEST took the longer: `-ow '.'` on `- -`
+# skipped the first `-` for the space after it.
+fn rx_compile(pat, plen, flags): i64 {
+    _rx_err = 0;
+    var need = plen * 8 + 64;                              # `_rx_open` has 8 for each; the text needs 7
+    var i: i64 = 0;
+    while (i < plen) {
+        if (load8(pat + i) == 91) { need = need + ICASE_SET_TEXT; }
+        i = i + 1;
+    }
+    if (need > _rx_cap) {
+        _rx_cap = need * 2;
+        _rx_buf = alloc(_rx_cap);
+        _rx_lits = alloc(_rx_cap);
+        _rx_keep = alloc(_rx_cap);
+        _rx_open = alloc(_rx_cap);
+    }
+    memset(_rx_keep, 0, plen + 1);
+    if (_rx_lith == 0) { _rx_lith = alloc(RX_SZ); }
+    if (_rx_translate(pat, plen, flags, RX_BRE, 0, _rx_buf, 0) < 0) { return 0; }
+    var h = _rx_lith;
+    var plain = _rx_plain;
+    if ((flags & RX_OWN) != 0) { plain = 0; }
+    if (plain == 0) { h = alloc(RX_SZ); }
+    memset(h, 0, RX_SZ);
+    if (plain == 1) {
+        store64(h + RX_LIT, _rx_lits);
+        store64(h + RX_LLEN, _rx_lits_n);
+        return h;
+    }
+    if (_rx_must_n > 0) {
+        var lit = alloc(_rx_must_n);
+        memcpy(lit, _rx_lits + _rx_must, _rx_must_n);
+        store64(h + RX_LIT, lit);
+        store64(h + RX_LLEN, _rx_must_n);
+    }
+
+    # The wrapper's own groups come on top of the pattern's.
+    var wrap = RX_WRAP_NONE;
+    var extra: i64 = 0;
+    if ((flags & RX_LINE) != 0) { wrap = RX_WRAP_LINE; extra = 1; }
+    elif ((flags & RX_WORD) != 0) { wrap = RX_WRAP_WORD; extra = 2; }
+    i = 1;
+    while (i <= _rx_groups) {
+        extra = extra + load8(_rx_keep + i);
+        i = i + 1;
+    }
+    var kind = RX_BRE;
+    if (extra > RX_GROUPS) {
+        if (_rx_refs == 1) {
+            _rx_full();
+            return 0;
+        }
+        kind = RX_RE2;
+    }
+    store64(h + RX_KIND, kind);
+    store64(h + RX_WRAP, wrap);
+    var nfa: i64 = 0;
+    if (wrap != RX_WRAP_LINE) {
+        nfa = _rx_build(pat, plen, flags, kind, 0, "", "");
+        if (nfa == 0) { return 0; }
+        store64(h + RX_BARE, nfa);
+    }
+    if (wrap == RX_WRAP_LINE) {
+        if (kind == RX_RE2) { nfa = _rx_build(pat, plen, flags, kind, 0, "^(?:", ")$"); }
+        else { nfa = _rx_build(pat, plen, flags, kind, 1, "\\`\\(", "\\)\\'"); }
+    }
+    if (wrap == RX_WRAP_WORD) {
+        var head = "[^[:alnum:]_]\\(";
+        var bol  = "\\`\\(";
+        var tail = "\\)\\([^[:alnum:]_]\\|\\'\\)";
+        if (kind == RX_RE2) {
+            head = "[^[:alnum:]_](";
+            bol  = "^(";
+            tail = ")(?:[^[:alnum:]_]|$)";
+        }
+        nfa = _rx_build(pat, plen, flags, kind, 1, bol, tail);
+        store64(h + RX_BOL, nfa);
+        if (nfa != 0) { nfa = _rx_build(pat, plen, flags, kind, 1, head, tail); }
+    }
+    if (nfa == 0) { return 0; }
+    store64(h + RX_NFA, nfa);
+    return h;
+}
+
+# One search with one NFA of `h`: 1 with group `g` in the out-pointers, or 0.
+fn _rx_search(h, nfa, g, s, len, from, ms_p, me_p): i64 {
+    if (load64(h + RX_KIND) == RX_BRE) {
+        if (kriya_bre_search(nfa, s, len, from) < 0) { return 0; }
+        store64(ms_p, niyama_bre_group_start(nfa, g));
+        store64(me_p, niyama_bre_group_end(nfa, g));
+        return 1;
+    }
+    if (niyama_re2_search_at(nfa, s, len, from) < 0) { return 0; }
+    store64(ms_p, niyama_re2_group_start(nfa, g));
+    store64(me_p, niyama_re2_group_end(nfa, g));
+    return 1;
+}
+
+# The leftmost word at or after `from`, and its longest extent.
+#
+# ⚠ The wrapped match is the longest WITH the byte after the word, and at the end of the subject
+# there is no byte after: in `x a*` the `a` before a `*` ties with the word `a*`. A word one byte
+# short of the end is therefore checked against the pattern's own longest match at the same start,
+# which reaches the end if anything does.
+fn _rx_word_find(h, s, len, from, ms_p, me_p): i64 {
+    var hit: i64 = 0;
+    if (from == 0) { hit = _rx_search(h, load64(h + RX_BOL), 1, s, len, 0, ms_p, me_p); }
+    if (hit == 0) {
+        # The byte before the word is part of this match, so the search starts one byte early to
+        # let a word begin exactly at `from`.
+        var sfrom = from;
+        if (sfrom > 0) { sfrom = sfrom - 1; }
+        hit = _rx_search(h, load64(h + RX_NFA), 1, s, len, sfrom, ms_p, me_p);
+    }
+    if (hit == 0) { return 0; }
+    if (load64(me_p) == len - 1) {
+        var bs: i64 = 0;
+        var be: i64 = 0;
+        if (_rx_search(h, load64(h + RX_BARE), 0, s, len, load64(ms_p), &bs, &be) == 1) {
+            if (bs == load64(ms_p) && be == len) { store64(me_p, len); }
+        }
+    }
+    return 1;
+}
+
+fn _rx_is_word(c): i64 {
+    if (c == 95) { return 1; }
+    return _glob_class("alnum", 5, c);
+}
+
+# 1 when the `ms`..`me` part of `s` satisfies RX_LINE and RX_WORD in `flags`.
+fn rx_fits(flags, s, len, ms, me): i64 {
+    if ((flags & RX_LINE) != 0) {
+        if (ms != 0 || me != len) { return 0; }
+    } elif ((flags & RX_WORD) != 0) {
+        if (ms > 0)   { if (_rx_is_word(load8(s + ms - 1)) == 1) { return 0; } }
+        if (me < len) { if (_rx_is_word(load8(s + me)) == 1) { return 0; } }
+    }
+    return 1;
+}
+
+# `s` as the RE2 engine is to see it: 0xff, which is never UTF-8, for every byte that is not ASCII.
+var _rx_sub = 0;
+var _rx_scap: i64 = 0;
+fn _rx_ascii(s, len): i64 {
+    if (_rx_scap < len + 8) {
+        _rx_scap = len * 2 + 4096;
+        _rx_sub = alloc(_rx_scap);
+    }
+    memcpy(_rx_sub, s, len);
+    var i: i64 = 0;
+    while (i < len) {
+        var w = load64(_rx_sub + i);
+        store64(_rx_sub + i, w | (((w & 0x8080808080808080) >> 7) * 255));
+        i = i + 8;
+    }
+    return _rx_sub;
+}
+
+# The first match of `h` in the `len` bytes at `s` that starts at or after `from`: 1 with its start
+# and end in the out-pointers, or 0. ⚠ `kriya_bre_gave_up` says whether a 0 is an answer.
+fn rx_find(h, s, len, from, ms_p, me_p): i64 {
+    var wrap = load64(h + RX_WRAP);
+    # ⛔ Once a line: copied again for every match of `-o`, a line of 200 KB took 9 s. A search that goes
+    # on has `from` > 0, and every pattern's first one on a line starts at 0 (`_gr_next`).
+    if (load64(h + RX_KIND) == RX_RE2) {
+        if (from == 0) { _rx_ascii(s, len); }
+        s = _rx_sub;
+    }
+    if (wrap == RX_WRAP_WORD) { return _rx_word_find(h, s, len, from, ms_p, me_p); }
+    if (wrap == RX_WRAP_LINE && from > 0) { return 0; }
+    return _rx_search(h, load64(h + RX_NFA), 0, s, len, from, ms_p, me_p);
+}

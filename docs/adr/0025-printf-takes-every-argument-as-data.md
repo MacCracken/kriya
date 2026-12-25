@@ -41,7 +41,13 @@ anything.
 arguments are all data. GNU tests `argc == 2` in all four. kriya honoured `--help` as the first
 argument there too, so `echo --help foo` printed the manual where GNU prints `--help foo`, and
 `false --version x` exited 0 where GNU exits 1. `help_if_sole` in `src/lib/help.cyr` is the one
-implementation.
+implementation. Since 1.9.5 `false --help` and `false --version` alone exit 1 too, as GNU's do: `false`
+always fails. `false --help=json`, which is kriya's own, exits 0.
+
+**A `\u` or `\U` escape is written as UTF-8, whatever the locale** (1.9.5). GNU converts the code point
+to the locale's character set, and in the C locale prints the text `\u00E9` back. kriya reads UTF-8
+without asking the locale in `cut -c` and `wc -m` already, and what a script prints should not depend
+on whether `LANG` was exported to it. `scripts/difffuzz-printf.py` runs GNU under `C.UTF-8` for these.
 
 **Unchanged:** every other utility keeps ADR 0002's rule. A utility that has options still needs
 `--` before a negative operand.

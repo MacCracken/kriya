@@ -159,6 +159,14 @@ case "$("$BIN" nl -b 'p\(a*\)b\1c' hard 2>&1 >/dev/null)" in
     *) FAIL=$((FAIL + 1)); echo "FAIL -b p gives up: no diagnostic" >&2 ;;
 esac
 expect_exit "-b p bad regex"    2 "$BIN" nl -b 'p\('    sect
+# ⛔ POSIX's reading, not niyama's (1.9.5): a backslash in a bracket is a backslash, `[[=a=]]` is an `a`, and
+# `\t` is a `t`. Each numbered other lines, at exit 0.
+printf 'a\\b\nn\nt\ta\nab\nzz\na+b\n]\n' > rx
+for _p in '[\n]' '[\t]' '\t' '[[=a=]]' '[[.a.]]' '[a\]' '[\]' 'a\+b' 'a+b' '[]]' 'z\{2\}' '\(z\)\1' '^a' 'b$' '\<n\>' \
+          'n\|]' 'z*' '*' '^*' 'a\{0,1\}b' '[[:space:]]' '[^a-z]' '\(\)' 'x\{0\}'; do
+    expect_eq "nl -b p$_p" "$(nl -b "p$_p" rx 2>&1)" "$("$BIN" nl -b "p$_p" rx 2>&1)"
+done
+expect_eq "nl -h, -b and -f, a text each" "$(nl -h pHEADER -b pBODY -f pFOOTER sect)" "$("$BIN" nl -h pHEADER -b pBODY -f pFOOTER sect)"
 expect_exit "bad -h"            2 "$BIN" nl -h zzz sect
 expect_exit "bad -f"            2 "$BIN" nl -f zzz sect
 # ⚠ `-l 0` is GNU 9.11's too, and means what `-l 1` means; refused until 1.6.16.
@@ -241,6 +249,58 @@ done
 # finished. A wide field is a buffer at a time now.
 nl_same "-w 100000 pads in chunks"  three -w 100000
 nl_same "-w 100000, unnumbered"     three -w 100000 -b n
+
+# --- 1.9.5: lines of any length, empty values, an end to it ----------------------
+# ⛔ A line was cut short at 65,535 bytes, with a warning, at exit 0.
+{ head -c 200000 /dev/zero | tr '\0' x; printf 'END\nnext\n'; } > nl_long
+nl_same "a 200 KB line"                  nl_long
+nl_same "a pattern that is at its end"   nl_long -b 'pEND$'
+# ⛔ An empty -b, -h, -f or -n was dropped, and `nl -b ''` numbered as by default.
+for _o in -b -h -f -n; do
+    expect_exit "nl $_o '' refused" 2 "$BIN" nl $_o '' three
+    _grc=0; nl $_o '' three >/dev/null 2>&1 || _grc=$?
+    expect_eq "...and by GNU" "1" "$_grc"
+done
+expect_eq "nl -b z says what it takes" \
+    "kriya nl: error: -h, -b and -f take a, t, n or pBRE, not 'z'" "$("$BIN" nl -b z three 2>&1 || true)"
+# ⛔ A value that a later one overrides was not looked at.
+for _a in "-w0 -w1" "-n x -n ln" "-b z -b a" "-b 'p\\(' -b a" "-v x -v 1" "-i '' -i 1" "-l x -l 1"; do
+    expect_exit "nl $_a refused" 2 sh -c "'$BIN' nl $_a three"
+    _grc=0; sh -c "nl $_a three" >/dev/null 2>&1 || _grc=$?
+    expect_eq "...and by GNU" "1" "$_grc"
+done
+for _a in "-w 0" "-n x" "-b z" "-v x" "-i x" "-l x" "-h z" "-f z"; do
+    # shellcheck disable=SC2086
+    expect_eq "nl $_a says what is wrong" "1" "$("$BIN" nl $_a three 2>&1 > /dev/null | grep -c '^kriya nl: .*\(invalid\|, not\)')"
+done
+nl_same "the last of each stands" three -b n -b a -n rz -n ln -w 9 -w 3 -s XX -s : -v 7 -v -2 -i 5 -i 3 -l 9 -l 2
+# ⚠ `-d` too, whole: with one character the second is `:`, as POSIX has it. GNU keeps the one of the `-d` before.
+printf 'a\nxbxb\nb\nx:x:\nc\nabab\nd\n' > marks
+expect_eq "-d ab -d x is x:"  "$(nl -d x marks)"  "$("$BIN" nl -d ab -d x marks)"
+expect_eq "-d x -d ab is ab"  "$(nl -d ab marks)" "$("$BIN" nl -d x -d ab marks)"
+# ⛔ To say that a line does not fit in memory took memory: `kriya nl: ` and SIGSEGV. The next operand is read.
+for _v in 36000 40000 44000 48000; do
+    expect_eq "a 60 MB line in $_v kB" "kriya nl: '(stdin)': cannot allocate memory
+     1	a
+     2	b
+     3	c
+rc 1" "$(head -c 60000000 /dev/zero | (ulimit -v $_v; "$BIN" nl - three 2>&1) || echo "rc $?")"
+done
+# ⛔ An input with no end was read for ever once standard output had failed.
+if [ -e /dev/full ]; then
+    rc=0; err=$(yes | timeout 10 "$BIN" nl 2>&1 >/dev/full) || rc=$?
+    expect_eq "yes | nl >/dev/full ends" "1 kriya nl: write error: no space left on device" "$rc $err"
+    # ⛔ And said, whatever went wrong before it.
+    rc=0; err=$("$BIN" nl nope three 2>&1 >/dev/full) || rc=$?
+    expect_eq "nl nope three >/dev/full" "1 kriya nl: nope: no such file or directory
+kriya nl: write error: no space left on device" "$rc $err"
+    rc=0; err=$("$BIN" nl -v 9223372036854775807 three three 2>&1 >/dev/full) || rc=$?
+    expect_eq "an overflow, >/dev/full" "1 kriya nl: line number overflow
+kriya nl: write error: no space left on device" "$rc $err"
+    # ⚠ And only standard output: with standard error closed, the next operand is still read.
+    expect_eq "a missing operand and no stderr" "3" \
+        "$( ("$BIN" nl nope three 2>&- || true) | wc -l | tr -d ' ')"
+fi
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

@@ -37,17 +37,18 @@ ADR 0002 already committed kriya to an agent-safety bias on parsing. This ADR ex
 | Op | Symlink as single source argument | Symlink encountered during recursion | Symlink as destination |
 |---|---|---|---|
 | `cp` | **follow** (copy target's contents) — POSIX | **preserve** (copy the link, don't dereference) — kriya choice; matches GNU `cp -R` | follow (write through to target file) |
-| `mv` | preserve (rename the link itself) — POSIX | n/a (rename is a single fs op) | follow if regular file; refuse to overwrite a symlink-to-directory |
+| `mv` | preserve (rename the link itself) — POSIX | n/a (rename is a single fs op) | a link to a file is replaced, not followed; refuse to overwrite a symlink-to-directory |
 | `rm` | preserve (unlink the link itself, never the target) — POSIX | preserve (unlink links; **never recurse into a symlinked directory**) — POSIX | n/a |
-| `ln` (hard) | follow — hard-link the target — POSIX | n/a | n/a |
+| `ln` (hard) | follow — hard-link the target — kriya choice; POSIX leaves it open, and GNU on Linux links the link | n/a | n/a |
 | `ln -s` | n/a (the source is text, not a path that's opened) | n/a | n/a |
 
 ### Override flags (POSIX-aligned)
 
 - **`cp -P`** — preserve symlinks everywhere. With single-source `cp`, flips the default from "follow" to "copy the link itself." With `cp -R`, this is the default and `-P` is a no-op (accepted, idempotent).
 - **`cp -L`** — follow all symlinks, including during recursion. The user has explicitly accepted the cross-link traversal.
-- **`cp -H`** — follow only command-line symlinks during recursion; preserve those discovered by the walk. BSD-style.
-- **`ln -P`** — hard-link the symlink itself instead of its target.
+- **`cp -H`** — follow only command-line symlinks during recursion; preserve those discovered by the walk. BSD-style. `du -H` (and `-D`) is the same rule for a walk that only reads (1.9.5).
+- **`ln -P`** — hard-link the symlink itself instead of its target. **`ln -L`** (1.9.5) spells the default; the last of the two wins.
+- **`ln` never makes a link that points at itself** (1.9.5): `ln -sf a d/a` and `ln -srf d/a d/a`, where that would be the result, and `-s -r` with a path that cannot be resolved, are refused. GNU makes the first two.
 - **`mv`** — no follow/preserve flag. Rename always operates on the named entry. To "move a target," the user composes `cp -L src dst && rm src`.
 - **`rm`** — **no flag exists to follow symlinks**. Not `-L`, not `--follow`, not any future addition. Documented as a Hard No-Go below.
 
@@ -70,7 +71,6 @@ kriya <util>: <operand>: <message>
 
 where `<message>` is one of:
 
-- `is a symbolic link; -L required to follow` (cp without `-L` told to follow)
 - `refusing to overwrite symbolic link to directory` (mv)
 - `is a symbolic link; not descending` (informational, only emitted with `-v`)
 

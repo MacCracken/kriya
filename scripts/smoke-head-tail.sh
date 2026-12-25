@@ -295,7 +295,7 @@ done
 # ⛔ `head --lines=` PRINTED TEN LINES AND EXITED 0. The empty value was skipped
 # over, the option thrown away, and the default used — a silently different
 # answer to the question actually asked, which is the case
-# [ADR 0002](../docs/adr/0002-argument-parsing-is-agent-safe.md) names.
+# [ADR 0002](../docs/adr/0002-option-parsing-humans-and-agents.md) names.
 # ⚠ Exit 2 here against GNU's 1, per ADR 0008; what matters is that both refuse.
 for _u in head tail; do
     for _a in "--lines=" "--bytes="; do
@@ -415,6 +415,9 @@ for _a in +3 +3l +3c +3b +0 + +c -3c -3l -1b -l -b -0; do
     ht_same tail "$_a" ht_ten
 done
 ht_same tail +3 -- ht_ten
+ht_same tail +3 ht_ten
+ht_pipe ht_ten tail +3 --
+ht_pipe ht_ten tail +3 -
 ht_same tail -3 -- ht_ten
 ht_same tail +3 -n 2 ht_ten
 # ⚠ A `+` FIRST ARGUMENT IS A LEGAL FILE NAME, and GNU's rule for when it is
@@ -451,23 +454,18 @@ expect_eq "tail +huge is nothing"         "" "$($BIN tail +99999999999999999999 
 expect_exit "tail -c +huge exits 0"       0 "$BIN" tail -c +99999999999999999999 ht_ten
 expect_eq "tail -c +huge is nothing"      "" "$($BIN tail -c +99999999999999999999 ht_ten)"
 
-# ⚠ THREE GNU `tail` BEHAVIOURS KRIYA DOES NOT REPRODUCE, found by the grammar
-# fuzz at 1.6.15 (`difffuzz-head-tail.py`) and asserted here as kriya's own answer:
-# - With `-n 0` or `-c 0` and no `-f`, GNU 9.11 exits at once: no headers, and
-#   no file is even opened, so `tail -n 0 missing` exits 0. kriya prints the
-#   headers, as GNU's own `head -n 0 a b` does, and reports the missing file.
-# - A `+N` of 2^63-1 or more makes GNU exit the same way; kriya prints the
-#   headers over empty output, as it does for any `+N` past the end.
-# - GNU's `tail` takes a negative zero (`-n --0` is 0) where its `head` refuses
-#   one. kriya refuses it in both.
+# ⚠ GNU's `tail` takes a negative zero (`-n --0` is 0) where its `head` refuses one. kriya refuses it in
+# both. Found by the grammar fuzz (`difffuzz-head-tail.py`).
+expect_exit "tail -n --0 refused"                2 "$BIN" tail -n --0 ht_ten
+# Past the end of any file is nothing, and nothing is done for it, as GNU 9.12 has it (1.9.5). ⚠ kriya
+# alone: 9.4 refuses the count. One less is a count like another.
+for _v in 99999999999999999999 9223372036854775807; do
+    expect_eq "tail -n +$_v of two files" "0 " "$(rc=0; _o=$("$BIN" tail -v -n "+$_v" ht_ten ghost 2>&1) || rc=$?; echo "$rc $_o")"
+done
 printf '==> ht_ten <==\n\n==> ht_nonl <==\n' > ht_hdrs
 # ⚠ `|| true`: under `set -e` a regression here must FAIL an assertion, not end the suite.
-"$BIN" tail -n 0 ht_ten ht_nonl > ht_k.out || true
-expect_eq "tail -n 0 two files prints the headers" "$(cksum < ht_hdrs)" "$(cksum < ht_k.out)"
-expect_exit "tail -n 0 missing reports it"       1 "$BIN" tail -n 0 ghost
-expect_exit "tail -n --0 refused"                2 "$BIN" tail -n --0 ht_ten
-"$BIN" tail -n +99999999999999999999 ht_ten ht_nonl > ht_k.out || true
-expect_eq "tail +huge two files prints the headers" "$(cksum < ht_hdrs)" "$(cksum < ht_k.out)"
+"$BIN" tail -n +9223372036854775806 ht_ten ht_nonl > ht_k.out || true
+expect_eq "one less prints the headers" "$(cksum < ht_hdrs)" "$(cksum < ht_k.out)"
 
 # Refusals: both refuse (kriya with 2, per ADR 0008).
 for _c in "head -3x ht_ten" "head -n - ht_ten" "head -n + ht_ten" \
@@ -632,6 +630,91 @@ for _v in 16E 1Z 1Y 1R 1Q 99999999999999999999K; do
     expect_eq "head -c $_v saturates" "3000000" "$(timeout 10 "$BIN" head -c "$_v" units.txt | wc -c)"
     expect_eq "tail -c $_v saturates" "3000000" "$(timeout 10 "$BIN" tail -c "$_v" units.txt | wc -c)"
 done
+
+# --- 1.9.5: a file is read from its end, and a pipe holds no more than it must -----------------
+# ⛔ `tail` READ EVERYTHING INTO 16 MiB, moved it all down a byte at a time from there on, and let go
+# of what did not fit: `tail -n1` of 47 MB took 42 s, and `tail -c 20M` printed 16 MiB at exit 0.
+seq 1 3000000 > ht_huge
+huge() {   # huge <util> <args...>: a file and a pipe, against GNU
+    expect_eq "$* of 23 MB"          "$("$@" ht_huge | cksum)" "$(timeout 10 "$BIN" "$@" ht_huge | cksum)"
+    expect_eq "$* of 23 MB, a pipe"  "$("$@" < ht_huge | cksum)" "$(cat ht_huge | timeout 10 "$BIN" "$@" | cksum)"
+}
+huge tail -n 1
+huge tail -n 2700000
+huge tail -c 20M
+huge tail -c +20000000
+huge tail -n +2900000
+huge head -n -1
+huge head -n -2700000
+huge head -c -20M
+rm -f ht_huge
+# From where standard input already is, with that further on than one read.
+for _a in "tail -n 2" "tail -c 70000" "tail -n 99999999" "tail -c +70000" "head -n -5" "head -c -70000"; do
+    expect_eq "$_a from the middle of a file" \
+        "$( { head -c 100000 >/dev/null; $_a; } < ht_big | cksum)" \
+        "$( { head -c 100000 >/dev/null; "$BIN" $_a; } < ht_big | cksum)"
+done
+# ⛔ A FILE IN /proc HAS A SIZE OF 0: `-c +N` sought to that "end" and printed the whole file.
+if [ -s /proc/version ] || [ -r /proc/version ]; then
+    for _a in "tail -c +3" "tail -c +99999" "tail -c 4" "tail -n 1" "head -c -4" "head -n -1"; do
+        expect_eq "$_a of a /proc file" "$($_a /proc/version | cksum)" "$("$BIN" $_a /proc/version | cksum)"
+    done
+    expect_eq "tail -c +3 of one with no newline" \
+        "$(tail -c +3 /proc/$$/cmdline | cksum)" "$("$BIN" tail -c +3 /proc/$$/cmdline | cksum)"
+fi
+# None, of an input with no end; and all but the last, of the same.
+for _a in "-n 0" "-c 0"; do
+    expect_eq "yes | tail $_a ends" "0" "$(rc=0; yes | timeout 5 "$BIN" tail $_a || rc=$?; echo "$rc")"
+done
+expect_eq "yes | head -n -1 streams" "y" "$(yes | timeout 10 "$BIN" head -n -1 | head -n 1)"
+# ⛔ And nothing at all is done for it: no header, no operand opened. `head -n 0` does both, as in GNU.
+for _a in "tail -n0 ht_ten ht_big" "tail -v -c0 ht_ten" "tail -n -0 ht_ten nope" "tail -v -n +0 ht_ten" \
+          "head -n0 ht_ten ht_big" "head -v -c0 ht_ten" "tail -n 3 -n0 ht_ten ht_ten"; do
+    rc=0; _g=$($_a 2>&1) || rc=$?
+    krc=0; _k=$("$BIN" $_a 2>&1) || krc=$?
+    expect_eq "$_a" "$rc $_g" "$krc $_k"
+done
+# ⛔ A VALUE THAT A LATER ONE OVERRIDES MUST BE ONE ALL THE SAME: `head -n x -n 1` was taken.
+for _a in "head -n x -n 1" "head -c x -c 1" "head -c x -n 1" "tail -n x -n 1" "tail -c x -c 1" "tail -n '' -n 1" \
+          "tail -s x -s 1" "head -n 1x -n 5"; do
+    expect_exit "$_a is refused" 2 sh -c "'$BIN' $_a ht_ten"
+done
+# ⚠ Of the overridden one nothing is left, except for the `+` of `tail`, which GNU keeps.
+for _a in "head -n -3 -n 2" "head -n 2 -n -3" "tail -n +3 -n 2" "tail -n 2 -c +4" "head -3c -n 2" \
+          "tail -c +3 -n -2" "head -3v -q" "head -3q -v"; do
+    expect_eq "$_a" "$($_a ht_ten 2>&1)" "$("$BIN" $_a ht_ten 2>&1)"
+done
+expect_eq "tail -3c -n 2, which GNU refuses" "$(tail -n 2 ht_ten)" "$("$BIN" tail -3c -n 2 ht_ten)"
+# ⚠ `+5` among several operands is a file, and leaves the count at ten.
+cp ht_big ./+5
+expect_eq "tail +5 F: a file" "$(tail -n 10 ./+5 | cksum)" "$("$BIN" tail +5 -q ht_ten | head -n 10 | cksum)"
+rm -f ./+5
+# ⛔ EACH OPERAND TOOK ANOTHER 16 MiB: 3,000 one-line files were 6.5 GB.
+set --
+_i=0
+while [ "$_i" -lt 3000 ]; do set -- "$@" ht_ten; _i=$((_i + 1)); done
+for _u in "tail -q -n 1" "head -q -n -9" "tail -q -n +10" "head -q -n 1"; do
+    expect_eq "$_u, 3,000 operands in 40 MB" "3000" \
+        "$( (ulimit -v 40000; "$BIN" $_u "$@") 2>/dev/null | wc -l | tr -d ' ')"
+done
+set --
+# ⛔ And when there really is no memory for it, that is said: both died of SIGSEGV.
+for _u in head tail; do
+    _n=60000000; [ "$_u" = head ] && _n=-60000000
+    expect_eq "$_u -c $_n in 40 MB" "1 kriya $_u: 'standard input': cannot allocate memory" \
+        "$(ulimit -v 40000; rc=0; _e=$(seq 1 9000000 2>/dev/null | "$BIN" $_u -c "$_n" 2>&1 >/dev/null) || rc=$?; echo "$rc $_e")"
+done
+# ⛔ A FULL DISK WAS BLAMED ON THE INPUT, `ht_ten: no space left on device`, once for every operand.
+if [ -e /dev/full ]; then
+    for _u in "head -n 1" "head -c 1" "head -n -1" "head -c -1" "tail -n 1" "tail -c 1" "tail -n +2" "tail -c +2"; do
+        rc=0; err=$("$BIN" $_u ht_ten ht_ten ht_big 2>&1 >/dev/full) || rc=$?
+        expect_eq "$_u >/dev/full" "1 kriya ${_u%% *}: write error: no space left on device" "$rc $err"
+        # ⚠ And an error of the input is still one: it went with the header in front of it.
+        rc=0; err=$("$BIN" $_u . ht_ten 2>&1 >/dev/full) || rc=$?
+        expect_eq "$_u of a directory, >/dev/full" "1 kriya ${_u%% *}: .: is a directory
+kriya ${_u%% *}: write error: no space left on device" "$rc $err"
+    done
+fi
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

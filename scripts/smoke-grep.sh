@@ -40,15 +40,15 @@ expect_exit() {
     expect_eq "$name" "$expected" "$rc"
 }
 
-# Compare kriya grep against GNU grep on the same args+input.
+# Compare kriya grep against GNU grep on the same args+input, exit status included.
 # `mode` is the engine selector; LC_ALL=C keeps GNU's locale-independent
 # behaviour aligned with ours.
 compare() {
     name=$1
     input=$2
     args=$3
-    mine=$(printf '%s' "$input" | LC_ALL=C eval "$BIN grep $args" 2>&1 || true)
-    gnu=$(printf  '%s' "$input" | LC_ALL=C eval "grep $args"      2>&1 || true)
+    mine=$(printf '%s' "$input" | LC_ALL=C eval "$BIN grep $args" 2>&1) || mine="$mine|exit $?"
+    gnu=$(printf  '%s' "$input" | LC_ALL=C eval "grep $args"      2>&1) || gnu="$gnu|exit $?"
     expect_eq "$name" "$gnu" "$mine"
 }
 
@@ -237,7 +237,7 @@ if [ "$deep_built" = 1 ]; then
     expect_eq "-r walks past PATH_MAX" \
         "$(cd "$WORK" && grep -r FOUND-AT-DEPTH deep 2>/dev/null | wc -l | tr -d ' ')" \
         "$(cd "$WORK" && "$BIN" grep -r FOUND-AT-DEPTH deep 2>/dev/null | wc -l | tr -d ' ')"
-    expect_eq "-r deep exit status" "0" "$(cd "$WORK" && "$BIN" grep -r FOUND-AT-DEPTH deep >/dev/null 2>&1; echo $?)"
+    expect_eq "-r deep exit status" "0" "$(cd "$WORK" && "$BIN" grep -r FOUND-AT-DEPTH deep >/dev/null 2>&1 && echo 0 || echo $?)"
     find "$WORK/deep" -delete 2>/dev/null || true
 else
     echo "skip: could not build the deep tree — PATH_MAX descent case not exercised"
@@ -489,17 +489,10 @@ icase_rc 'i: [[-m] refused'        '[[-m]'
 icase_rc 'i: [Z-[] accepted'       '[Z-[]'
 icase_rc 'i: class cannot end a range' '[a-[:digit:]]'
 
-# ⛔ `[=c=]` / `[.c.]` are REFUSED — with AND without `-i`. niyama implements
-# neither and fails both SILENTLY: `grep '[[=a=]]'` returned no match where GNU
-# matches, and `grep '[[.a.]-c]'` returned 0 where GNU returns 3. ⚠ Refusing on
-# the `-i` path alone would leave the same pattern loud one way and silently
-# wrong the other, which is worse than uniform silence. This is a deliberate
-# divergence from GNU in the direction of a loud error (roadmap M11).
-for icf in '' '-i'; do
-    for icp in '[[=a=]]' '[[.a.]]' '[[=a=]b]' '[[.a.]-c]'; do
-        rc=0; LC_ALL=C "$BIN" grep $icf -c "$icp" icase_mix >/dev/null 2>&1 || rc=$?
-        expect_eq "i: $icf $icp refused loudly" "2" "$rc"
-    done
+# `[=c=]` and `[.c.]` name one character each in the C locale (1.9.5). They were refused, because
+# niyama has neither; kriya reads the bracket itself now.
+for icp in '[[=a=]]' '[[.a.]]' '[[=a=]b]' '[[.a.]-c]' '[a-[.c.]]' '[[=a=]-c]' '[[.ab.]]' '[[.-.]]'; do
+    icase_rc "i: $icp" "$icp"
 done
 # ⚠ And must NOT fire on an ordinary bracket that merely contains `.` or `[`.
 for icp in '[.]' '[a.b]' '[[:alpha:]x]' '[]a]'; do
@@ -603,6 +596,20 @@ g14 "-r (control)"                        -r hit t
 for _x in sub 'sub*' deep .git t 's?b' '[s]ub' sub/ '' a '*'; do
     g14 "-r --exclude-dir='$_x'"          -r "--exclude-dir=$_x" hit t
 done
+# ⚠ A pattern without a wildcard is a text (1.9.5): a lone backslash at its end is one, and it is compared
+# with what follows every slash, where a wildcard is not tried between two.
+mkdir -p 't/bs\'; echo hit > 't/bs\/f'; echo hit > 't/e\'
+g14 "--exclude='e\\'"                     -r '--exclude=e\' hit t
+g14 "--include='e\\'"                     -r '--include=e\' hit t
+g14 "--exclude='*\\'"                     -r '--exclude=*\' hit t
+g14 "--exclude-dir='bs\\'"                -r '--exclude-dir=bs\' hit t
+g14 "--exclude-dir=/sub t//sub"           -r --exclude-dir=/sub hit t//sub
+g14 "--exclude-dir=/[s]ub t//sub"         -r '--exclude-dir=/[s]ub' hit t//sub
+g14 "--exclude=/a t//a"                   -r --exclude=/a hit t//a
+g14 "--exclude=/[a] t//a"                 -r '--exclude=/[a]' hit t//a
+rm -r 't/bs\' 't/e\'
+for _o in t// t/// ./t//; do g14 "-r hit $_o" -r hit $_o; done
+g14 "-r --exclude-dir=t t//"              -r --exclude-dir=t hit t//
 g14 "operand t/ keeps its slash"          -r --exclude-dir=t hit t/
 g14 "a / never matches a base name"       -r --exclude-dir=t/sub hit t
 g14 "operand: t/sub by its suffix"        -r --exclude-dir=sub hit t/sub
@@ -792,7 +799,7 @@ g19 -ow '.'                       # a word may open the line, close it, or both
 g19 '\(a'                         # refused by both
 g19 '\1'
 # ⛔ GIVING UP IS EXIT 2 AND A MESSAGE, never "no match" — and the other files are searched.
-{ printf 'ab\n'; printf '%20000s\n' '' | tr ' ' a; } > g19/hard
+{ printf 'ab\n'; printf '%20000sb\n' '' | tr ' ' a; } > g19/hard
 echo aba1 > g19/easy
 rc=0; out=$(cd g19 && "$BIN" grep '\(a*\)b\1[c1]' hard easy 2>err) || rc=$?
 expect_eq '1.9.4: gives up: exit 2'       2 "$rc"
@@ -806,6 +813,339 @@ expect_eq '1.9.4: gives up: -L does not list it' '2|' "$rc|$out"
 # A second pattern that matches settles the line, and no error is left over.
 rc=0; out=$(cd g19 && "$BIN" grep -c -e '\(a*\)b\1[c1]' -e '^aa' hard easy 2>&1) || rc=$?
 expect_eq '1.9.4: gives up: another pattern settles it' '0|hard:1 easy:1' "$rc|$(echo $out)"
+
+# --- 1.9.5: `--` ends the patterns too ---
+# ⛔ `grep alpha -- -e bar` TOOK `-e bar` FOR A PATTERN: the walk that gathers every `-e` did not
+# know `--`, so it searched `alpha` and `bar` as patterns over the wrong files.
+mkdir dd195
+printf 'alpha\nbar\n' > dd195/bar
+printf 'alpha\n' > dd195/-e
+expect_eq "grep PATTERN -- -e FILE" "$(cd dd195 && grep alpha -- -e bar)" "$(cd dd195 && "$BIN" grep alpha -- -e bar 2>&1)"
+expect_eq "a value spelled -e is a value" "$(cd dd195 && grep -f ./-e -e bar bar)" "$(cd dd195 && "$BIN" grep -f -e -e bar bar 2>&1)"
+rm -r dd195
+
+# --- 1.9.5 ------------------------------------------------------------------
+mkdir g95
+cd g95
+# Output is compared byte for byte (a NUL is not a newline) with the exit status, and stderr is only
+# asked whether there was any: the wording is each program's own.
+STRAY=0
+g95_run() {   # g95_run <outfile> <program...> — stdin is ./in
+    _o=$1; shift
+    _rc=0; LC_ALL=C timeout 20 "$@" < in > "../$_o" 2> "../$_o.err" || _rc=$?
+    _said=quiet; if [ -s "../$_o.err" ]; then _said=said; fi
+    if [ "$STRAY" = 1 ]; then _said=; fi      # Debian and Ubuntu build GNU's without that warning
+    echo "$_rc $_said"
+}
+g95() {   # g95 <grep args...>
+    _g=$(g95_run gnu grep "$@")
+    _k=$(g95_run mine "$BIN" grep "$@")
+    if cmp -s ../gnu ../mine; then _d=same
+    else _d=$(od -An -c ../mine | head -20); _g="$_g $(od -An -c ../gnu | head -20)"; fi
+    expect_eq "1.9.5: grep $*" "$_g same" "$_k $_d"
+}
+g95k() {   # g95k <want> <grep args...> — kriya's own answer: "STATUS|stdout"
+    _w=$1; shift
+    _rc=0; _k=$(LC_ALL=C timeout 20 "$BIN" grep "$@" < in 2>../mine.err) || _rc=$?
+    expect_eq "1.9.5: grep $*" "$_w" "$_rc|$_k"
+}
+printf 'from stdin\nalpha\n' > in
+printf 'alpha\nbeta\nab\nalpha beta\n\ngamma\n' > f
+printf 'beta\ndelta\n' > f2
+printf 'zzz\n' > none
+: > nothing
+
+# ⛔ -f EMPTY IS NO PATTERN, and it took the FILE for one and read the standard input.
+g95 -f nothing f
+g95 -c -f nothing f
+g95 -v -f nothing f f2
+g95 -L -f nothing f f2
+g95 -f nothing -e beta f
+g95 -f nothing missing
+# ⛔ EVERY -f COUNTS, and only the last one did.
+echo alpha > p1; echo delta > p2; printf 'gamma' > p3; printf 'beta\n\n' > p4
+g95 -f p1 -f p2 f f2
+g95 -f p1 -f p2 -f p3 -e ab f f2
+g95 -f p4 f                                   # an empty line in the file is an empty pattern
+printf 'alpha\n' > in; g95 -f - f; printf 'from stdin\nalpha\n' > in
+g95 -f '' f
+g95 -s -f missing f
+printf 'a\0b\nzz\n' > pnul; printf 'a\nxa\0by\n' > fnul
+g95 -af pnul fnul; g95 -aFf pnul fnul
+# ⛔ A NEWLINE IN A PATTERN ENDS IT.
+NL='
+'
+for _f in '' -E -F; do
+    g95 $_f "beta${NL}gamma" f
+    g95 $_f -n -e "ab${NL}delta" -e gamma f f2
+    g95 $_f "beta${NL}" f                     # ...and the second one here is empty
+    g95 $_f -x "ab${NL}alpha" f
+done
+# A pattern that is the whole of another option's text.
+printf 'one --help two\nthree --version\nplain\n' > opts
+for _p in --help --version; do
+    g95 -e "$_p" opts; g95 -qe "$_p" nothing; g95 -ce "$_p" opts; g95 --regexp "$_p" opts
+done
+expect_eq '1.9.5: grep -e x --help is still help' 0 \
+    "$("$BIN" grep -e x --help f 2>/dev/null | grep -c alpha || true)"
+
+# ⛔ A LINE HAS NO LENGTH LIMIT. Past 65,535 bytes it was cut, in the search and in the output, at
+# exit 0 or 1.
+{ printf '%200000s' '' | tr ' ' x; printf 'needle end\nshort needle\n'; } > long
+{ printf '%70000s' '' | tr ' ' y; echo; } >> long
+g95 needle long; g95 'needle end$' long; g95 -c '^x*needle end$' long; g95 -o 'needle.*' long
+g95 -v short long; g95 -vn needle long; g95 -B1 short long; g95 -i NEEDLE long; g95 -E 'e+nd' long
+g95 -x 'y*' long; g95 -F -e 'end' -e 'yy' -c long; g95 -z needle long
+{ printf 'a'; printf '%70000s' '' | tr ' ' b; } > longpat
+{ cat longpat; echo; echo ab; } > longf
+# ...nor a pattern in a file. GNU takes minutes to compile these.
+g95k '0|1' -cf longpat longf; g95k '0|1' -cFf longpat longf; g95k '0|1' -cxFf longpat longf
+
+# ⛔ A MESSAGE THAT CANNOT BE WRITTEN IS NOT LOST OUTPUT: with standard error closed or full, the search
+# ended at the line after the first message, and `-q` with a line selected said 2.
+mkdir se; printf 'hit1\nx\nhit2\nhit3\n' > se/hf; printf 'hit\0\nhit\n' > se/bf
+for _r in '2>&-' '2>/dev/full'; do
+    [ -c /dev/full ] || continue
+    for _a in 'hit none hf' '-c hit none hf hf' '-l hit none hf hf' '-q hit none hf' '-q zzz none hf' 'hit bf hf' '-r hit none .'; do
+        _g=0; _go=$(cd se && eval "grep $_a $_r" | sort) || _g=$?
+        _k=0; _ko=$(cd se && eval "\"\$BIN\" grep $_a $_r" | sort) || _k=$?
+        expect_eq "1.9.5: grep $_a $_r" "$_go" "$_ko"
+        _g=0; (cd se && eval "grep $_a $_r" > /dev/null) || _g=$?
+        # ⚠ GNU 3.11 says 0 here, for a line it did not find and a file it could not open; 3.12 says 2.
+        case $_a in '-q zzz'*) _g=2 ;; esac
+        _k=0; (cd se && eval "\"\$BIN\" grep $_a $_r" > ../se.out) || _k=$?
+        case $_a in 'hit bf'*) _g=2 ;; esac         # GNU stops at the first match for /dev/null
+        expect_eq "1.9.5: grep $_a $_r: status" "$_g" "$_k"
+    done
+done
+# ⛔ More than nine groups under -o were searched in a copy of the line made for each match.
+yes 'foo bar ' | head -n 25000 | tr -d '\n' > longo; echo >> longo
+expect_eq "1.9.5: -o with ten groups over 200 KB" "$(grep -oE 'foo|bar' longo | cksum)" \
+    "$(timeout 5 "$BIN" grep -oE '(foo|bar)(|z)(|y)(|x)(|w)(|v)(|u)(|t)(|s)(|r)' longo | cksum)"
+
+# ⛔ THE FILE IT WRITES TO IS NOT AN INPUT: this grew until the disk was full.
+same_file() {   # same_file <what it is told to do, with $G for the program>
+    for G in grep "$BIN grep"; do
+        rm -rf sf; mkdir -p sf/d; printf 'hit a\nmiss\nhit b\n' > sf/f; echo 'hit d' > sf/d/x
+        _rc=0; (cd sf && ulimit -f 200 && eval "timeout 10 $1") 2>/dev/null || _rc=$?
+        _r=$(cd sf && cat f o d/x 2>/dev/null | sort)
+        case $G in grep) _g="$_rc $_r";; *) expect_eq "1.9.5: $1" "$_g" "$_rc $_r";; esac
+    done
+}
+same_file '$G hit f >> f'
+same_file '$G -r hit . >> o'
+same_file '$G -r hit . > o'
+same_file '$G -r hit d f >> d/x'
+same_file '$G -s hit f >> f'
+same_file '$G -c hit f >> f'
+same_file '$G -l hit f >> f'
+same_file '$G hit < f >> f'
+same_file '$G hit < f >> o'
+rm -rf sf
+
+# ⛔ -L IS NO EXCEPTION TO THE EXIT STATUS: 0 when a line was selected, whatever was listed.
+g95 -L zzz f f2; g95 -L beta f f2; g95 -L alpha f f2; g95 -L alpha f missing; g95 -Lv . none
+# The last of -h and -H, and of -l and -L, is the one meant, and either list goes before -c.
+g95 -hH beta f; g95 -Hh beta f f2; g95 -h -H -c beta f; g95 -l -L alpha f f2; g95 -L -l alpha f f2
+g95 -cl alpha f f2; g95 -cL alpha f f2; g95 -lc zzz f; g95 -c -L -x alpha f; g95 -c -H -l beta f none
+g95 -E -E 'a|b' f; g95 -F -G alpha f; g95 -E -G alpha f; g95 -EF alpha f
+
+# ⛔ LOST OUTPUT IS 2. 1 is "no line was selected".
+if [ -w /dev/full ]; then
+    for _a in 'alpha f' '-c zzz f' '-c alpha f' '-L zzz f' '-l alpha f' '-o a f'; do
+        rc=0; "$BIN" grep $_a > /dev/full 2>../err || rc=$?
+        expect_eq "1.9.5: grep $_a > /dev/full" "2 1" "$rc $(grep -c 'write error' ../err || true)"
+    done
+    # ...and an endless input is not read to its end for it.
+    rc=0; yes | timeout 10 "$BIN" grep y > /dev/full 2>/dev/null || rc=$?
+    expect_eq '1.9.5: yes | grep y > /dev/full ends' 2 "$rc"
+fi
+
+# ⛔ -q IS DONE AT THE FIRST MATCH: no later file is opened, waited for or complained about.
+mkfifo ff
+g95 -q alpha f ff; g95 -q alpha f missing; g95 -q alpha missing f; g95 -q zzz f missing
+rm ff
+mkdir -p qt/a; echo hit > qt/a/x
+g95 -rq hit qt missing
+
+# ⛔ --exclude and --include: before the open under -r, after it for an operand.
+mkdir -p un/s; echo hit > un/a; echo hit > un/s/x; echo hit > un/no
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 un/no
+    g95 -r --exclude=no hit un; g95 -rq --exclude=no zzz un; g95 --exclude=no hit un/no; g95 -r hit un
+    chmod 644 un/no
+fi
+g95 --exclude=missing hit missing
+# The globs are fnmatch's: `^` negates, a class is one, a `[` that opens nothing is itself.
+mkdir gl
+for _n in a b c ^ 1 '[a' x.c x.h; do echo hit > "gl/$_n"; done
+for _i in '[^a]' '[!a]' '[[:digit:]]' '[^[:alpha:]]' '[a' '\[a' '*.[ch]' '[a-c]' '[]^]' 'x[.]c' '[[.a.]]'; do
+    # ⚠ In no order: a walk goes as the directory lies.
+    for _o in "--include=$_i" "--exclude=$_i"; do
+        expect_eq "1.9.5: -rl $_o" "$(LC_ALL=C grep -rl "$_o" hit gl | sort)" "$(LC_ALL=C "$BIN" grep -rl "$_o" hit gl | sort)"
+    done
+done
+# A symlink given as the operand is followed; one met on the way is not.
+ln -s qt lnk; mkdir hl; ln -s ../f hl/l; echo hit > hl/r
+g95 -r hit lnk; g95 -r hit lnk/; g95 -r . hl; g95 -r hit hl; g95 hit lnk
+
+# ⛔ A BACKSLASH IN A BRACKET IS A MEMBER; niyama read an escape there.
+printf '%s\n' 'back\slash' 'tab	here' 'tee' 'nnn' 'x.y' 'x-y' 'x]y' 'a}b' 'a{b' '{' '+' 'a{1' '1 2' ')' > br
+for _f in '' -E; do
+    for _p in '[\t]' '[\n]' '[\.]' 'x[\]' '[^\]*$' '[a\]' '[\\]' '[\d]' '[]]' '[^]]*' '[\]]' '[a-\]' \
+        '[[=t=]]' '[[.-.]]' '[[.t.]-z]' '[[=ab=]]' '[[.space.]]' '[[:foo:]]' '[:space:]' '[:alpha:]*' '[:a]' '[[:alpha:]' \
+        'a]' '[a' 'x.y' 'a}b' '}' ']'; do
+        g95 $_f "$_p" br; g95 $_f -i "$_p" br
+    done
+done
+# A stray backslash is dropped, and said to be.
+STRAY=1
+for _p in '\t' '\d' '\/' '\a' '\n' 'x\-y'; do g95 "$_p" br; g95 -E "$_p" br; done
+STRAY=0
+expect_eq '1.9.5: a stray backslash is said to be' "kriya grep: warning: stray \\ before 't'" \
+    "$("$BIN" grep '\t' br 2>&1 >/dev/null)"
+expect_eq '1.9.5: ...and one that means something is not' '' "$("$BIN" grep '\.\w\|a\{2\}\]' br 2>&1 >/dev/null)"
+
+# ⛔ `grep -E` READS POSIX'S EREs, not RE2's.
+printf '%s\n' ab abab 'a.b' 'a}b' 'x]' 'foo bar' foobar 'aXb' aaa '(a' 'a)' abcdefghij jihgfedcba '^a' aba abba > er
+for _p in '}' ']' 'a}b' 'a{1' 'a{,2}b' 'a{2,}' 'a{1,2}b' '(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)' '(a)(b)\2\1' '(.)(.).?\1$' \
+    '\<foo\>' '\<bar' 'foo\>' '\bfoo\b' '\Bbar' '\w+\W' '^(ab)+$' 'a|b|' '(|a)b' '()' 'a)' '(a' 'a^b' '\^a' 'x$y' \
+    '^^a' 'a$$' '\(a' 'a\|b' 'a\{1\}' '.{3}' '[ab]{4}' '(a|b){3}' '\1(a)' '(a)\2' 'a\' '[b-a]' 'a{2,1}' 'a{1,2'; do
+    g95 -nE "$_p" er; g95 -xE "$_p" er; g95 -wE "$_p" er; g95 -oiE "$_p" er
+done
+g95 -E '\(' er; g95 -E 'a)|(b' er; g95 -xE 'a)|(b' er; g95 -wE 'a)|(b' er; g95 -xE 'ab|a' er
+# ⛔ (ADR 0022) A repetition of nothing or of a repetition is refused: GNU takes `ba+?` as `(ba+)?`, and
+# in half the world's regexes it is lazy.
+for _p in 'ba+?' 'a**' 'a{1}{2}' '(?i)a' '(?:a)' '*a' '+a' 'a|*b' '^*' '{1}'; do g95k '2|' -E "$_p" er; done
+g95 '\(?:a\)' er; g95 'a**' er; g95 '*a' er; g95 '^*' er; g95 'a\|*b' er
+# ...and a letter after a backslash is no RE2 class.
+STRAY=1
+for _p in '\Aab' '\pL' '\Qa.b\E' '\C' '\z' '\x41'; do g95 -cE "$_p" er; done
+STRAY=0
+# ⛔ A BYTE IS A BYTE. Each one that is no UTF-8 matched every other.
+printf 'caf\351\nx\377y\n\303\251\nplain\n' > hb
+E9=$(printf '\351'); C3=$(printf '\303')
+for _f in '' -E -F; do g95 $_f -a "$E9" hb; g95 $_f -ac "$C3" hb; g95 $_f -aw "caf$E9" hb; done
+g95 -aE "[$E9]" hb; g95 -aE 'x.y' hb; g95 -aoE '.' hb; g95 -aE "$C3.\$" hb; g95 -aE "^[^$C3]*\$" hb
+
+# ⛔ ...WITH MORE GROUPS THAN NIYAMA HAS TOO. The first ten need not be groups, and the second ten do.
+{ printf 'abcdefghij%b\n' '\0350' '\0351' '\0303\0251' '\0303\0251z' '\0377' 'z' '-' ''; echo xxxxxxxxxx; } > mg
+T9='(a)(b)(c)(d)(e)(f)(g)(h)(i)'; T10="$T9(j)"
+A8='(a|x)(b|x)(c|x)(d|x)(e|x)(f|x)(g|x)(h|x)'; A10="$A8(i|x)(j|x)"
+for _p in "$T10$E9" "$T10$C3" "$T10.\$" "$T10[^z]\$" "$T10[$E9]" "$T10\\>" "${T9}j$E9" '((((((((((a))))))))))b' \
+    "$A10" "$A10.\$" "$A10..\$" "$A10[^z]\$" "$A10\\W+" "$A10[^[:alpha:]]*\$" "$A10\\b" "$A10()"; do
+    g95 -naE "$_p" mg; g95 -nxaE "$_p" mg; g95 -naoE "$_p" mg; g95 -naE "$_p|z" mg; g95 -nawE "$_p" mg
+done
+# ...and what RE2 cannot say is refused: it told no byte that is not ASCII from another.
+for _p in "$A10$E9" "$A10[$E9]" "$A10[^$C3]" "$A10\\>" "$A10\\1"; do g95k '2|' -E "$_p" mg; done
+expect_eq '1.9.5: ...by name' 1 "$("$BIN" grep -E "$A10$E9" mg 2>&1 | grep -c 'niyama has 9 groups' || true)"
+B10=$(printf %s "$A10" | sed 's/[(|)]/\\&/g')
+g95 -na "$B10.\$" mg; g95 -na "$B10\\S\\?" mg; g95k '2|' "$B10.\\+\\?" mg; g95k '2|' "$B10.**" mg
+# An address in a log: fifteen groups that are repeated or hold a `|`.
+H='[0-9a-fA-F]{1,4}'
+V6="(($H:){7}$H|($H:){1,7}:|($H:){1,6}:$H|($H:){1,5}(:$H){1,2}|($H:){1,4}(:$H){1,3}|($H:){1,3}(:$H){1,4}"
+V6="$V6|($H:){1,2}(:$H){1,5}|$H:((:$H){1,6})|:((:$H){1,7}|:))"
+printf '%s\n' 'from ::1 port 22' 'fe80::1:2 ok' 'none here' '1:2:3:4:5:6:7:8' '12:30:45' "caf$E9 ::ffff:7" > ips
+for _o in -nE -oE -cE -vE; do g95 -a $_o "$V6" ips; done
+# ⛔ -w with a back-reference and eight groups took the longest match for the only one, exit 1.
+echo abcdefgha-xy > wr
+g95 -nwE '(a)(b)(c)(d)(e)(f)(g)(h)\1(|-x)' wr; g95 -owE '(a)(b)(c)(d)(e)(f)(g)(h)\1(|-x)' wr
+g95 -E '(a)(b)(c)(d)(e)(f)(g)((h)\9)?' wr; g95 -oE '(z)?((((((((b)c)d)e)f)g)h)a)-\2' wr
+g95k '2|' -wE "$A8\\1" wr
+
+# ⛔ IN A BRE A `*` AFTER AN ANCHOR IS A `*` ONLY AT THE START. After `x\>` GNU has two answers, one for
+# the lines it selects and one for -o, and it was read as a `*` without a word.
+printf '%s\n' foo 'foo*' foobar '*foo' 'a *foo' '+foo' 'foo{1}' > anc
+for _p in '\B*foo' '\(\B*foo\)' 'x\|\B*foo' '^\B*foo' '\`*foo' '\<*foo' '^*foo' 'foo\(\>\)*' 'foo$*'; do
+    g95 -n "$_p" anc; g95 -on "$_p" anc
+done
+for _p in 'foo\>*' 'foo\b*' 'foo\B*b' "foo\\'*" 'foo\>\+' 'foo\>\?' 'foo\b\{0,1\}$' 'x*\>*'; do
+    g95k '2|' "$_p" anc
+done
+expect_eq '1.9.5: ...by name' 1 "$("$BIN" grep 'foo\>*' anc 2>&1 | grep -c 'repeats nothing' || true)"
+
+# ⛔ -z: A RECORD MAY HOLD NEWLINES, and they are bytes like any other in it.
+printf 'a\nb\0c\0\nab\0' > z
+for _p in 'a$' '^b' '^a' 'a.b' '^a.b$' 'b$' '^$' '^' '.' 'a[^x]b' 'c\|zz'; do
+    g95 -z "$_p" z; g95 -zc "$_p" z; g95 -zo "$_p" z; g95 -zv "$_p" z; g95 -zx "$_p" z
+done
+for _p in 'a$' '^b' 'a.b' '^a.b$' '(a)(.)(b)'; do g95 -zE "$_p" z; done
+# ...and a count, a name and a `--` still end in a newline, whatever ends a line.
+g95 -zc a z; g95 -zl a z f; g95 -zL q z f; g95 -z -A0 a z z; g95 -zH a z; g95 -zZH a z; g95 -zlZ a z; g95 -zcZ a z f
+g95 -ZoH a f; g95 -Zon a f f2; g95 -Zc a f f2; g95 -oHn beta f
+# -o with a context option prints no context line, and the groups are still told apart.
+g95 -o -A1 beta f; g95 -on -C0 a f; g95 -ov -A1 beta f; g95 -on -B9 beta f f2
+
+# ⛔ A FILE WITH A NUL IS NOT TEXT.
+printf 'text hit\nb\0in hit\nhit again\n' > bin1
+{ printf 'hit 1\n'; printf '%300000s\n' ''; printf 'x\0hit 2\nhit 3\n'; } > bin2
+printf 'hit\nno nul\n' > txt
+printf 'a\0b' > bin3
+for _f in '' -a -I --binary-files=text --binary-files=without-match --binary-files=binary; do
+    g95 $_f hit bin1 txt; g95 $_f -c hit bin1; g95 $_f -l hit bin1 txt; g95 $_f -L hit bin1 txt
+    g95 $_f -q hit bin1; g95 $_f -v hit bin1; g95 $_f -o hit bin1; g95 $_f -c hit bin2; g95 $_f zz bin1
+    g95 $_f -A1 hit bin1 txt; g95 $_f '^b$' bin3; g95 $_f -z hit bin1
+done
+g95 -n hit bin2; g95 -an hit bin2; g95 -vn hit bin2
+# ⚠ A line that was printed was selected. GNU exits 1 here, and 0 when the output is /dev/null.
+g95k '0|1:hit 1' -In hit bin2
+g95 -aI hit bin1; g95 -Ia hit bin1; g95 -I --binary-files=text hit bin1; g95 --binary-files=x hit bin1
+expect_eq '1.9.5: a binary file is said to match' 'kriya grep: bin1: binary file matches' \
+    "$("$BIN" grep hit bin1 2>&1 >/dev/null)"
+expect_eq '1.9.5: ...and so is the standard input, which has no name to quote' \
+    'kriya grep: (standard input): binary file matches' "$("$BIN" grep hit < bin1 2>&1 >/dev/null)"
+expect_eq '1.9.5: ...and an error on it' 'kriya grep: (standard input): bad file descriptor' \
+    "$("$BIN" grep hit 2>&1 <&-)"
+for _o in -c -L -l; do
+    expect_eq "1.9.5: ...and nothing else, $_o" \
+        "$(LC_ALL=C grep $_o hit 2>/dev/null <&-)" "$("$BIN" grep $_o hit 2>/dev/null <&-)"
+done
+expect_eq '1.9.5: ...but a file of that name is quoted' \
+    "kriya grep: '(standard input)': no such file or directory" \
+    "$("$BIN" grep hit '(standard input)' 2>&1)"
+# A NUL ends a line in every block after the first one that had one, too.
+{ printf '\0\n'; seq 100000 119999; printf 'hit\0hit\0hit'; } > bin4
+g95 -c hit bin4; g95 -c 11999 bin4
+
+# A fixed string beside a pattern: a block without one of them can still hold the other.
+printf 'zz\nfoo\nbaar\nzz\n' > mix
+for _o in '' -n -c -o -v; do g95 $_o -e foo -e 'ba*r' mix; g95 $_o -e 'ba*r' -e 'z\+' -e foo mix; done
+# Nothing but the empty pattern selects no line under -v, unless -x or -w is there.
+for _o in -vx -vw -v -x -w -cvx -Lvx; do g95 $_o '' f; done
+# The longest word at the end of a line, where no byte follows it.
+printf 'x a*\na*\na* \n' > tie
+for _p in 'a\|a\*' 'a\*\|a' 'a\**'; do g95 -now "$_p" tie; done
+
+# ⛔ -o GIVES UP ON A LINE THAT MATCHED, after its first match, and the next line that matched hid it:
+# exit 0, with matches missing.
+K30=$(printf '%30000s' '' | tr ' ' k)
+printf 'a=a; %s\nb=b;\n' "$K30" > gu
+g95k "2|a=a;${NL}b=b;" -o '\([a-z]*\)=\1;' gu
+expect_eq '1.9.5: ...and says so' 1 "$(grep -c 'gu: .*too many steps' ../mine.err || true)"
+printf 'zz\na=a; %s\nzz\n' "$K30" > gu
+g95k '2|2-a=a;' -onv -A1 '\([a-z]*\)=\1;' gu
+# ...nor does a match further on, in the part that is binary, settle a line that was text.
+{ printf '%s\n' "$K30"; seq 100000 119999; printf 'b=b;\0\n'; } > gu
+g95k '2|' '\([a-z]*\)=\1;' gu
+expect_eq '1.9.5: ...both are said' 2 "$(grep -c 'gu: .*too many steps\|gu: binary file matches' ../mine.err || true)"
+
+# ⛔ -o ASKS EACH PATTERN ONCE. Two patterns over one line of 64 KB took 14 seconds.
+{ printf '%64000s' '' | tr ' ' a; echo; } > dense
+rc=0; timeout 5 "$BIN" grep -o -e a -e 'z.z' dense > ../mine || rc=$?
+expect_eq '1.9.5: -o with a pattern that is nowhere' '0 64000' "$rc $(wc -l < ../mine | tr -d ' ')"
+rc=0; timeout 5 "$BIN" grep -oE -e 'a' -e 'aa+z' -e zz dense > ../mine || rc=$?
+expect_eq '1.9.5: ...and three' '0 64000' "$rc $(wc -l < ../mine | tr -d ' ')"
+# ⛔ A LIST OF WORDS IS ONE SEARCH, not one for each word.
+seq 100000 107999 > words; seq 100000 5 199999 > nums
+for _o in -Fxf -Fwf -Fof -Ff; do
+    rc=0; timeout 5 "$BIN" grep $_o words nums > ../mine || rc=$?
+    expect_eq "1.9.5: grep $_o of 8,000 words" "0 1600" "$rc $(wc -l < ../mine | tr -d ' ')"
+done
+# One name on stderr, one line: a newline in it does not make two.
+expect_eq '1.9.5: a missing file with a newline in its name' 1 \
+    "$("$BIN" grep x "no${NL}such" 2>&1 | wc -l | tr -d ' ')"
+cd ..
+rm -rf g95
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

@@ -66,8 +66,7 @@ probing, power-of-two capacity, doubling at half load, one i64 payload per entry
 keeps the FIRST payload** — that is what makes the destination `cp` links to, and the name `du`
 charges the bytes to, the one the walk reached first.
 
-⚠ Growth abandons the old table (bump allocator — the bargain `_fs_regrow` in the same file already
-takes). The waste is bounded by the live table's own size.
+⚠ Growth abandons the old table (the bump allocator frees nothing). The waste is bounded by the live table's own size.
 
 ### `cp`: the master destination is a PATH, not a dirfd
 
@@ -124,8 +123,8 @@ expressible at all, and it closes that on the way:
 
 ⚠ The forms are **cumulative**, matching GNU: a list ORs onto whatever the bare form already set.
 
-`ownership`, `xattr`, `context` and `all` remain refused **by name** with exit 2. Widening the
-accepted set is where they land (roadmap 1.6.1), not a loosening of the check.
+`ownership`, `xattr` and `all` were refused **by name** with exit 2 when this was written, and came
+later ([ADR 0013](0013-ownership-and-extended-attributes.md)). `context` still is.
 
 ⚠ `mv` calls into `cp`'s copy path positionally and now passes `CP_PRES_P`, not a literal `1` — which
 would mean "mode only" and silently drop the mtime a cross-filesystem move is supposed to carry.
@@ -139,6 +138,9 @@ That distinction is measured: GNU omits the entry from `-a` output entirely.
 one-flag migration: `-l` restores the pre-1.6.0 accounting exactly.
 
 ### `du`: what is tracked, and the one divergence that leaves
+
+⚠ This section is what 1.6.0 shipped. Since 1.8.3 every file the walk counts is in the set (GNU's
+`hash_all` rule, in a sparse structure) and the divergence below is closed.
 
 Inserted into the set:
 
@@ -161,9 +163,8 @@ file which an *earlier* operand's walk already counted — the directory spellin
 closed. `du DIR DIR/file` lists the file where GNU omits it. The
 reverse order (`du DIR/file DIR`) matches GNU, because the operand went into the set at depth 0 and
 the walk consults it. Closing the remaining shape requires inserting every file the walk counts,
-which is the 300× memory trade in **Context**. `scripts/smoke-hardlinks.sh` asserts kriya's own answer
-for this case, so the day a sparse inode structure lands (roadmap 1.7.3) the assertion flips to a
-GNU comparison and says so out loud.
+which is the 300× memory trade in **Context**. ⭐ Closed at 1.8.3 by a sparse inode set
+(`fs_inobits_*`), and `scripts/smoke-hardlinks.sh` compares this case with GNU's.
 
 ### Cycle detection is a SEPARATE mechanism, it is an ANCESTOR test, and it survives `-l`
 
@@ -181,6 +182,12 @@ is not the same question as *have I counted this inode?*:
 `fs_dirstack_*` in `src/lib/fs.cyr` is that stack — push on descend, pop on unwind, linear scan,
 because tree depth is tens and a hash costs more to maintain across push/pop than it saves. Both
 `cp -RL` and `du -L` use it, and both now match GNU's message and exit status on a cyclic symlink.
+⚠ Since 1.9.5 `du` keeps the stack without `-L` too, and looks through it once the path has crossed a
+mount point: a parent directory bind-mounted inside its own tree is a cycle with no symlink in it.
+Two bind mounts of one directory are still not a loop.
+⚠ On agnos, whose `stat` has no device number, only a followed symlink counts as crossing: the root of a mounted
+ZFS dataset often has the inode number of a directory above it, and `du` took it for a loop and left it out.
+There `du` also looks up only files with several links, so `du A A/B` counts `A/B` twice.
 
 ### ⛔ `cp` refuses to descend into its own destination, and GNU does not
 
@@ -221,6 +228,24 @@ another file's bytes. A third operand sharing the first's inode then linked to t
 exited 0. Refusing the overwrite that made the entry stale removes the possibility rather than
 patching the symptom.
 
+**Amended at 1.9.5:**
+
+- "Just created" is a NAME as well as an inode. A file that was there with several names, as `cp -af` onto its
+  own last copy meets, is just created only under the name this command wrote.
+- It holds inside trees that merge: `cp -Rf a/k b/k d` refuses the second file of one name. ⚠ **A deliberate
+  deviation**: GNU overwrites there, and the first file is gone.
+- `mv` has the same rule. `mv a/f b/f d` lost `a/f`; now the second move is refused, and `--backup=numbered` allows
+  it. The same operand twice is a warning and exit 0, as in GNU.
+- A backup is a file that this command puts somewhere, and the rule covers what it would replace: `mv -b a/x~ a/x d`
+  moved `x~` into `d` and then put the backup of `d/x` over it. `-b` alone takes a number there, and `--backup=simple`
+  refuses. `ln -b a/f b/f d` refuses the second link. ⚠ **A deliberate deviation**: GNU loses a file in all of them.
+- Nor may a backup move the source away: `cp -Rb s/l s`, with `s/l` a symlink to a directory that `-H` or `-L` follows, is
+  "the same file". GNU renames the link to `s/l~`, makes a directory `s/l`, and copies that empty directory into itself.
+- What the command has just made is not written THROUGH either: `cp -Rf a/k b/k d`, with `a/k` a symlink, wrote `b/k` into the
+  file that `d/k` named. It is refused, as in GNU. A link that was there before is followed (ADR 0003).
+- The link made for a later name is compared with the device and inode recorded for the first copy, and taken
+  away when it is another file.
+
 ## Consequences
 
 - **Positive** — `cp --preserve=links` does what it says after five releases of refusing to.
@@ -234,10 +259,10 @@ patching the symptom.
 - **Negative** — `du`'s default output changes for any tree with hard links; a script parsing
   totals across the upgrade sees them move. Under `-L`, kriya's set holds every file: 39 MB peak on a
   200,000-file tree against GNU's 10 MB. `cp` now re-resolves a destination path per linked name, a
-  TOCTOU surface ADR 0003 otherwise designs out, mitigated but not eliminated.
+  TOCTOU surface ADR 0003 otherwise designs out, closed at 1.9.5 (see the amendment above).
 - **Neutral** — the residual `du` divergence is now a named, asserted, one-shape debt rather than an
   unbounded unknown. A sparse inode structure would close it and shrink the `-L` figure at the same
-  time; that is one piece of work, filed against 1.7.3. Two deliberate deviations from the oracle
+  time; that is one piece of work, filed against 1.7.3 and shipped at 1.8.3. Two deliberate deviations from the oracle
   now need to be carried forward and re-argued if GNU changes: refusing to descend into the
   destination, and `cp`'s stricter default refusal to overwrite anything without `-f` (ADR 0003),
   which the just-created guard now sits in front of.

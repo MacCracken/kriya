@@ -19,9 +19,9 @@
 #     (POSIX semantics; equivalent to `.`). The first match is
 #     printed; with `-a`, all matches are printed.
 #
-# "Executable" means: `sys_stat` succeeds, `S_ISREG`, and
-# `k_access(path, X_OK)` returns 0. Symlinks are followed (POSIX
-# `which` semantics — what the shell would invoke from `$PATH`).
+# "Executable" means: `k_stat` succeeds, `S_ISREG`, and
+# `k_access(path, X_OK)` returns 0. Symlinks are followed, as the
+# shell follows them when it runs the command.
 #
 # Exit code: `EXIT_SUCCESS` if every PROGRAM was found at least
 # once; `EXIT_FAILURE` if any was missing.
@@ -68,14 +68,12 @@ fn which_help_declare(): i64 {
 # Is `candidate` an executable regular file? Follows symlinks
 # (what the shell sees when invoking).
 fn _wh_is_exec(candidate): i64 {
-    var st[144];
-    var sr = k_stat(candidate, &st);
-    if (sr != 0) { return 0; }
+    var st[FS_STAT_BUFSZ];
+    if (k_stat(candidate, &st) != 0) { return 0; }
     if (fs_is_reg(&st) == 0) { return 0; }
     # X_OK = 1. k_access follows symlinks (matches stat above). On agnos
     # (no permission model) X_OK collapses to an existence check.
-    var ar = k_access(candidate, 1);
-    if (ar != 0) { return 0; }
+    if (k_access(candidate, 1) != 0) { return 0; }
     return 1;
 }
 
@@ -87,84 +85,53 @@ fn _wh_emit(path, term_byte): i64 {
     return 0;
 }
 
-# Search `$PATH` for `program`. Returns the number of matches printed.
-# When all_mode is 0, stops at the first match. When silent, no output;
-# matches are still counted so the caller can return the right exit
+# The candidate being looked at, in one block that grows (`_fs_put`): a name is tried against every
+# entry of `$PATH`, and the allocator never frees.
+var _wh_cand[2];
+
+# Search `$PATH` for the `plen` bytes at `program`. Returns the number of
+# matches printed. When all_mode is 0, stops at the first match. When silent,
+# no output; matches are still counted so the caller can return the right exit
 # code.
-fn _wh_search_path(program, all_mode, silent, term_byte): i64 {
+fn _wh_search_path(program, plen, all_mode, silent, term_byte): i64 {
     var path_env = getenv("PATH");
     if (path_env == 0)        { return 0; }
     if (load8(path_env) == 0) { return 0; }
 
     var matches: i64 = 0;
-    var pp: i64 = 0;
-    var done: i64 = 0;
-    while (done == 0) {
-        # Find the next ':' or end of string.
-        var seg_start = pp;
-        var seg_end = pp;
-        var scanning: i64 = 1;
-        while (scanning == 1) {
-            var c = load8(path_env + seg_end);
-            if (c == 0) { scanning = 0; }
-            else {
-                if (c == 58) { scanning = 0; }  # ':'
-                else { seg_end = seg_end + 1; }
-            }
+    var at: i64 = 0;
+    var more: i64 = 1;
+    while (more == 1) {
+        var e = at;
+        while (load8(path_env + e) != 0 && load8(path_env + e) != 58) { e = e + 1; }
+        var n = e - at;
+        if (n > 0) { _fs_put(&_wh_cand, 0, path_env + at, n); }
+        else { _fs_put(&_wh_cand, 0, ".", 1); n = 1; }     # an empty entry is the current directory
+        if (load8(load64(&_wh_cand) + n - 1) != 47) {
+            _fs_put(&_wh_cand, n, "/", 1);
+            n = n + 1;
         }
-        var slen = seg_end - seg_start;
-
-        # Build the entry as a fresh cstring (path_join needs a
-        # null-terminated input). Empty entry → ".".
-        var entry: i64 = 0;
-        if (slen == 0) {
-            entry = alloc(2);
-            store8(entry, 46);    # '.'
-            store8(entry + 1, 0);
-        } else {
-            entry = alloc(slen + 1);
-            memcpy(entry, path_env + seg_start, slen);
-            store8(entry + slen, 0);
-        }
-        var candidate = path_join(entry, program);
-
+        var candidate = _fs_put(&_wh_cand, n, program, plen);
         if (_wh_is_exec(candidate) == 1) {
             matches = matches + 1;
             if (silent == 0) { _wh_emit(candidate, term_byte); }
-            if (all_mode == 0) { done = 1; }
+            if (all_mode == 0) { more = 0; }
         }
-
-        # Advance.
-        if (done == 0) {
-            if (load8(path_env + seg_end) == 0) { done = 1; }
-            else { pp = seg_end + 1; }
-        }
+        if (load8(path_env + e) == 0) { more = 0; }
+        at = e + 1;
     }
     return matches;
-}
-
-# Is `program` a path (contains '/'?)
-fn _wh_has_slash(program): i64 {
-    var i: i64 = 0;
-    var found: i64 = 0;
-    while (load8(program + i) != 0) {
-        if (load8(program + i) == 47) { found = 1; }
-        i = i + 1;
-    }
-    return found;
 }
 
 fn cmd_which(start: i64): i64 {
     _wh_init_spec();
     if (kriya_args_parse(_wh_spec, start) != 0) {
-        k_write( 2, "kriya which: error: bad option (see ADR 0002 for accepted syntax)\n", 66);
         return EXIT_USAGE;
     }
 
     var npos = flags_positional_count(_wh_spec);
     if (npos < 1) {
-        k_write( 2, "kriya which: error: missing operand\n", 36);
-        return EXIT_USAGE;
+        return report_usage("which", "missing operand", 0);
     }
 
     var all_mode: i64 = 0;
@@ -182,14 +149,15 @@ fn cmd_which(start: i64): i64 {
     while (i < npos) {
         var p = flags_positional(_wh_spec, i);
         var matches: i64 = 0;
-        if (_wh_has_slash(p) == 1) {
+        var plen = strlen(p);
+        if (_path_last(p, plen) > 0) {
             # Literal-path mode: don't search $PATH.
             if (_wh_is_exec(p) == 1) {
                 matches = 1;
                 if (silent == 0) { _wh_emit(p, term_byte); }
             }
         } else {
-            matches = _wh_search_path(p, all_mode, silent, term_byte);
+            matches = _wh_search_path(p, plen, all_mode, silent, term_byte);
         }
         if (matches == 0) { any_missing = 1; }
         i = i + 1;

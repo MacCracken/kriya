@@ -159,6 +159,33 @@ The bound is per search, so a file of many hostile lines costs that much for eac
 all. The reasons PCRE was left out stand: this is a POSIX feature that needs a limit, not a flag whose
 ordinary use depends on one.
 
+## Amendment — 2026-12-24 (kriya 1.9.5): kriya reads the pattern, niyama matches it
+
+Handing `grep -E` to niyama's RE2 parser meant that the language of `-E` was RE2's. `\A`, `\Q..\E`,
+`\pL`, `(?i)` and `a+?` were accepted, against rule 4; `\<` and `[\.]` gave wrong answers; `-x` and `-w`,
+built by pasting text round the pattern, compiled `a)|(b`. Each leak had its own patch, for `-i` only or
+for `-w` only.
+
+**`src/lib/regex.cyr` parses a POSIX BRE or ERE, with GNU's operators, and writes the niyama pattern that
+means it.** What is not in the language is refused there, by name, before niyama sees it.
+
+| Pattern | Engine |
+|---|---|
+| no operator in it, one or many | none: `src/lib/litset.cyr` finds the strings |
+| BRE or ERE | `niyama_bre_*`, back-references included |
+| more than nine groups and no back-reference | `niyama_re2_*` (`-x` adds one group, `-w` two) |
+
+- A group counts towards the nine only when it is repeated, holds a `|` or is referred to; the others are not written out.
+- niyama's RE2 decodes UTF-8 and `grep` works in bytes, so there the line has 0xff for every byte that is not
+  ASCII, and a pattern that tells one such byte from another is refused. The limit of nine is filed
+  ([2026-12-24](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-bre-group-and-repeat-limits.md)).
+- Rule 3 stands: the engine follows from the pattern, before anything is compiled, never from a failure.
+- "All N handles share an engine kind" no longer holds. Each pattern has its own.
+- `-i` folds the pattern and the line for every engine, and a bracket is folded as the set it is. There is
+  no `(?i)`.
+- "Hand-roll a Thompson NFA in `src/lib/regex.cyr`" is still rejected below. The file of that name is a
+  translator and holds no matcher.
+
 ## Consequences
 
 - **Positive**

@@ -33,6 +33,8 @@ stdin label is the literal `standard input`. `tail` follows `head`, so one rule 
   - A name containing a newline still makes a header that reads as two lines. That is ambiguous in
     POSIX's own format.
 - **Neutral**
+  - The rule is for a header, which has a line to itself. `wc` prints the name on the line of its counts,
+    where a newline in it would forge a row, and quotes such a name as GNU does (1.9.5).
   - The GNU comparisons in `smoke-head-tail.sh` put a quoting oracle's stdin label back to the bare
     form, which is the only difference in those cases. An absolute assertion pins the decision:
     `head qv1 'qv a b'` prints `==> qv a b <==`, on every oracle. Both have been there since 1.8.5;

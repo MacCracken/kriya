@@ -6,9 +6,10 @@ Usage:  python3 scripts/difffuzz-printf.py build/kriya [cases] [seed]
 Random FORMATs of literal text, escapes and `%[flags][width][.precision][len]C`
 directives — `*` widths and precisions included, and fields past INT_MAX — are
 run with random arguments drawn from number-shaped strings: edge values of i64
-and u64 and just past them, hex and octal, signs, blanks, character constants,
-junk after digits, the empty string. stdout bytes and the exit status are
-compared against GNU's `/usr/bin/printf` under `LC_ALL=C`.
+and u64 and just past them, hex, octal and binary, signs, blanks, character
+constants, junk after digits, the empty string. stdout bytes and the exit status
+are compared against GNU's `/usr/bin/printf` under `LC_ALL=C`, or under
+`C.UTF-8` where a `\\u` or `\\U` is in play, which kriya writes as UTF-8 always.
 
 ⚠ NOT part of `cyrius test` or `scripts/fuzz.sh`, for the same reason as the
 other `difffuzz-*.py`: it measures kriya against whatever coreutils is
@@ -30,7 +31,15 @@ N     = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
 SEED  = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 
 ENV   = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+U8    = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
 rnd   = random.Random(SEED)
+
+def gnu(env, *argv):
+    return subprocess.run(["/usr/bin/printf"] + list(argv), env=env, capture_output=True, timeout=20)
+
+# What the oracle can answer: `0b` came with glibc 2.38, and the locale has to be there.
+HAS_BIN = gnu(ENV, "%d", "0b11").stdout == b"3"
+HAS_U8  = gnu(U8, "\\u00e9").stdout == b"\xc3\xa9"
 
 NUMS = [
     "0", "1", "-1", "5", "-5", "+5", "42", "255", "-255", "007", "08", "010",
@@ -44,7 +53,14 @@ NUMS = [
     "-2147483649", "4294967296", " 5", "\t7", "\n9", "5 ", "5x", "abc", "", " ", "-", "+",
     "+-5", "-+5", "'A", "'AB", '"z', "'", "'\t", "12abc", "1e3", "3.5",
 ]
+if HAS_BIN:
+    NUMS += ["0b101", "0B11", "-0b1", "0b", "0b2", "0b102", "+0b0", "0b" + "1" * 63, "0b" + "1" * 64,
+             "0b1" + "0" * 64, "-0b1" + "0" * 63]
 STRS = ["", "a", "abc", "hello world", "-x", "--", "%", "a\\nb", "x\\cy", "\\101"]
+UNI = []
+if HAS_U8:
+    UNI = ["\\u00e9", "\\u0024", "\\u20ACz", "\\U0001F600", "\\U00110000", "\\UFFFFFFFF", "\\ud800", "\\U0000DFFF",
+           "\\ue000", "\\u12", "\\u", "\\U1234567", "\\u0000", "\\uFFFF", "\\u07ff"]
 
 def rand_width():
     r = rnd.random()
@@ -86,7 +102,7 @@ def rand_fmt():
         elif r < 0.9:
             parts.append(rnd.choice(["|", " ", "x", "\\n", "-"]))
         else:
-            parts.append(rnd.choice(["\\t", "\\101", "\\x41", "\\c", "\\\\"]))
+            parts.append(rnd.choice(["\\t", "\\101", "\\x41", "\\c", "\\\\"] + UNI))
     return "".join(parts)
 
 def rand_args():
@@ -95,7 +111,7 @@ def rand_args():
         if rnd.random() < 0.8:
             out.append(rnd.choice(NUMS))
         elif rnd.random() < 0.5:
-            out.append(rnd.choice(STRS))
+            out.append(rnd.choice(STRS + UNI))
         else:
             # A width-sized number for a `*`, small or out of int range.
             out.append(rnd.choice(["3", "-4", "0", "20", "-2147483648", "2147483648"]))
@@ -104,8 +120,8 @@ def rand_args():
 bad = skipped = 0
 for _ in range(N):
     fmt, args = rand_fmt(), rand_args()
-    g = subprocess.run(["/usr/bin/printf", fmt] + args, env=ENV,
-                       capture_output=True, timeout=20)
+    uni = any("\\u" in x or "\\U" in x for x in [fmt] + args)
+    g = gnu(U8 if uni else ENV, fmt, *args)
     k = subprocess.run([KRIYA, "printf", fmt] + args, env=ENV,
                        capture_output=True, timeout=20)
     if g.stdout == k.stdout and g.returncode == k.returncode:

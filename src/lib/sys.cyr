@@ -12,10 +12,14 @@
 #     `stat(path,pathlen,buf)`, `rename(old,oldlen,new,newlen)`), Linux
 #     paths are NUL-terminated. These wrappers take a NUL-terminated
 #     path and compute the length for agnos via `strlen`.
-#   - Missing primitives: agnos has no cwd / lseek / statfs / ioctl /
-#     chmod / utimensat / lstat. The wrapper returns a negative error and
-#     the matching `K_HAVE_*` flag is 0, so a verb refuses cleanly rather
-#     than misbehaving (e.g. `df` prints "not supported on this system").
+#   - Missing primitives: agnos has no ioctl / chmod / utimensat /
+#     ownership / extended attributes. The wrapper returns a negative
+#     error and the matching `K_HAVE_*` flag is 0, so a verb refuses
+#     cleanly rather than misbehaving. ⚠ Read this list against the
+#     stdlib's agnos table at every toolchain bump: until 1.9.5 it still
+#     denied the lstat, lseek, statfs and getcwd that agnos had had for
+#     months, and `rm`, `ls` and `pwd` answered wrongly because of it.
+#   - Errors: agnos answers -1 and gives no reason. `_k_why` finds one.
 #
 # The agnos branch leans on the stdlib `SYS_*` constants + native
 # `sys_*` wrappers from `syscalls_x86_64_agnos.cyr` (pulled in by the
@@ -33,15 +37,12 @@
 
 #ifdef CYRIUS_TARGET_AGNOS
 enum KSysCap {
-    K_HAVE_TTY      = 0;   # no ioctl / termios
-    K_HAVE_CWD      = 0;   # no per-process cwd — paths must be absolute
-    K_HAVE_LSEEK    = 0;   # no lseek
-    K_HAVE_STATFS   = 0;   # no statfs
-    K_HAVE_SYMLINK  = 1;   # symlink#63 (un-gated 2026-08-11; ⚠ no lstat peer — k_lstat FOLLOWS)
-    K_HAVE_READLINK = 1;   # readlink#70 — no-follow; the ONLY no-follow primitive agnos has
+    K_HAVE_TTY      = 1;   # fd_kind#111
+    K_HAVE_STATFS   = 1;   # statfs#103
+    K_HAVE_SYMLINK  = 1;   # symlink#63
     K_HAVE_CHMOD    = 0;   # no chmod
     K_HAVE_UTIMES   = 0;   # no utimensat
-    K_HAVE_ATFAMILY = 0;   # no *at(); fs.cyr uses abspath emulation
+    K_HAVE_ATFAMILY = 0;   # no *at(); fs.cyr joins paths instead
     K_HAVE_CHOWN    = 0;   # no ownership model at all
     K_HAVE_XATTR    = 0;   # no extended attributes
 }
@@ -49,11 +50,8 @@ enum KSysCap {
 #ifndef CYRIUS_TARGET_AGNOS
 enum KSysCap {
     K_HAVE_TTY      = 1;
-    K_HAVE_CWD      = 1;
-    K_HAVE_LSEEK    = 1;
     K_HAVE_STATFS   = 1;
     K_HAVE_SYMLINK  = 1;
-    K_HAVE_READLINK = 1;
     K_HAVE_CHMOD    = 1;
     K_HAVE_UTIMES   = 1;
     K_HAVE_ATFAMILY = 1;
@@ -71,6 +69,7 @@ fn k_at_fdcwd(): i64 { return 0 - 100; }
 # =====================================================================
 
 fn k_read(fd, buf, n): i64 {
+    k_flush();                             # a read may block: nothing waits behind it (see `k_write`)
     #ifdef CYRIUS_TARGET_AGNOS
     # ⛔ -2 IS "NOT YET", NOT EOF — AND EVERY kriya APPLET DEPENDS ON THIS ONE FUNCTION GETTING IT  #skip-lint
     # RIGHT. agnos 1.56.40 makes `read()` answer -2 (WOULD_BLOCK) for an empty pipe whose write end
@@ -106,7 +105,9 @@ fn k_read(fd, buf, n): i64 {
     return r;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_read(fd, buf, n);
+    var r = sys_read(fd, buf, n);
+    while (r == (0 - 4)) { r = sys_read(fd, buf, n); }     # EINTR: ask again, for every caller
+    return r;
     #endif
 }
 
@@ -241,13 +242,23 @@ fn _k_fd_forget(fd): i64 {
     return 0;
 }
 
+#ifndef CYRIUS_TARGET_AGNOS
+# Wait until `fd` takes a write, or has an error for the write to find. 0 or more, or a negative errno.
+fn _k_wait_room(fd): i64 {
+    var p[8];
+    store32(&p, fd);
+    store32(&p + 4, 4);                                    # POLLOUT
+    return sys_ppoll(&p, 1, 0, 0, 8);
+}
+#endif
+
 # Write all `n` bytes of `buf` to `fd`. Returns `n`, or a NEGATIVE errno — ⛔ NEVER A SHORT COUNT.
-# Seven utilities wrap this in their own "write the rest" loop (`cp`, `cut`, `head`, `sort`,
-# `tail`, `tee`, `tr`) that adds a non-negative result and calls again, so a short count from a
-# write that could not progress came straight back here, failed again with 0, and looped for ever:
-# on agnos, 200 s per round (1.7.1). A write that takes NOTHING is ENOSPC on both targets, as
-# gnulib's `full_write` calls it, and the failure is recorded for the dispatcher either way.
-fn k_write(fd, buf, n): i64 {
+# Seven utilities wrapped this in a "write the rest" loop of their own that added a non-negative
+# result and called again, so a short count from a write that could not progress came straight back
+# here, failed again with 0, and looped for ever: on agnos, 200 s per round (1.7.1). A write that
+# takes NOTHING is ENOSPC on both targets, as gnulib's `full_write` calls it, and the failure is
+# recorded for the dispatcher either way.
+fn k_write_fd(fd, buf, n): i64 {
     # write is #1 on BOTH targets, but route it for one consistent layer.
     #ifdef CYRIUS_TARGET_AGNOS
     # ⛔ A SHORT WRITE IS NORMAL ON A PIPE, AND IGNORING IT SILENTLY DROPS DATA. agnos 1.56.40's
@@ -317,12 +328,16 @@ fn k_write(fd, buf, n): i64 {
         if (r > 0) { done = done + r; }
         else {
             if (r < 0) {
-                # EINTR (-4) means nothing was written and the call is restartable; anything else
-                # is real. No stall counter is needed on this arm — a blocking Linux fd either makes
-                # progress, errors, or blocks in the kernel.
-                if (r != (0 - 4)) {
-                    _k_write_note(0 - r);
-                    return r;
+                # EINTR (-4) means nothing was written and the call is restartable. EAGAIN (-11) is a
+                # pipe or a terminal that another process made non-blocking, and is full: wait for
+                # room (1.9.5; it ended the output, and part of what was offered had been written).
+                # Anything else is real. No stall counter is needed on this arm — a blocking Linux fd
+                # either makes progress, errors, or blocks in the kernel.
+                var e = r;
+                if (r == (0 - 11)) { e = _k_wait_room(fd); }
+                if (e < 0 && e != (0 - 4)) {
+                    _k_write_note(0 - e);
+                    return e;
                 }
             } else {
                 # write() answered 0 with bytes still outstanding: no progress is possible. ENOSPC,
@@ -336,6 +351,209 @@ fn k_write(fd, buf, n): i64 {
     #endif
 }
 
+# ── STANDARD OUTPUT AND STANDARD ERROR ARE BUFFERED HERE, FOR EVERY UTILITY (1.9.5) ──
+#
+# ⛔ EVERY `k_write` WAS ITS OWN SYSTEM CALL, and a line is usually several. `uniq -c` wrote each
+# padding space alone and took 40 times as long as GNU's; `ls --help` was 1,110 writes; and
+# `echo a b >> log` was four, so two of them appending to one log mixed their words inside a line.
+# An error message was seven, against architecture 001's rule 4: one write per error line.
+#
+# `k_write` on descriptor 1 collects up to K_OUT_BUF bytes, and on descriptor 2 one line. Nothing
+# waits longer than it has to:
+#   - before a read, which may block: `tail -f log | uniq` prints each line as it comes, where GNU's
+#     holds 4 KiB back;
+#   - at the end of each write that has a newline, when standard output is a terminal;
+#   - before anything goes to standard error, so messages keep their place among the output;
+#   - before a child runs, before a sleep, and at exit (`k_exit`).
+# ⛔ A NEW WAIT OR A NEW EXIT HAS TO CALL `k_flush`, or what was written is late, or lost.
+#
+# A failure shows at the flush, not at the write that caused it: every later write returns it, and
+# `main` flushes before it asks `k_write_failed`. A caller that needs the answer for its own bytes
+# uses `k_write_fd`, as `tee` does, or flushes (`sort`, whose status for it is 2).
+enum KOutBuf {
+    K_OUT_BUF = 65536;
+    K_ERR_BUF = 8192;
+}
+var _ko_buf  = 0;
+var _ko_n    = 0;
+var _ko_fd   = 1;          # where it goes: see `k_out_to`
+var _ko_tty  = 2;          # 1 a terminal, 0 not one, 2 not asked yet
+var _ko_bad  = 0;          # the negative errno that ended standard output, or 0
+var _ke_buf  = 0;
+var _ke_n    = 0;
+
+fn _k_out_flush(): i64 {
+    if (_ko_n > 0) {
+        var n = _ko_n;
+        _ko_n = 0;
+        if (_ko_bad == 0) {
+            var r = k_write_fd(_ko_fd, _ko_buf, n);
+            if (r < 0) { _ko_bad = r; }
+        }
+    }
+    return _ko_bad;
+}
+
+fn _k_err_flush(): i64 {
+    if (_ke_n > 0) {
+        var n = _ke_n;
+        _ke_n = 0;
+        k_write_fd(2, _ke_buf, n);
+    }
+    return 0;
+}
+
+# Write out everything held back. 0, or the negative errno that ended standard output.
+fn k_flush(): i64 {
+    if (_ko_n + _ke_n == 0) { return _ko_bad; }
+    _k_out_flush();
+    _k_err_flush();
+    return _ko_bad;
+}
+
+# From now on what is written to standard output goes to `fd`: `sort -o FILE` and `uniq IN OUT` are the
+# same utility with another output, and get its buffer (1.9.5). The caller ends with `k_flush` and
+# `k_close`, whose answers are the file's.
+fn k_out_to(fd): i64 {
+    _k_out_flush();
+    if (_ko_buf == 0) { _ko_buf = alloc(K_OUT_BUF); }
+    _ko_fd = fd;
+    _ko_tty = 2;
+    return 0;
+}
+
+# 1 once standard output is lost, which is when a utility with more to read or to count stops.
+# ⛔ NOT `k_write_failed` FOR THAT: a message that a closed or full standard error refused counts there,
+# and `grep hit missing file 2>&-` stopped after the first line it found (1.9.5).
+fn k_out_failed(): i64 {
+    if (_ko_bad != 0) { return 1; }
+    return 0;
+}
+
+fn _k_out(buf, n): i64 {
+    if (_ko_bad != 0) { return _ko_bad; }
+    if (_ko_tty == 2) { _ko_tty = k_isatty(_ko_fd); }
+    if (_ko_buf == 0) {
+        _ko_buf = alloc(K_OUT_BUF);
+        if (_ko_buf == 0) {
+            var d = k_write_fd(_ko_fd, buf, n);
+            if (d < 0) { _ko_bad = d; }
+            return d;
+        }
+    }
+    if (n >= K_OUT_BUF - _ko_n) {                          # a whole buffer is written from where it is
+        if (_k_out_flush() < 0) { return _ko_bad; }
+        if (n >= K_OUT_BUF) {
+            var r = k_write_fd(_ko_fd, buf, n);
+            if (r < 0) { _ko_bad = r; }
+            return r;
+        }
+    }
+    memcpy(_ko_buf + _ko_n, buf, n);
+    _ko_n = _ko_n + n;
+    if (_ko_tty == 1) {
+        var i = n - 1;
+        while (i >= 0) {
+            if (load8(buf + i) == 10) {
+                if (_k_out_flush() < 0) { return _ko_bad; }
+                i = 0;
+            }
+            i = i - 1;
+        }
+    }
+    return n;
+}
+
+fn _k_err(buf, n): i64 {
+    if (_ko_n > 0) { _k_out_flush(); }
+    if (_ke_buf == 0) { _ke_buf = alloc(K_ERR_BUF); }
+    if (_ke_buf == 0) { return k_write_fd(2, buf, n); }
+    if (n > K_ERR_BUF - _ke_n) { _k_err_flush(); }
+    if (n > K_ERR_BUF) { return k_write_fd(2, buf, n); }
+    memcpy(_ke_buf + _ke_n, buf, n);
+    _ke_n = _ke_n + n;
+    if (load8(buf + n - 1) == 10) { _k_err_flush(); }
+    return n;
+}
+
+fn k_write(fd, buf, n): i64 {
+    if (n <= 0) { return 0; }
+    if (fd == 1) { return _k_out(buf, n); }
+    if (fd == 2) { return _k_err(buf, n); }
+    return k_write_fd(fd, buf, n);
+}
+
+# ⛔ A NEW DESCRIPTOR IS NEVER 0, 1 OR 2 (1.9.5). Started with standard output closed, kriya's first
+# `open` was given descriptor 1, and what was meant for standard output went into that file: `tee o >&-`
+# wrote its input to `o` twice, and with descriptor 2 closed an error message landed in the user's
+# data. So one that comes out below 3 is moved up, as gnulib's `open_safer` does, close-on-exec or not
+# as it was. Every open and pipe goes through here.
+# ⚠ The closed ones stay closed. Filling them from /dev/null, gnulib's `stdopen`, keeps new ones out as
+# well, but then /dev/stdin names an empty file: `cp -f /dev/stdin f <&-` emptied f at exit 0.
+fn k_fd_high(fd): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (fd >= 0 && fd < 3) {
+        var how: i64 = 0;                                  # F_DUPFD
+        if ((sys_fcntl(fd, 1, 0) & 1) != 0) { how = 1030; }    # F_GETFD, FD_CLOEXEC; F_DUPFD_CLOEXEC
+        var up = sys_fcntl(fd, how, 3);
+        sys_close(fd);
+        return up;
+    }
+    #endif
+    return fd;
+}
+
+# ...and an open: a file that only this one made goes again when there is no descriptor above 2 for it, or the
+# caller's second try, once it has closed something, would find it there.
+fn k_opened(fd, dirfd, path, flags): i64 {
+    var up = k_fd_high(fd);
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (up < 0 && fd >= 0 && (flags & 192) == 192) { sys_unlinkat(dirfd, path, 0); }       # O_CREAT | O_EXCL
+    #endif
+    return up;
+}
+
+# Close standard output, its buffer already written, and record a failure as a lost write.
+# ⛔ A network or quota filesystem may take every `write` and report ENOSPC or EIO only here (1.9.5);
+# kriya never looked, so `sort big > f` could leave half a file at exit 0.
+# ⚠ Not on agnos, where descriptor 1 is the console or a pipe the kernel closes at exit.
+fn k_close_stdout(): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var r = sys_close(1);
+    if (r < 0) {
+        if (r != 0 - 9) { _k_write_note(0 - r); }          # EBADF: nothing was open
+    }
+    #endif
+    return 0;
+}
+
+# 1 when nobody is left to read the pipe or socket `out`. With `fd_in` a descriptor this WAITS until there is
+# something to read on it, or its end, which is a 0, or until the reader of `out` has gone; with -1 it
+# only looks. ⚠ Always 0 on agnos, which cannot ask.
+fn k_reader_gone(fd_in, out): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var p[16];
+    var none[16];
+    memset(&none, 0, 16);
+    var limit = &none;
+    if (fd_in >= 0) { limit = 0; }                         # no timeout: wait
+    var r = 0 - 4;
+    while (r == (0 - 4)) {                                 # EINTR
+        store32(&p, fd_in);
+        store32(&p + 4, 1);                                # POLLIN
+        store32(&p + 8, out);
+        store32(&p + 12, 128);                             # POLLRDBAND: nothing but the errors
+        r = sys_ppoll(&p, 2, limit, 0, 8);
+    }
+    if (r > 0) {
+        if (load16(&p + 6) == 0) {
+            if ((load16(&p + 14) & 56) != 0) { return 1; } # POLLERR | POLLHUP | POLLNVAL
+        }
+    }
+    #endif
+    return 0;
+}
+
 # `count` copies of the byte `ch` on `fd`, a buffer at a time. Returns `count`, or
 # the negative errno of a failed write — `k_write` never returns a short count.
 #
@@ -344,22 +562,18 @@ fn k_write(fd, buf, n): i64 {
 # and a width near 2^63 never finished at all (1.6.17).
 # ⚠ It stops at the first failed write: a two-gigabyte field on a closed pipe
 # must not turn into half a million failing system calls.
-var _k_fill_buf = 0;
-var _k_fill_ch  = 256;     # the byte the buffer holds; 256 = none yet
-
+# ⚠ The buffer is filled only as far as it is needed, and is on the stack: `nl` pads its report of a line
+# that did not fit in memory (1.9.5).
 fn k_write_fill(fd, ch, count): i64 {
     if (count <= 0) { return 0; }
-    if (_k_fill_buf == 0) { _k_fill_buf = alloc(4096); }
-    if (_k_fill_ch != ch) {
-        var k: i64 = 0;
-        while (k < 4096) { store8(_k_fill_buf + k, ch); k = k + 1; }
-        _k_fill_ch = ch;
-    }
+    var buf[4096];
     var left = count;
+    var chunk: i64 = 4096;
+    if (left < chunk) { chunk = left; }
+    memset(&buf, ch, chunk);
     while (left > 0) {
-        var chunk = left;
-        if (chunk > 4096) { chunk = 4096; }
-        var r = k_write(fd, _k_fill_buf, chunk);
+        if (left < chunk) { chunk = left; }
+        var r = k_write(fd, &buf, chunk);
         if (r < 0) { return r; }
         left = left - chunk;
     }
@@ -376,24 +590,45 @@ fn k_close(fd): i64 {
     #endif
 }
 
-# open(NUL-terminated path, flags, mode) -> fd / <0. On agnos `mode` is
-# dropped (no mode bits) and the length is computed from the path.
+# open(NUL-terminated path, flags, mode) -> fd / <0.
+#
+# ⛔ ON AGNOS THIS DROPPED O_APPEND, O_EXCL AND O_NOFOLLOW UNTIL 1.9.5, calling them flags agnos did
+# not have. It has had all three since 1.56.56 and 1.58.0, and the stdlib's `file_open` maps them,
+# the create mode included. Without the first, `tee -a log` wrote over the start of the log.
 fn k_open(path, flags, mode): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # Translate Linux open-flag bits to agnos AO_* bits (agnos open#7 = name,
-    # namelen, flags). Access mode (low 2 bits RDONLY=0/WRONLY=1/RDWR=2) and
-    # O_TRUNC(0x200) match; O_CREAT and O_DIRECTORY differ; O_APPEND/O_NOFOLLOW/
-    # O_CLOEXEC have no agnos analogue (dropped). `mode` is unused on agnos.
-    var af = flags & 0x3;                                  # access mode (same low 2 bits)
-    if ((flags & 0x40) != 0)    { af = af | 0x100; }       # Linux O_CREAT(0x40) -> agnos AO_CREAT(0x100)
-    if ((flags & 0x200) != 0)   { af = af | 0x200; }       # O_TRUNC (0x200 on both)
-    if ((flags & 0x10000) != 0) { af = af | 0x800; }       # Linux O_DIRECTORY(0x10000) -> agnos AO_DIRECTORY(0x800)
-    var fd = syscall(SYS_OPEN, path, strlen(path), af);
-    if (fd >= 0) { _k_file_mark(fd); }                     # never a pipe: see `_k_files`
+    if (_k_end(path) != 0) {
+        var none: i64 = 0 - 2;
+        if ((flags & 64) != 0) { none = 0 - 21; }          # O_CREAT: EISDIR
+        var not = _k_not_a_file(path, none);
+        if (not != 0) { return not; }
+        flags = flags & (0 - 1 - O_NOFOLLOW);              # that is about `link`, not `link/`
+    }
+    var fd = file_open(path, flags, mode);
+    if (fd >= 0) { _k_file_mark(fd); return fd; }          # never a pipe: see `_k_files`
+    if ((flags & 192) == 192) { return _k_why(path, 0, fd); }      # O_CREAT | O_EXCL
+    if ((flags & 64) != 0) {                               # O_CREAT: the name may be missing
+        var st[144];
+        if (_k_agnos_stat(path, &st, 1) != 0) { return _k_why(path, 0, fd); }
+    }
+    var why = _k_why(path, 1, fd);
+    if (why != fd) { return why; }
+    var ost[144];
+    if (_k_agnos_stat(path, &ost, 1) != 0) { return 0 - 2; }       # a link to nothing
+    var dir: i64 = 0;
+    if ((load64(&ost + 24) & 0o170000) == 0o040000) { dir = 1; }
+    if ((flags & 65536) != 0) {                            # O_DIRECTORY
+        if (dir == 0) { return 0 - 20; }
+        return fd;
+    }
+    if (dir == 1) { return 0 - 21; }                       # EISDIR
+    fd = file_open(path, flags, mode);                     # it may have been made since: -1 is no reason
+    if (fd >= 0) { _k_file_mark(fd); }
     return fd;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_open(path, flags, mode);                    # x86 open 2; aarch64 openat(AT_FDCWD, …)
+    # x86 open 2; aarch64 openat(AT_FDCWD, …)
+    return k_opened(sys_open(path, flags, mode), 0 - 100, path, flags);
     #endif
 }
 
@@ -405,11 +640,17 @@ fn k_open(path, flags, mode): i64 {
 # the stream here so every caller sees one format. agnos records are ~11 B
 # smaller than Linux's, so we read agnos into a temp capped at half `bufsize`
 # to guarantee the expanded translation fits.
+#ifdef CYRIUS_TARGET_AGNOS
+var _k_dents = 0;                 # one buffer for every read, not one per directory
+var _k_dents_cap = 0;
+#endif
+
 fn k_getdents(fd, buf, bufsize): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     var cap = bufsize / 2;
     if (cap < 64) { cap = 64; }
-    var tmp = alloc(cap);
+    if (cap > _k_dents_cap) { _k_dents = alloc(cap); _k_dents_cap = cap; }
+    var tmp = _k_dents;
     var ar = syscall(SYS_GETDENTS, fd, tmp, cap);          # agnos #29
     if (ar <= 0) { return ar; }                            # 0 = end of dir, <0 = error
     var ti = 0;
@@ -419,7 +660,12 @@ fn k_getdents(fd, buf, bufsize): i64 {
         var areclen = load8(arec + 0) | (load8(arec + 1) << 8);   # agnos d_reclen (u16)
         if (areclen < 8) { ti = ar; }                      # malformed — stop
         else {
-            var atype    = load8(arec + 2);                # already a DT_* value
+            # agnos writes 1 file, 2 directory, 3 symlink, 0 other: not the DT_* values.
+            var akind    = load8(arec + 2);
+            var atype: i64 = 0;
+            if (akind == 1) { atype = 8; }
+            if (akind == 2) { atype = 4; }
+            if (akind == 3) { atype = 10; }
             var anamelen = load8(arec + 3);
             # agnos d_ino is a u32 at +4 — assemble from bytes (no load32 in kriya).
             var aino = load8(arec + 4) | (load8(arec + 5) << 8) | (load8(arec + 6) << 16) | (load8(arec + 7) << 24);
@@ -448,7 +694,13 @@ fn k_getdents(fd, buf, bufsize): i64 {
     #ifndef CYRIUS_TARGET_AGNOS
     # ⚠ Named constant, not the bare 217 — cyrlint flags a raw getdents because
     # the number and arity differ per target, and it is right to.
-    return syscall(SYS_GETDENTS64, fd, buf, bufsize);
+    var n = syscall(SYS_GETDENTS64, fd, buf, bufsize);
+    while (n == (0 - 4)) { n = syscall(SYS_GETDENTS64, fd, buf, bufsize); }
+    # ⛔ ENOENT IS THE END, NOT AN ERROR (1.9.5): it is what Linux answers for a directory removed
+    # while it is open. POSIX has `readdir` say "no more entries", and glibc's does; `find`, `ls`
+    # and `grep -r` in a directory another process had just removed failed instead.
+    if (n == (0 - 2)) { return 0; }
+    return n;
     #endif
 }
 
@@ -473,10 +725,92 @@ fn k_getdents(fd, buf, bufsize): i64 {
 # ino@24, blocks@32, mtime@40) — translated here. Mode bits are standard Unix
 # on both, so the S_IF* masks need no change.
 #ifdef CYRIUS_TARGET_AGNOS
-fn _k_agnos_stat(path, buf): i64 {
+# How `path` ends: 0 in a name; K_END_SLASH in `/`; K_END_DOT in `.` or `..`, with a slash or without.
+# ⛔ THE KERNEL ANSWERS FOR `f` WHEN IT IS GIVEN `f/` OR `f/.`: it cleans a relative name as text, and its
+# file systems skip a slash at the end of an absolute one. POSIX has both name a directory, so `rm f/`
+# removed a file that Linux keeps, `mv s f/` replaced one, and `rmdir a/.` removed `a` (1.9.5).
+enum KEnd { K_END_SLASH = 1; K_END_DOT = 2; }
+fn _k_end(path): i64 {
+    var n = strlen(path);
+    var e = n;
+    while (e > 1 && load8(path + e - 1) == 47) { e = e - 1; }
+    var s = e;
+    while (s > 0 && load8(path + s - 1) != 47) { s = s - 1; }
+    if (load8(path + s) == 46) {
+        if (e - s == 1) { return K_END_DOT; }
+        if (e - s == 2 && load8(path + s + 1) == 46) { return K_END_DOT; }
+    }
+    if (e < n) { return K_END_SLASH; }
+    return 0;
+}
+
+# 1 when the last component of `path` is `..`.
+fn _k_dotdot(path): i64 {
+    var e = strlen(path);
+    while (e > 1 && load8(path + e - 1) == 47) { e = e - 1; }
+    if (e < 2) { return 0; }
+    if (load8(path + e - 1) != 46 || load8(path + e - 2) != 46) { return 0; }
+    return 1;
+}
+
+# 1 when `path` ends in a slash and is a symlink without it.
+fn _k_link_slash(path): i64 {
+    var n = strlen(path);
+    while (n > 1 && load8(path + n - 1) == 47) { n = n - 1; }
+    var one[8];
+    if (syscall(SYS_READLINK, path, n, &one, 1) >= 0) { return 1; }
+    return 0;
+}
+
+# Why nothing was found at `path`: ENOTDIR when the nearest name above it that is there is no directory.
+fn _k_why_stat(path): i64 {
+    var a[48];
+    var n = strlen(path);
+    while (n > 0) {
+        while (n > 0 && load8(path + n - 1) == 47) { n = n - 1; }
+        while (n > 0 && load8(path + n - 1) != 47) { n = n - 1; }
+        while (n > 1 && load8(path + n - 1) == 47) { n = n - 1; }
+        if (n > 0) {
+            if (sys_stat(path, n, &a) == 0) {
+                if ((load64(&a) & 0o170000) != 0o040000) { return 0 - 20; }
+                return 0 - 2;
+            }
+        }
+        if (n == 1) { n = 0; }
+    }
+    return 0 - 2;
+}
+
+# What a call that makes or replaces a file at `path` is to answer, when `path` can only be a directory;
+# 0 when it may go on. `none` is the answer where nothing is there, Linux's own for that call.
+fn _k_not_a_file(path, none): i64 {
+    if (_k_end(path) == 0) { return 0; }
+    var st[144];
+    var r = _k_agnos_stat(path, &st, 1);
+    if (r == 0) { return 0; }
+    if (r == (0 - 2)) { return none; }
+    return r;
+}
+
+fn _k_agnos_stat(path, buf, follow): i64 {
     var a[48];                                             # agnos packed stat
-    var r = syscall(SYS_STAT, path, strlen(path), &a);     # agnos #33 (path,pathlen,statbuf)
-    if (r != 0) { return r; }
+    var r: i64 = 0 - 1;
+    # ⛔ `link/` IS WHAT THE LINK NAMES, and lstat#102 answers for the link: `find link/ -delete` removed it
+    # in place of refusing (ADR 0010), and `du link/` counted nothing (1.9.5).
+    var end = _k_end(path);
+    if (end != 0) { follow = 1; }
+    if (follow == 0) {
+        r = sys_lstat(path, strlen(path), &a);             # agnos #102 (1.56.53)
+        if (r != 0) {
+            # -1 from FAT and exFAT, which hold no links, and from an older kernel. The record that
+            # follows is right for a name that is not a link, and `readlink`#70 says which it is.
+            var one[8];
+            if (k_readlink(path, &one, 1) >= 0) { return r; }
+        }
+    }
+    if (r != 0) { r = sys_stat(path, strlen(path), &a); }  # agnos #33
+    if (r != 0) { return _k_why_stat(path); }
+    if (end != 0 && (load64(&a) & 0o170000) != 0o040000) { return 0 - 20; }        # ENOTDIR
     var z = 0;
     while (z < 144) { store8(buf + z, 0); z = z + 1; }     # clear the Linux struct first
     store64(buf +  8, load64(&a + 24));                    # st_ino    <- agnos ino@24
@@ -486,6 +820,75 @@ fn _k_agnos_stat(path, buf): i64 {
     store64(buf + 64, load64(&a + 32));                    # st_blocks <- agnos blocks@32
     store64(buf + 88, load64(&a + 40));                    # st_mtime  <- agnos mtime@40
     return 0;
+}
+
+# ⛔ agnos ANSWERS -1 TO EVERY FAILURE, which reads as EPERM. Every branch on a reason was dead
+# there until 1.9.5: `rm -f missing`, `ln -sf new link` and `rmdir --ignore-fail-on-non-empty`
+# failed, all saying "operation not permitted". So look for the reason, once a call has failed.
+# `want` 1: the call needed a file at `path`; 0: it needed none. `r` when neither explains it.
+fn _k_why(path, want, r): i64 {
+    if (r >= 0) { return r; }
+    var st[144];
+    var there: i64 = 0;
+    var sr = _k_agnos_stat(path, &st, 0);
+    if (sr == 0) { there = 1; }
+    if (want == 1) {
+        if (there == 0) { return sr; }                     # ENOENT or ENOTDIR
+        return r;
+    }
+    if (there == 1) { return 0 - 17; }                     # EEXIST
+    var dir = path_dirname(path);
+    sr = _k_agnos_stat(dir, &st, 1);
+    if (sr != 0) { return sr; }                            # no directory to put it in
+    if (fs_is_dir(&st) == 0) { return 0 - 20; }            # ENOTDIR
+    return r;
+}
+
+# Why `rmdir` failed on `path`.
+fn _k_why_rmdir(path, r): i64 {
+    var st[144];
+    if (r >= 0) { return r; }
+    var sr = _k_agnos_stat(path, &st, 0);
+    if (sr != 0) { return sr; }
+    if ((load64(&st + 24) & 0o170000) != 0o040000) { return 0 - 20; }      # ENOTDIR
+    var fd = file_open(path, 65536, 0);
+    if (fd < 0) { return r; }
+    var buf[1024];
+    var more: i64 = 1;
+    while (more > 0) {
+        more = k_getdents(fd, &buf, 1024);
+        var off: i64 = 0;
+        while (off < more) {
+            var nm = &buf + off + 19;
+            var dots: i64 = 0;
+            if (streq(nm, ".") == 1)  { dots = 1; }
+            if (streq(nm, "..") == 1) { dots = 1; }
+            if (dots == 0) { r = 0 - 39; }                 # ENOTEMPTY
+            off = off + (load8(&buf + off + 16) | (load8(&buf + off + 17) << 8));
+        }
+    }
+    syscall(SYS_CLOSE, fd);
+    return r;
+}
+
+# Why `rename` failed. ⚠ `mv` copies when it hears EXDEV, so that is said only of two file systems
+# whose sizes differ: a rename refused for another reason must not become a copy.
+fn _k_why_rename(oldp, newp, r): i64 {
+    if (r >= 0) { return r; }
+    var st[144];
+    var wr = _k_agnos_stat(oldp, &st, 0);
+    if (wr != 0) { return wr; }
+    var a[120];
+    var b[120];
+    var dir = path_dirname(newp);
+    wr = _k_agnos_stat(dir, &st, 1);
+    if (wr != 0) { return wr; }
+    if (fs_is_dir(&st) == 0) { return 0 - 20; }            # ENOTDIR
+    if (k_statfs(oldp, &a) != 0) { return r; }
+    if (k_statfs(dir, &b) != 0) { return 0 - 2; }
+    if (statfs_bsize(&a) != statfs_bsize(&b)) { return 0 - 18; }
+    if (load64(&a + STATFS_BLOCKS) != load64(&b + STATFS_BLOCKS)) { return 0 - 18; }
+    return r;
 }
 #endif
 
@@ -525,24 +928,20 @@ fn _k_stat_norm(r, buf): i64 {
 
 fn k_stat(path, buf): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return _k_agnos_stat(path, buf);
+    return _k_agnos_stat(path, buf, 1);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return _k_stat_norm(sys_fstatat(k_at_fdcwd(), path, buf, 0), buf);
     #endif
 }
 
-# lstat — like stat but does NOT follow a final symlink. agnos has no
-# symlinks, so it is identical to k_stat there.
-# ⚠ NOT a true lstat on agnos, and since the 2026-08-11 K_HAVE_SYMLINK un-gate that is no longer
-# harmless. agnos has no lstat peer at all, so this routes to path-based sys_stat#33 — which
-# FOLLOWS the final symlink. Callers that exist specifically to tell a symlink-to-directory apart
-# from a directory (_ln_is_real_dir) therefore get the wrong answer on agnos for that one shape.
-# The plain `ln -s a b` path does not touch it. agnos roadmap carries `lstat` as unslotted-pending-
-# a-consumer; this is that consumer. Until it lands, readlink#70 is the only no-follow primitive.
+# lstat — like stat but does NOT follow a final symlink.
+# ⛔ ON AGNOS IT FOLLOWED ONE UNTIL 1.9.5, from when agnos had no `lstat`. It has had #102 since
+# 1.56.53, added because `rm` could not remove a link. Every no-follow walk took a link to a
+# directory for the directory: `find tree -delete` went through it and emptied its target.
 fn k_lstat(path, buf): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return _k_agnos_stat(path, buf);                       # ⚠ FOLLOWS symlinks — see above
+    return _k_agnos_stat(path, buf, 0);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return _k_stat_norm(sys_fstatat(k_at_fdcwd(), path, buf, 256), buf);  # AT_SYMLINK_NOFOLLOW=256
@@ -551,7 +950,19 @@ fn k_lstat(path, buf): i64 {
 
 fn k_mkdir(path, mode): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_MKDIR, path, strlen(path));         # agnos #9 (path,pathlen) — no mode
+    # agnos #9 (path, pathlen) — no mode. ⚠ ext2 answers 0 for a directory that is already there.
+    var st[144];
+    var had = _k_agnos_stat(path, &st, 0);
+    if (had == 0) { return 0 - 17; }
+    if (had == (0 - 20)) {
+        var n = strlen(path);
+        while (n > 1 && load8(path + n - 1) == 47) { n = n - 1; }
+        var a[48];
+        if (sys_stat(path, n, &a) == 0) { return 0 - 17; }         # `f/`, and `f` is there
+        return had;
+    }
+    if (_k_end(path) == K_END_DOT) { return 0 - 2; }       # `new/.`: there is no `new`
+    return _k_why(path, 0, syscall(SYS_MKDIR, path, strlen(path)));
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_mkdir(path, mode);                          # x86 mkdir 83; aarch64 mkdirat
@@ -560,7 +971,16 @@ fn k_mkdir(path, mode): i64 {
 
 fn k_rmdir(path): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_RMDIR, path, strlen(path));         # agnos #10
+    var end = _k_end(path);
+    if (end == K_END_DOT) {
+        var dst[144];
+        var dr = _k_agnos_stat(path, &dst, 1);
+        if (dr != 0) { return dr; }
+        if (_k_dotdot(path) == 1) { return 0 - 39; }       # ENOTEMPTY
+        return 0 - 22;                                     # EINVAL
+    }
+    if (end == K_END_SLASH) { if (_k_link_slash(path) == 1) { return 0 - 20; } }
+    return _k_why_rmdir(path, syscall(SYS_RMDIR, path, strlen(path)));     # agnos #10
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_rmdir(path);                                # x86 rmdir 84; aarch64 unlinkat(AT_REMOVEDIR)
@@ -569,7 +989,14 @@ fn k_rmdir(path): i64 {
 
 fn k_unlink(path): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_UNLINK, path, strlen(path));        # agnos #30
+    if (_k_end(path) != 0) {
+        var st[144];
+        var r = _k_agnos_stat(path, &st, 1);
+        if (r != 0) { return r; }
+        if (_k_link_slash(path) == 1) { return 0 - 20; }
+        return 0 - 21;                                     # EISDIR
+    }
+    return _k_why(path, 1, syscall(SYS_UNLINK, path, strlen(path)));       # agnos #30
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_unlink(path);                               # x86 unlink 87; aarch64 unlinkat
@@ -578,7 +1005,23 @@ fn k_unlink(path): i64 {
 
 fn k_rename(oldp, newp): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_RENAME, oldp, strlen(oldp), newp, strlen(newp));  # agnos #31 (a4=r10)
+    var oe = _k_end(oldp);
+    var ne = _k_end(newp);
+    if (oe == K_END_DOT || ne == K_END_DOT) { return 0 - 16; }     # EBUSY
+    var st[144];
+    if (oe == K_END_SLASH) {
+        var or = _k_agnos_stat(oldp, &st, 1);
+        if (or != 0) { return or; }
+        if (_k_link_slash(oldp) == 1) { return 0 - 20; }
+    }
+    if (ne == K_END_SLASH) {
+        var not: i64 = 0;                                  # `new/` for a directory, when nothing is there
+        if (_k_agnos_stat(oldp, &st, 0) == 0) { if (fs_is_dir(&st) == 0) { not = 0 - 20; } }
+        not = _k_not_a_file(newp, not);
+        if (not != 0) { return not; }
+    }
+    # agnos #31 (a4 = r10)
+    return _k_why_rename(oldp, newp, syscall(SYS_RENAME, oldp, strlen(oldp), newp, strlen(newp)));
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_rename(oldp, newp);                         # x86 rename 82; aarch64 renameat
@@ -587,7 +1030,12 @@ fn k_rename(oldp, newp): i64 {
 
 fn k_link(target, linkpath): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_LINK, target, strlen(target), linkpath, strlen(linkpath));  # agnos #32 (a4)
+    var not = _k_not_a_file(target, 0 - 2);
+    if (not == 0) { not = _k_not_a_file(linkpath, 0 - 2); }
+    if (not != 0) { return not; }
+    var r = syscall(SYS_LINK, target, strlen(target), linkpath, strlen(linkpath));     # agnos #32 (a4)
+    if (r < 0) { var tw = _k_why(target, 1, r); if (tw != r) { return tw; } }
+    return _k_why(linkpath, 0, r);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_link(target, linkpath);                     # stdlib link: 86 is timerfd_settime on aarch64
@@ -595,27 +1043,31 @@ fn k_link(target, linkpath): i64 {
 }
 
 # =====================================================================
-# Primitives absent on agnos. Linux: native syscall. agnos: refuse with
-# a negative error (callers gate on K_HAVE_*). ENOSYS=-38 by convention.
+# Primitives agnos lacks, or answers differently. Where it has none it
+# refuses with -ENOSYS (-38), and callers gate on K_HAVE_*.
 # =====================================================================
 
+# ⚠ agnos has had lseek#58 since 1.46.x (1.9.5: this said it had none). It answers a bare -1, which is a
+# descriptor that cannot seek.
 fn k_lseek(fd, off, whence): i64 {
+    var r = sys_lseek(fd, off, whence);                    # stdlib lseek: 8 is getxattr on aarch64
     #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - 38;                                         # no lseek on agnos (ENOSYS)
+    if (r < 0) { return 0 - 29; }                          # ESPIPE
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_lseek(fd, off, whence);                     # stdlib lseek: 8 is getxattr on aarch64
-    #endif
+    return r;
 }
 
-# isatty(fd) -> 1 if a terminal, else 0. Linux probes via ioctl(TCGETS);
-# agnos has no ioctl/termios so nothing is ever a tty.
+# isatty(fd) -> 1 if a terminal, else 0. Linux probes via ioctl(TCGETS); agnos says what a
+# descriptor is: its console, or the end of a channel, which is what a terminal window gives a child.
 # ⛔ `TCGETS` writes a whole `struct termios`: 36 bytes on x86_64 and aarch64 alike (four u32
 # flags, `c_line`, 19 `c_cc`), and a function-local `var X[N]` is N BYTES (M15a). Until 1.7.4 this
 # was `var tio[16]`, so every probe of a real terminal overran the frame by 20 bytes: silently on
 # x86_64, SIGSEGV/SIGBUS on aarch64, where `cp -i`, `mv -i` and `ls` on a terminal all died.
 fn k_isatty(fd): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    var kind = sys_fd_kind(fd);
+    if (kind == FDK_CONSOLE) { return 1; }
+    if (kind == FDK_CHAN)    { return 1; }
     return 0;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
@@ -626,29 +1078,58 @@ fn k_isatty(fd): i64 {
     #endif
 }
 
-# getcwd(buf, sz) -> length-incl-NUL / <0. agnos has no cwd; the working
-# directory is always root, so report "/".
+# getcwd(buf, sz) -> length-incl-NUL / <0.
 fn k_getcwd(buf, sz): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    if (sz < 2) { return 0 - 36; }                         # ENAMETOOLONG
-    store8(buf, 47);                                       # '/'
+    # ⛔ Until 1.9.5 the answer was always `/`. The kernel has had a working directory since
+    # 1.57.18 and resolves names against it, so `ls` listed the root and `ls .` the right one.
+    var r = sys_getcwd(buf, sz);
+    if (r >= 0) { return r + 1; }                          # agnos does not count the NUL
+    if (r != (0 - 38)) { return 0 - 36; }                  # too long for `buf`
+    if (sz < 2) { return 0 - 36; }
+    store8(buf, 47);                                       # an older kernel: always the root
     store8(buf + 1, 0);
-    return 2;                                              # length incl. NUL, matching Linux getcwd
+    return 2;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     # The stdlib wrapped no getcwd until cyrius 6.7.22 (roadmap 1.9.8), but both Linux tables
     # name it: 79 on x86-64, 17 on aarch64 (measured under qemu-aarch64 -strace to reach getcwd).
-    return syscall(SYS_GETCWD, buf, sz);
+    # ⛔ The kernel answers `(unreachable)/dir` for a directory outside the root it can name — a
+    # lazily unmounted file system, a container's edge. That is not a path, and resolving `..` over
+    # it made `(/etc/passwd`. glibc answers ENOENT (CVE-2018-1000001), and so does this (1.9.5).
+    var r = syscall(SYS_GETCWD, buf, sz);
+    if (r > 0) {
+        if (load8(buf) != 47) { return 0 - 2; }
+    }
+    return r;
     #endif
 }
 
+# The record is the target's own: read it through the stdlib's `STATFS_*` names, `statfs_bsize` and
+# `statfs_frsize`, never at a Linux offset. ⛔ This gave agnos's 32 bytes Linux's layout while `df`
+# read them by name.
 fn k_statfs(path, buf): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - 38;                                         # no statfs on agnos
+    var not = _k_not_a_file(path, 0 - 2);
+    if (not != 0) { return not; }
+    if (sys_statfs(path, strlen(path), buf) != 0) { return 0 - 2; }
+    return 0;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_statfs(path, buf);                          # x86 137; aarch64 43 (ESYSXLAT 137 → 43)
     #endif
+}
+
+# Physical memory in bytes, or 64 MiB, gnulib's guess, when the kernel does not say (1.9.5).
+fn k_physmem(): i64 {
+    var b[120];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (syscall(SYS_SYSINFO, &b, 40) == 0) { return load64(&b + 8); }          # agnos #35
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (syscall(SYS_SYSINFO, &b) == 0) { return load64(&b + 32) * load32(&b + 104); }   # totalram, mem_unit
+    #endif
+    return 67108864;
 }
 
 # ⛔ The two arms below MUST stay symbolic on the agnos side. agnos reuses the Linux numbers for
@@ -656,10 +1137,13 @@ fn k_statfs(path, buf): i64 {
 # flag" un-gate that left `syscall(88, …)` reachable would have `ln -s` painting a rectangle. The
 # named SYS_SYMLINK / SYS_READLINK resolve to 63 / 70 on agnos and to the right numbers on Linux.
 # ⚠ agnos also takes explicit LENGTHS (4-arg, a4 in r10) where Linux takes NUL-terminated pointers,
-# and it answers 0/-1 rather than a negative errno — see the note on _ln_report's caller.
+# and it answers 0/-1 rather than a negative errno: `_k_why` finds the likely one.
 fn k_symlink(target, linkpath): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_SYMLINK, target, strlen(target), linkpath, strlen(linkpath));  # agnos #63 (a4)
+    var not = _k_not_a_file(linkpath, 0 - 2);
+    if (not != 0) { return not; }
+    # agnos #63 (a4)
+    return _k_why(linkpath, 0, syscall(SYS_SYMLINK, target, strlen(target), linkpath, strlen(linkpath)));
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_symlink(target, linkpath);                  # x86 symlink 88; aarch64 symlinkat
@@ -668,11 +1152,20 @@ fn k_symlink(target, linkpath): i64 {
 
 # agnos readlink#70 is the NO-FOLLOW introspection peer of symlink#63: it resolves the final path
 # component WITHOUT following it and returns the target byte count (NOT NUL-terminated) or -1.
-# ⚠ It is the ONLY no-follow primitive on agnos — there is no lstat, and path-based sys_stat#33
-# follows. So anything that must SEE a link rather than its target has to come through here.
 fn k_readlink(path, buf, bufsize): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return syscall(SYS_READLINK, path, strlen(path), buf, bufsize);   # agnos #70 (a4)
+    if (_k_end(path) != 0) {                               # what the link names, which is no link
+        var st[144];
+        var not = _k_agnos_stat(path, &st, 1);
+        if (not != 0) { return not; }
+        return 0 - 22;
+    }
+    var r = syscall(SYS_READLINK, path, strlen(path), buf, bufsize);       # agnos #70 (a4)
+    if (r >= 0) { return r; }
+    var a[48];
+    if (sys_lstat(path, strlen(path), &a) == 0) { return 0 - 22; }         # EINVAL: not a link
+    if (sys_stat(path, strlen(path), &a) == 0)  { return 0 - 22; }
+    return _k_why_stat(path);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_readlink(path, buf, bufsize);               # x86 readlink 89; aarch64 readlinkat
@@ -693,11 +1186,8 @@ fn k_access(path, mode): i64 {
     # local sits exactly 48 bytes away and the write walks straight through it into the return
     # address (SIGSEGV). Every other stat buffer in kriya is already `[144]`; this was the one
     # outlier, and the `# agnos 48-byte stat` comment is what made it look deliberate.
-    # ⚠ agnos-arm only, and reachable from all four PATH-probing utilities — `which`, `env`,
-    # `xargs` and `find -exec` all resolve a command through `k_access(candidate, 1)`.
     var st[144];                                           # canonical Linux stat layout (both targets)
-    if (k_stat(path, &st) == 0) { return 0; }
-    return 0 - 2;                                          # ENOENT
+    return k_stat(path, &st);                              # ENOENT, or ENOTDIR for `f/`
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_access(path, mode);                         # stdlib access: 21 is epoll_ctl on aarch64
@@ -781,6 +1271,22 @@ fn k_fchmod(fd, mode): i64 {
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return sys_fchmod(fd, mode);                           # stdlib fchmod: 91 is capset on aarch64
+    #endif
+}
+
+# umask(2): sets the mask and answers the old one, so reading it is two calls. No stdlib wrapper
+# has it: 95 on x86-64, and 95 on aarch64 is waitid, where umask is 166.
+fn k_umask(mask): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;                                              # no mode bits on agnos
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_ARCH_AARCH64
+    return syscall(166, mask);
+    #endif
+    #ifndef CYRIUS_ARCH_AARCH64
+    return syscall(95, mask);
+    #endif
     #endif
 }
 

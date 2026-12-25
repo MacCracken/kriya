@@ -1,0 +1,521 @@
+# strftime.cyr — GNU's date formatter, for `date`, `ls -l` and `stat` (1.9.5).
+#
+# ⭐ PORTED FROM GNULIB'S `lib/strftime.c` (`__strftime_internal`) AS COREUTILS 9.12 BUILDS IT, in
+# the C locale and UTC: every conversion, the flags `_ - 0 ^ # +`, field widths, the `E` and `O`
+# modifiers and the colons of `%:z`. [ADR 0036](../../docs/adr/0036-one-formatter-is-gnus-strftime-in-utc.md).
+# `scripts/difffuzz-strftime.py` compares it with the local GNU `date`.
+#
+# ⛔ THERE WERE THREE HAND-WRITTEN RENDERERS, AND EACH WAS WRONG SOMEWHERE THE OTHERS WERE NOT.
+# `date` refused every flag and width, `ls` could not take a format at all, and `stat` kept four
+# digits of the year, so a file dated 10000-01-01 was printed as 0000-01-01.
+#
+# A directive is `%` [flags] [width] [`E`|`O`] [`:`...] CONVERSION. One that is none of GNU's is
+# written back as it stands, padded to its width.
+#
+# The time is `kdt_civil`'s record (src/lib/datetime.cyr), its nanoseconds and its epoch.
+
+enum KstfPad {
+    KSTF_DEFAULT = 0,   # no flag: zeros for a number, spaces for text
+    KSTF_SPACE   = 1,   # _
+    KSTF_ZERO    = 2,   # 0
+    KSTF_SIGN    = 3,   # +  zeros, and a `+` before a year past its usual width
+    KSTF_NONE    = 4,   # -
+    KSTF_LIBC    = 5,   # as `yr_pad` only: a year as the C library writes it, inside `%c`, `%x` and `%E`
+}
+
+enum KstfFold {
+    KSTF_ASIS  = 0,
+    KSTF_LOWER = 1,
+    KSTF_UPPER = 2,
+}
+
+enum KstfSize {
+    KSTF_CHUNK = 64,
+}
+
+# Where the bytes go: to `k_write` on `_ks_fd`, which collects them, or, with `_ks_fd` negative,
+# into the caller's `_ks_buf`. `_ks_dry` counts and writes nothing.
+var _ks_buf   = 0;
+var _ks_cap   = 0;
+var _ks_n     = 0;
+var _ks_fd    = 0;
+var _ks_dry   = 0;
+var _ks_total = 0;
+var _ks_over  = 0;      # the caller's buffer was too small
+
+fn _ks_out(s, n): i64 {
+    if (_ks_fd >= 0) { return k_write(_ks_fd, s, n); }
+    if (_ks_cap - _ks_n < n) { _ks_over = 1; return 0 - 1; }
+    memcpy(_ks_buf + _ks_n, s, n);
+    _ks_n = _ks_n + n;
+    return n;
+}
+
+fn _ks_fill(ch, n): i64 {
+    if (n <= 0) { return 0; }
+    _ks_total = _ks_total + n;
+    if (_ks_dry == 1) { return 0; }
+    # ⚠ A short run from here: `k_write_fill` fills 4 KiB each time the byte changes, and the paddings
+    # of one date take turns.
+    if (n <= KSTF_CHUNK) {
+        var b[KSTF_CHUNK];
+        memset(&b, ch, n);
+        _ks_out(&b, n);
+        return 0;
+    }
+    if (_ks_fd >= 0) { k_write_fill(_ks_fd, ch, n); return 0; }
+    if (_ks_cap - _ks_n < n) { _ks_over = 1; return 0; }
+    memset(_ks_buf + _ks_n, ch, n);
+    _ks_n = _ks_n + n;
+    return 0;
+}
+
+fn _ks_put(s, n, fold): i64 {
+    if (n <= 0) { return 0; }
+    _ks_total = _ks_total + n;
+    if (_ks_dry == 1) { return 0; }
+    if (fold == KSTF_ASIS) { _ks_out(s, n); return 0; }
+    var b[KSTF_CHUNK];
+    var k: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) {
+        var c = load8(s + i);
+        if (fold == KSTF_UPPER) { if (c >= 97) { if (c <= 122) { c = c - 32; } } }
+        elif (c >= 65) { if (c <= 90) { c = c + 32; } }
+        store8(&b + k, c);
+        k = k + 1;
+        i = i + 1;
+        if (k == KSTF_CHUNK) { _ks_out(&b, k); k = 0; }
+    }
+    if (k > 0) { _ks_out(&b, k); }
+    return 0;
+}
+
+# GNU's `width_add`: fill to `width` (nothing for a negative one, or under `-`).
+fn _ks_pad(pad, width, n): i64 {
+    if (pad == KSTF_NONE) { return 0; }
+    if (width <= n) { return 0; }
+    if (pad == KSTF_ZERO || pad == KSTF_SIGN) { return _ks_fill(48, width - n); }
+    return _ks_fill(32, width - n);
+}
+
+fn _ks_text(pad, width, s, n, fold): i64 {
+    _ks_pad(pad, width, n);
+    return _ks_put(s, n, fold);
+}
+
+# GNU's `do_number_body`: `mag` in at least `digits` digits, or `width` when one was given, with
+# its sign. Bit i of `colons` puts a `:` before the i'th digit from the right.
+fn _ks_number(pad, width, digits, neg, mag, plus, colons): i64 {
+    var b[40];
+    var k: i64 = 40;
+    var v = mag;
+    var mask = colons;
+    var more: i64 = 1;
+    while (more == 1) {
+        if ((mask & 1) != 0) { k = k - 1; store8(&b + k, 58); }
+        mask = mask >> 1;
+        k = k - 1;
+        # ⚠ A digit's size, whatever its sign: `%s` negates the epoch, and the least i64 stays
+        # negative. `date -d @-9223372036854775808` wrote bytes below `0`.
+        var dg = v % 10;
+        if (dg < 0) { dg = 0 - dg; }
+        store8(&b + k, 48 + dg);
+        v = v / 10;
+        if (v == 0) { if (mask == 0) { more = 0; } }
+    }
+    var p = pad;
+    if (p == KSTF_DEFAULT) { p = KSTF_ZERO; }
+    var w = width;
+    if (w < 0) { w = digits; }
+    var nb = 40 - k;
+    var sign: i64 = 0;
+    if (neg == 1) { sign = 45; } elif (plus == 1) { sign = 43; }
+    if (sign != 0) {
+        if (p == KSTF_SPACE) {
+            _ks_fill(32, w - 1 - nb);
+            w = 0;
+        }
+        _ks_fill(sign, 1);
+        w = w - 1;
+    }
+    return _ks_text(p, w, &b + k, nb, KSTF_ASIS);
+}
+
+# GNU's `do_yearish`: a plain directive takes the year's own padding, and `+` shows a sign when
+# the year is past its usual width or the field is wider than that.
+fn _ks_yearish(pad, yr_pad, width, digits, neg, mag): i64 {
+    var p = pad;
+    if (p == KSTF_DEFAULT) { p = yr_pad; }
+    var plus: i64 = 0;
+    if (p == KSTF_SIGN) {
+        var most: i64 = 9999;
+        if (digits == 2) { most = 99; }
+        if (mag > most) { plus = 1; }
+        if (digits < width) { plus = 1; }
+    }
+    return _ks_number(p, width, digits, neg, mag, plus, 0);
+}
+
+# GNU's `iso_week_days`: days since the Monday that starts ISO week 1, negative before it. `yday`
+# counts from 0.
+fn _ks_iso_days(yday, wday): i64 {
+    return yday - (yday - wday + 4 + 378) % 7 + 3;
+}
+
+# The ISO week-based year less the calendar year (-1, 0 or 1). Leaves the week in `_ks_iso_week`.
+var _ks_iso_week = 0;
+
+fn _ks_iso_adjust(y, yday, wday): i64 {
+    var adj: i64 = 0;
+    var days = _ks_iso_days(yday, wday);
+    if (days < 0) {
+        adj = 0 - 1;
+        days = _ks_iso_days(yday + 365 + kdt_is_leap(y - 1), wday);
+    } else {
+        var d = _ks_iso_days(yday - (365 + kdt_is_leap(y)), wday);
+        if (d >= 0) { adj = 1; days = d; }
+    }
+    _ks_iso_week = days / 7 + 1;
+    return adj;
+}
+
+fn _ks_day_name(w): i64 {
+    if (w == 0) { return "Sunday"; }
+    if (w == 1) { return "Monday"; }
+    if (w == 2) { return "Tuesday"; }
+    if (w == 3) { return "Wednesday"; }
+    if (w == 4) { return "Thursday"; }
+    if (w == 5) { return "Friday"; }
+    return "Saturday";
+}
+
+fn _ks_month_name(m): i64 {
+    if (m == 1) { return "January"; }
+    if (m == 2) { return "February"; }
+    if (m == 3) { return "March"; }
+    if (m == 4) { return "April"; }
+    if (m == 5) { return "May"; }
+    if (m == 6) { return "June"; }
+    if (m == 7) { return "July"; }
+    if (m == 8) { return "August"; }
+    if (m == 9) { return "September"; }
+    if (m == 10) { return "October"; }
+    if (m == 11) { return "November"; }
+    return "December";
+}
+
+# The format a composite conversion stands for, or 0.
+fn _ks_composite(c): i64 {
+    if (c == 84) { return "%H:%M:%S"; }                # T
+    if (c == 82) { return "%H:%M"; }                   # R
+    if (c == 68) { return "%m/%d/%y"; }                # D
+    if (c == 99) { return "%a %b %e %H:%M:%S %Y"; }    # c
+    if (c == 120) { return "%m/%d/%y"; }               # x
+    if (c == 88) { return "%H:%M:%S"; }                # X
+    if (c == 114) { return "%I:%M:%S %p"; }            # r
+    return 0;
+}
+
+# Does GNU refuse modifier `m` (`E` or `O`) on conversion `c`, and write the directive back?
+fn _ks_bad_modifier(m, c): i64 {
+    if (m == 0) { return 0; }
+    var s = "aADFbBhdegGHIjklmMNSUVwW";                # `E`
+    if (m == 79) { s = "aADFcxX"; }                    # `O`
+    var i: i64 = 0;
+    while (load8(s + i) != 0) {
+        if (load8(s + i) == c) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A composite conversion: measured first when a width was given, since the padding goes in front.
+fn _ks_sub(sub, tm, ns, epoch, pad, width, up, sub_yr, sub_width): i64 {
+    if (width > 0) {
+        if (pad != KSTF_NONE) {
+            var was_dry = _ks_dry;
+            var was_total = _ks_total;
+            _ks_dry = 1;
+            _ks_total = 0;
+            _ks_run(sub, tm, ns, epoch, up, sub_yr, sub_width);
+            var len = _ks_total;
+            _ks_dry = was_dry;
+            _ks_total = was_total;
+            _ks_pad(pad, width, len);
+        }
+    }
+    return _ks_run(sub, tm, ns, epoch, up, sub_yr, sub_width);
+}
+
+# GNU's `%N`: the first `width` digits of the nanoseconds, nine without one, with trailing zeros
+# replaced by the padding, so `%_N` of .12 is `12` and seven spaces.
+fn _ks_nanos(pad, width, ns): i64 {
+    var b[16];
+    var n = ns;
+    var w = width;
+    if (w <= 0) { w = 9; }
+    var nd: i64 = 9;
+    var more: i64 = 1;
+    while (more == 1) {
+        more = 0;
+        if (w < nd) { more = 1; }
+        elif (nd > 1) { if (n % 10 == 0) { more = 1; } }
+        if (more == 1) { nd = nd - 1; n = n / 10; }
+    }
+    var j = nd;
+    while (j > 0) {
+        j = j - 1;
+        store8(&b + j, 48 + n % 10);
+        n = n / 10;
+    }
+    _ks_put(&b, nd, KSTF_ASIS);
+    var p = pad;
+    if (p == KSTF_DEFAULT) { p = KSTF_ZERO; }
+    return _ks_pad(p, w - nd, 0);
+}
+
+# Format `fmt`. `up` upper-cases what it writes; `yr_pad` and `width0` are the year's padding and
+# the first directive's width, which `%F` hands down to its `%Y`. Returns 0, or -1 for a width
+# that does not fit an i64, with what came before it written.
+fn _ks_run(fmt, tm, ns, epoch, up, yr_pad, width0): i64 {
+    var i: i64 = 0;
+    var width = width0;
+    while (load8(fmt + i) != 0) {
+        if (load8(fmt + i) != 37) {
+            var run = i;
+            while (load8(fmt + i) != 0 && load8(fmt + i) != 37) { i = i + 1; }
+            _ks_put(fmt + run, i - run, KSTF_ASIS);
+        } else {
+            var at = i;
+            var pad: i64 = KSTF_DEFAULT;
+            var fold: i64 = KSTF_ASIS;
+            if (up == 1) { fold = KSTF_UPPER; }
+            var swap: i64 = 0;
+            i = i + 1;
+            var more: i64 = 1;
+            while (more == 1) {
+                var f = load8(fmt + i);
+                if (f == 95) { pad = KSTF_SPACE; }
+                elif (f == 45) { pad = KSTF_NONE; }
+                elif (f == 43) { pad = KSTF_SIGN; }
+                elif (f == 48) { pad = KSTF_ZERO; }
+                elif (f == 94) { fold = KSTF_UPPER; }
+                elif (f == 35) { swap = 1; }
+                else { more = 0; }
+                if (more == 1) { i = i + 1; }
+            }
+            var c = load8(fmt + i);
+            if (c >= 48 && c <= 57) {
+                width = 0;
+                while (c >= 48 && c <= 57) {
+                    var dg = c - 48;
+                    # (2^63 - 1 - dg) / 10 is the largest width another digit fits.
+                    if (width > (9223372036854775807 - dg) / 10) { return 0 - 1; }
+                    width = width * 10 + dg;
+                    i = i + 1;
+                    c = load8(fmt + i);
+                }
+            }
+            var emod: i64 = 0;
+            if (c == 69 || c == 79) { emod = c; i = i + 1; c = load8(fmt + i); }
+            var colons: i64 = 0;
+            if (c == 58) {
+                # `%:z`, `%::z` and `%:::z`; colons before anything else are text, and only the
+                # first of them belongs to the directive.
+                var z = i;
+                while (load8(fmt + z) == 58) { z = z + 1; }
+                if (load8(fmt + z) == 122) { colons = z - i; i = z; c = 122; }
+            }
+            if (_ks_conv(c, fmt, at, i, tm, ns, epoch, pad, width, emod, fold, swap, colons, yr_pad) == 0) {
+                # Not a directive: written back as it stands. A NUL or a `%` after flags or a width
+                # is not part of it, and is read again.
+                if (c == 0 || c == 37) { i = i - 1; }
+                # ⚠ GNU has already raised the case for `%#Eb` when it refuses the `E`.
+                if (swap == 1 && emod == 69) { if (c == 98 || c == 104) { fold = KSTF_UPPER; } }
+                _ks_text(pad, width, fmt + at, i - at + 1, fold);
+            }
+            i = i + 1;
+        }
+        width = 0 - 1;
+    }
+    return 0;
+}
+
+# Render conversion `c`, whose `%` is at `fmt + at` and whose own byte is at `fmt + i`. 1, or 0
+# when GNU writes the directive back instead.
+fn _ks_conv(c, fmt, at, i, tm, ns, epoch, pad, width, emod, fold, swap, colons, yr_pad): i64 {
+    if (c == 37) {
+        if (i - at != 1) { return 0; }
+        _ks_put("%", 1, KSTF_ASIS);
+        return 1;
+    }
+    if (_ks_bad_modifier(emod, c) == 1) { return 0; }
+    var y = load64(tm);
+    var mon = load64(tm + 8);
+    var hour = load64(tm + 24);
+    var wday = load64(tm + 48);
+    var yday = load64(tm + 56) - 1;
+    var up: i64 = 0;
+    if (fold == KSTF_UPPER) { up = 1; }
+
+    # Text.
+    if (c == 110) { _ks_text(pad, width, "\n", 1, KSTF_ASIS); return 1; }       # n
+    if (c == 116) { _ks_text(pad, width, "\t", 1, KSTF_ASIS); return 1; }       # t
+    var name = 0;
+    var nlen: i64 = 0;
+    if (c == 97 || c == 65) { name = _ks_day_name(wday); }                      # a A
+    elif (c == 98 || c == 104 || c == 66) { name = _ks_month_name(mon); }       # b h B
+    if (name != 0) {
+        if (swap == 1) { fold = KSTF_UPPER; }
+        nlen = 3;
+        if (c == 65 || c == 66) { nlen = strlen(name); }
+        _ks_text(pad, width, name, nlen, fold);
+        return 1;
+    }
+    if (c == 112 || c == 80) {                                                  # p P
+        if (swap == 1 || c == 80) { fold = KSTF_LOWER; }
+        name = "AM";
+        if (hour > 11) { name = "PM"; }
+        _ks_text(pad, width, name, 2, fold);
+        return 1;
+    }
+    if (c == 90) {                                                              # Z
+        if (swap == 1) { fold = KSTF_LOWER; }
+        _ks_text(pad, width, "UTC", 3, fold);
+        return 1;
+    }
+
+    # Composites.
+    if (c == 70) {                                                              # F
+        # ⚠ The year takes the flag and what the width leaves after `-MM-DD`; bare, it is `%+4Y`.
+        if (pad == KSTF_DEFAULT) {
+            if (width < 0) {
+                _ks_sub("%Y-%m-%d", tm, ns, epoch, KSTF_SIGN, 0 - 1, up, KSTF_SIGN, 4);
+                return 1;
+            }
+        }
+        var yw = width - 6;
+        if (yw < 0) { yw = 0; }
+        _ks_sub("%Y-%m-%d", tm, ns, epoch, pad, width, up, pad, yw);
+        return 1;
+    }
+    var sub = _ks_composite(c);
+    if (sub != 0) {
+        if (c == 99 || c == 120) { yr_pad = KSTF_LIBC; }                        # c x
+        _ks_sub(sub, tm, ns, epoch, pad, width, up, yr_pad, 0 - 1);
+        return 1;
+    }
+
+    # Years.
+    var neg: i64 = 0;
+    var mag = y;
+    if (y < 0) { neg = 1; mag = 0 - y; }
+    if (c == 89 || c == 121 || c == 67) {                                       # Y y C
+        var digits: i64 = 2;
+        if (c == 89) { digits = 4; }
+        elif (c == 121) { mag = mag % 100; neg = 0; }
+        else { mag = mag / 100; }
+        if (emod == 69) {
+            # ⚠ `E` hands these to the C library, whose text is then padded as text is.
+            var plain = "%Y";
+            if (c == 121) { plain = "%y"; } elif (c == 67) { plain = "%C"; }
+            _ks_sub(plain, tm, ns, epoch, pad, width, up, KSTF_LIBC, 0 - 1);
+            return 1;
+        }
+        if (yr_pad == KSTF_LIBC) {
+            # ⚠ glibc's own rules: no zeros before `%Y` or `%C`, and a year before 0 divided
+            # downwards, so year -55 is `-55`, `45` and `-1` where `date +%Y,%y,%C` says
+            # `-055`, `55` and `-0`.
+            if (c == 121) { _ks_number(KSTF_ZERO, 0 - 1, 2, 0, _kdt_mod(y, 100), 0, 0); return 1; }
+            var lv = y;
+            if (c == 67) { lv = _kdt_floordiv(y, 100); }
+            neg = 0;
+            if (lv < 0) { neg = 1; lv = 0 - lv; }
+            _ks_number(KSTF_ZERO, 0 - 1, 1, neg, lv, 0, 0);
+            return 1;
+        }
+        _ks_yearish(pad, yr_pad, width, digits, neg, mag);
+        return 1;
+    }
+    if (c == 71 || c == 103 || c == 86) {                                       # G g V
+        var adj = _ks_iso_adjust(y, yday, wday);
+        if (c == 86) { return _ks_num2(pad, width, _ks_iso_week); }
+        var iy = y + adj;
+        if (c == 71) {
+            var gneg: i64 = 0;
+            if (iy < 0) { gneg = 1; iy = 0 - iy; }
+            _ks_yearish(pad, yr_pad, width, 4, gneg, iy);
+            return 1;
+        }
+        # ⚠ GNU's arithmetic, on years counted from 1900: `%g` of ISO year -99 is `01`.
+        var yy = ((y - 1900) % 100 + adj) % 100;
+        if (yy < 0) {
+            if (iy < 0) { yy = 0 - yy; } else { yy = yy + 100; }
+        }
+        _ks_yearish(pad, yr_pad, width, 2, 0, yy);
+        return 1;
+    }
+
+    # Numbers.
+    if (c == 100) { return _ks_num2(pad, width, load64(tm + 16)); }             # d
+    if (c == 109) { return _ks_num2(pad, width, mon); }                         # m
+    if (c == 72) { return _ks_num2(pad, width, hour); }                         # H
+    if (c == 77) { return _ks_num2(pad, width, load64(tm + 32)); }              # M
+    if (c == 83) { return _ks_num2(pad, width, load64(tm + 40)); }              # S
+    if (c == 85) { return _ks_num2(pad, width, (yday - wday + 7) / 7); }        # U
+    if (c == 87) { return _ks_num2(pad, width, (yday - (wday + 6) % 7 + 7) / 7); }   # W
+    var h12 = hour % 12;
+    if (h12 == 0) { h12 = 12; }
+    if (c == 73) { return _ks_num2(pad, width, h12); }                          # I
+    if (c == 101 || c == 107 || c == 108) {                                     # e k l
+        if (pad == KSTF_DEFAULT) { pad = KSTF_SPACE; }
+        var sv = load64(tm + 16);
+        if (c == 107) { sv = hour; } elif (c == 108) { sv = h12; }
+        return _ks_num2(pad, width, sv);
+    }
+    if (c == 106) { _ks_number(pad, width, 3, 0, yday + 1, 0, 0); return 1; }   # j
+    if (c == 113) { _ks_number(pad, width, 1, 0, (mon + 2) / 3, 0, 0); return 1; }    # q
+    if (c == 117) { _ks_number(pad, width, 1, 0, (wday + 6) % 7 + 1, 0, 0); return 1; }   # u
+    if (c == 119) { _ks_number(pad, width, 1, 0, wday, 0, 0); return 1; }       # w
+    if (c == 78) { _ks_nanos(pad, width, ns); return 1; }                       # N
+    if (c == 115) {                                                             # s
+        var es: i64 = 0;
+        if (epoch < 0) { es = 1; epoch = 0 - epoch; }
+        _ks_number(pad, width, 1, es, epoch, 0, 0);
+        return 1;
+    }
+    if (c == 122) {                                                             # z :z ::z :::z
+        # UTC until local time lands (roadmap 1.9.7), so every offset is 0.
+        if (colons == 0) { _ks_number(pad, width, 5, 0, 0, 1, 0); return 1; }
+        if (colons == 1) { _ks_number(pad, width, 6, 0, 0, 1, 4); return 1; }
+        if (colons == 2) { _ks_number(pad, width, 9, 0, 0, 1, 20); return 1; }
+        if (colons == 3) { _ks_number(pad, width, 3, 0, 0, 1, 0); return 1; }
+    }
+    return 0;
+}
+
+fn _ks_num2(pad, width, v): i64 {
+    _ks_number(pad, width, 2, 0, v, 0, 0);
+    return 1;
+}
+
+# Format into `buf`: the byte count, or -1 when `cap` bytes are too few or a width does not fit.
+# No NUL is written.
+fn strf_buf(fmt, tm, ns, epoch, buf, cap): i64 {
+    _ks_buf = buf;
+    _ks_cap = cap;
+    _ks_n = 0;
+    _ks_fd = 0 - 1;
+    _ks_over = 0;
+    if (_ks_run(fmt, tm, ns, epoch, 0, KSTF_DEFAULT, 0 - 1) < 0) { return 0 - 1; }
+    if (_ks_over == 1) { return 0 - 1; }
+    return _ks_n;
+}
+
+# Format to the descriptor `fd`, through `k_write`. 0, or -1 for a width that does not fit an i64,
+# with what came before it written.
+fn strf_write(fd, fmt, tm, ns, epoch): i64 {
+    _ks_fd = fd;
+    return _ks_run(fmt, tm, ns, epoch, 0, KSTF_DEFAULT, 0 - 1);
+}

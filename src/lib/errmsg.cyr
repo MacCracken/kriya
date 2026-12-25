@@ -1,23 +1,22 @@
 # errmsg.cyr — errno → human message table for kriya utilities.
 #
 # Returns a static cstring (no alloc, no caller free) for the
-# Linux/POSIX errnos kriya cares about. Unmapped errnos fall through
-# to the caller-visible numeric form via `errmsg_for_unknown` — a
-# 14-byte rendered "errno NNN\n" — so messages stay shaped even when
-# the kernel hands us something exotic.
+# Linux/POSIX errnos kriya cares about. `report_errno` prints any other as
+# `errno NNN`, so messages stay shaped even when the kernel hands us
+# something exotic.
 #
 # Policy lives in `docs/architecture/001-errno-message-policy.md`:
 # how utilities prefix the message, how operands are included, how
 # stderr framing works. This module owns only the table.
 #
-# Coverage: POSIX errnos 1..40 (Linux numbering — these are stable
-# across libc-free callers since the kernel ABI fixes them), plus 61
-# (ENODATA) and 95 (EOPNOTSUPP), which `cp --preserve=xattr` produces
-# and nothing else does. Higher numbers land when a utility actually
-# needs them — that is the rule, and those two are what it looks like
-# in practice.
+# Coverage: POSIX errnos 1..40 (Linux numbering, fixed by the kernel's ABI) and the higher ones a
+# utility can meet: an attribute that is not there (61), a value too large (75), an operation the file
+# system has not (95), a mount whose server has gone (71, 107, 110 to 113, 116), a damaged file system
+# (117) and a disk quota (122). ⛔ Until 1.9.5 only 61 and 95 of these had a text, and a write that ran
+# into a quota ended in a bare `write error`.
 
-fn errmsg_for(errno): i64 {
+# The text for `errno`, or 0 when the table has none.
+fn _errmsg_text(errno): i64 {
     if (errno == 1)  { return "operation not permitted"; }
     if (errno == 2)  { return "no such file or directory"; }
     if (errno == 3)  { return "no such process"; }
@@ -58,26 +57,29 @@ fn errmsg_for(errno): i64 {
     if (errno == 38) { return "function not implemented"; }
     if (errno == 39) { return "directory not empty"; }
     if (errno == 40) { return "too many levels of symbolic links"; }
-    # ⚠ Above the 1..40 block, and here because a utility ACTUALLY NEEDS THEM —
-    # which is the rule this module's header states. `cp --preserve=xattr` produces
-    # exactly these two and no others: ENODATA when an attribute is not there, and
-    # EOPNOTSUPP when the filesystem has no extended-attribute support at all. Both
-    # came out as an EMPTY reason before, on the one failure worth reporting.
     if (errno == 61) { return "no data available"; }
+    if (errno == 71) { return "protocol error"; }
+    if (errno == 75) { return "value too large for defined data type"; }
     if (errno == 95) { return "operation not supported"; }
-    return "unknown error";
+    if (errno == 107) { return "transport endpoint is not connected"; }
+    if (errno == 110) { return "connection timed out"; }
+    if (errno == 111) { return "connection refused"; }
+    if (errno == 112) { return "host is down"; }
+    if (errno == 113) { return "no route to host"; }
+    if (errno == 116) { return "stale file handle"; }
+    if (errno == 117) { return "structure needs cleaning"; }
+    if (errno == 122) { return "disk quota exceeded"; }
+    return 0;
 }
 
-# 1 if `errno` is in the known table (1..40), 0 otherwise. Lets the
-# caller pick between the named message and a "errno NNN" fallback.
+fn errmsg_for(errno): i64 {
+    var m = _errmsg_text(errno);
+    if (m == 0) { return "unknown error"; }
+    return m;
+}
+
+# 1 when the table has a text for `errno`; `report_errno` prints `errno N` for the rest.
 fn errmsg_is_known(errno): i64 {
-    if (errno < 1)  { return 0; }
-    # ⚠ The two above the contiguous block are named individually rather than by
-    # widening the range: 41..60 and 62..94 are NOT in the table, and answering
-    # "known" for them would print "unknown error" where the numeric fallback is
-    # the honest answer.
-    if (errno == 61) { return 1; }
-    if (errno == 95) { return 1; }
-    if (errno > 40) { return 0; }
+    if (_errmsg_text(errno) == 0) { return 0; }
     return 1;
 }

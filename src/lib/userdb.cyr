@@ -30,8 +30,10 @@
 #   - The id field is DECIMAL. ⚠ A leading `0` does NOT make it octal —
 #     `0006004` is 6004 — and a leading `+` is accepted.
 #   - ⚠ Whitespace is NOT stripped: `  spaced ` is a name with the spaces in it.
-#   - A missing final newline is fine. A CRLF file is fine: the `\r` lands on
-#     the LAST field, which is neither the name nor the id.
+#   - A missing final newline is fine. ⚠ The `\r` of a CRLF line belongs to its
+#     LAST field: harmless after a shell or a member list, and an id followed by
+#     junk, so no entry, when the line ends at its id (`g:x:7001\r`). kriya took
+#     the `\r` off first until 1.9.5, and resolved ids nothing else does.
 #   - ⛔ On a DUPLICATE id, the FIRST entry wins the reverse lookup. Two lines
 #     with uid 5555 named `first` and `second` give `first`.
 #   - ⛔ NIS/compat lines are refused BY PREFIX, not by field count. The short
@@ -61,10 +63,6 @@ enum UserDbEnt {
 }
 
 enum UserDbLimits {
-    # ⚠ A cap, not an expectation. /etc/passwd is normally a few KiB; the cap
-    # bounds a hostile or corrupt one. Entries past it simply do not resolve,
-    # which degrades to numeric — the safe direction.
-    UDB_MAX_FILE   = 4194304;
     UDB_PW_FIELDS  = 4;
     UDB_GR_FIELDS  = 3;
     # uid_t/gid_t are 32-bit unsigned; anything wider is not an id.
@@ -79,43 +77,27 @@ var _udb_gr_ents  = 0;
 var _udb_gr_n     = 0;
 
 # Read `path` whole into a fresh buffer; returns 0 if it cannot be read.
-# ⚠ Sized from `k_stat` rather than allocating the cap, because this runs on
-# every `ls -l` and the bump allocator never gives memory back.
+# ⛔ TO ITS END (1.9.5). It was read as far as `stat` had said, 4 MiB at the most, and the line that
+# fell on that limit was parsed as if it ended there: the group `big:x:70001` became `big` with the
+# id 7000, whose files `find -group big -delete` then took.
 fn _udb_read_file(path, len_p): i64 {
     store64(len_p, 0);
-    # ⛔ `FS_STAT_BUFSZ`, not `FS_STAT_SIZE`. The latter is the OFFSET of
-    # st_size (48) and the former is the struct's length (144) — and a
-    # function-local `var X[N]` is N BYTES (roadmap M15a), so the plausible-
-    # looking `var st[FS_STAT_SIZE]` hands `k_stat` a 48-byte buffer for a
-    # 144-byte write. It segfaults, which is the good outcome; a smaller
-    # mismatch would have corrupted the frame silently.
-    var st[FS_STAT_BUFSZ];
-    var cap: i64 = 65536;
-    if (k_stat(path, &st) == 0) {
-        var sz = load64(&st + FS_STAT_SIZE);
-        if (sz > 0) { cap = sz; }
-    }
-    if (cap > UDB_MAX_FILE) { cap = UDB_MAX_FILE; }
     var fd = k_open(path, 0, 0);
     if (fd < 0) { return 0; }
-    var buf = alloc(cap + 1);
+    var b[16];                                 # an `_fs_room` buffer
+    store64(&b, 0);
+    store64(&b + 8, 0);
     var total: i64 = 0;
-    var loop: i64 = 1;
-    while (loop == 1) {
-        if (total >= cap) { loop = 0; continue; }
-        var n = k_read( fd, buf + total, cap - total);
-        if (n < 0) {
-            # EINTR retries; anything else stops with what we have.
-            if ((0 - n) != 4) { loop = 0; }
-        } elif (n == 0) {
-            loop = 0;
-        } else {
-            total = total + n;
-        }
+    var n: i64 = 1;
+    while (n > 0) {
+        if (_fs_room(&b, total, total + 16384) == 0) { n = 0 - 12; }
+        else { n = k_read(fd, load64(&b) + total, load64(&b + 8) - total); }
+        if (n > 0) { total = total + n; }
     }
     k_close( fd);
+    if (n < 0) { return 0; }
     store64(len_p, total);
-    return buf;
+    return load64(&b);
 }
 
 # Decimal id in buf[s, e). Returns the value, or (0 - 1) if it is not one.
@@ -235,11 +217,9 @@ fn _udb_line(buf, s, e, min_fields, ent): i64 {
 # count via `n_p`.
 fn _udb_load(path, min_fields, n_p): i64 {
     store64(n_p, 0);
-    var lenp = alloc(8);
-    var buf = _udb_read_file(path, lenp);
+    var len: i64 = 0;
+    var buf = _udb_read_file(path, &len);
     if (buf == 0) { return 0; }
-    var len = load64(lenp);
-    if (len == 0) { return 0; }
     # One entry per line at most, so count newlines to size the table exactly.
     var lines: i64 = 1;
     var i: i64 = 0;
@@ -256,12 +236,7 @@ fn _udb_load(path, min_fields, n_p): i64 {
         if (i == len) { term = 1; }
         elif (load8(buf + i) == 10) { term = 1; }
         if (term == 1) {
-            var e = i;
-            # Tolerate CRLF: the `\r` belongs to the last field, never the name.
-            if (e > s) {
-                if (load8(buf + e - 1) == 13) { e = e - 1; }
-            }
-            if (_udb_line(buf, s, e, min_fields, ents + n * UDB_ENT_SIZE) == 1) {
+            if (_udb_line(buf, s, i, min_fields, ents + n * UDB_ENT_SIZE) == 1) {
                 n = n + 1;
             }
             s = i + 1;
@@ -280,9 +255,7 @@ fn _udb_load(path, min_fields, n_p): i64 {
 fn _udb_pw(): i64 {
     if (_udb_pw_state == 0) {
         _udb_pw_state = 1;
-        var np = alloc(8);
-        _udb_pw_ents = _udb_load("/etc/passwd", UDB_PW_FIELDS, np);
-        _udb_pw_n = load64(np);
+        _udb_pw_ents = _udb_load("/etc/passwd", UDB_PW_FIELDS, &_udb_pw_n);
     }
     return _udb_pw_ents;
 }
@@ -290,9 +263,7 @@ fn _udb_pw(): i64 {
 fn _udb_gr(): i64 {
     if (_udb_gr_state == 0) {
         _udb_gr_state = 1;
-        var np = alloc(8);
-        _udb_gr_ents = _udb_load("/etc/group", UDB_GR_FIELDS, np);
-        _udb_gr_n = load64(np);
+        _udb_gr_ents = _udb_load("/etc/group", UDB_GR_FIELDS, &_udb_gr_n);
     }
     return _udb_gr_ents;
 }

@@ -52,9 +52,12 @@ argument itself (`_head_obs_parse`, `_tail_obs_parse`) and has the shared expand
    `tail -5 -f f`), kriya answers what the command says.
 3. **`head`'s `z` is refused.** kriya's `head` has no `-z` at all, so `head -3z` is refused as
    `head -z` is.
-4. **Oversized counts saturate**, as in GNU 9.11 (`kriya_parse_count`, `KRIYA_COUNT_MAX`). The
+4. **Oversized counts saturate**, as in GNU 9.11 (`kriya_parse_count_units`, `KRIYA_COUNT_MAX`). The
    number is well formed and only large.
 5. A refusal exits **2**, per [ADR 0008](0008-posix-exit-code-policy.md), where GNU exits 1.
+
+Only these two utilities. `uniq -N` and `uniq +N`, which GNU still takes, are refused: `-f N` and `-s N`
+are the POSIX spellings.
 
 `_POSIX2_VERSION` is not read. GNU's `tail` treats `+3` as a file name under
 `_POSIX2_VERSION=200112`; kriya always takes GNU's default reading.

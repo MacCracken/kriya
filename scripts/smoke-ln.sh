@@ -38,6 +38,10 @@ expect_eq() {
     fi
 }
 
+# The exit status of a command. ⛔ NOT `$(cmd; echo $?)`: under `set -e` that ends at a failing `cmd`,
+# before the echo, so both sides of a comparison were empty and equal whatever the statuses were.
+rc_of() { _r=0; "$@" >/dev/null 2>&1 || _r=$?; echo "$_r"; }
+
 expect_exit() {
     name=$1
     expected=$2
@@ -224,8 +228,8 @@ expect_eq "...creating a link inside it"     "other" "$(ls tt/dd)"
 rm -rf tt; mkdir -p tt/dd; echo o > tt/other
 expect_exit "-T refuses to descend"          1 "$BIN" ln -sT ../other tt/dd
 expect_eq "...leaving the directory alone"   "yes" "$([ -d tt/dd ] && echo yes || echo no)"
-expect_eq "...and matching GNU's exit"       "$(ln -sT ../other tt/dd 2>/dev/null; echo $?)" \
-                                             "$("$BIN" ln -sT ../other tt/dd 2>/dev/null; echo $?)"
+expect_eq "...and matching GNU's exit"       "$(rc_of ln -sT ../other tt/dd)" \
+                                             "$(rc_of "$BIN" ln -sT ../other tt/dd)"
 # With -f a symlink-to-directory IS replaced, which is the deploy-retarget idiom.
 rm -rf tt; mkdir -p tt/e; echo o > tt/other
 ( cd tt && ln -s e sdd && "$BIN" ln -sfT other sdd )
@@ -252,6 +256,13 @@ expect_exit "-t on a missing directory"      1 "$BIN" ln -s -t te/nodir te/f
 expect_exit "-t on a non-directory"          1 "$BIN" ln -s -t te/f te/f
 expect_eq "...with GNU's wording"            "1" \
           "$("$BIN" ln -s -t te/f te/f 2>&1 | grep -c "is not a directory")"
+# ⛔ -n SAYS THAT A SYMLINK IS NO DIRECTORY, AND -t DID NOT HEAR IT (1.9.5): the link was made in there.
+mkdir te/d; ln -s d te/l
+expect_exit "-n -t on a symlink to a directory" 1 "$BIN" ln -s -n -t te/l te/f
+expect_eq "...makes nothing in it"           "" "$(ls te/d)"
+expect_exit "...a slash after it asks for the directory" 0 "$BIN" ln -s -n -t te/l/ te/f
+expect_exit "...and so does the lack of -n"  0 "$BIN" ln -s -f -t te/l te/f
+expect_exit "-n -t on a real directory"      0 "$BIN" ln -s -f -n -t te/d te/f
 expect_exit "-t and -T together are refused" 2 "$BIN" ln -s -t te -T te/f
 expect_eq "...with GNU's wording"            "1" \
           "$("$BIN" ln -s -t te -T te/f 2>&1 | grep -c 'cannot combine --target-directory and --no-target-directory')"
@@ -266,9 +277,10 @@ expect_eq "...with GNU's wording"            "1" \
 rm -rf ta; mkdir ta; echo x > ta/f
 expect_exit "-T with one operand is refused"   2 "$BIN" ln -sT ta/f
 expect_eq "...with GNU's wording"              "1" \
-          "$("$BIN" ln -sT ta/f 2>&1 | grep -c "missing destination file operand after")"
+          "$("$BIN" ln -sT ta/f 2>&1 | grep -c "missing operand (LINK_NAME)")"
 expect_eq "...and creates nothing"             "f" "$(ls ta)"
 expect_exit "-T with three operands is refused" 2 "$BIN" ln -sT ta/f ta/f ta
+expect_eq "...by name" "kriya ln: error: extra operand 'ta'" "$("$BIN" ln -sT ta/f ta/f ta 2>&1 | head -1)"
 expect_eq "...with GNU's wording"              "1" \
           "$("$BIN" ln -sT ta/f ta/f ta 2>&1 | grep -c "extra operand")"
 
@@ -384,6 +396,135 @@ expect_eq "\$VERSION_CONTROL reaches ln"    "dst dst.~1~ src " "$(ubk_show)"
 ubk_mk; ( cd ubk && env -u SIMPLE_BACKUP_SUFFIX VERSION_CONTROL=numbered "$BIN" ln -f src dst 2>/dev/null ) || true
 expect_eq "...and makes no backup on its own" "dst src " "$(ubk_show)"
 expect_exit "a bad control is a usage error"  2 "$BIN" ln --backup=bogus src dst
+
+# --- 1.9.5: a link never takes the place of what it links to ----------------
+# `<exit status> <all it wrote>` of one command.
+said() { _rc=0; _said=$("$@" 2>&1) || _rc=$?; printf "%s %s\n" "$_rc" "$_said"; }
+
+# ⛔ `ln -sf a a` LEFT `a -> a` AND NO FILE, exit 0. So did a target that comes to the same name.
+eat() {   # eat <label> <arguments, in a directory holding a, l -> a and d/a>
+    rm -rf eat; mkdir -p eat/d; echo A > eat/a; echo D > eat/d/a; ln -s a eat/l
+    expect_exit "$1: refused" 1 sh -c "cd eat && '$BIN' ln $2"
+    expect_eq "$1: nothing is lost" "A D a" "$(cat eat/a 2>/dev/null) $(cat eat/d/a 2>/dev/null) $(readlink eat/l)"
+}
+eat "ln -sf a a"             "-sf a a"
+eat "ln -sf a (here)"        "-sf a"
+eat "ln -sf ./a a"           "-sf ./a a"
+eat "ln -sf l a, l -> a"     "-sf l a"
+eat "ln -srf d/a d/a"        "-srf d/a d/a"
+eat "ln -srf d/a d"          "-srf d/a d"
+eat "ln -sf a d/a"           "-sf a d/a"
+eat "ln -f a a"              "-f a a"
+rm -rf eat; mkdir eat; echo A > eat/a; echo B > eat/b
+expect_exit "ln -sf b a still replaces" 0 sh -c "cd eat && '$BIN' ln -sf b a"
+expect_eq "...a with a link to b" "b" "$(readlink eat/a)"
+
+# ⛔ `ln -f a b` WHERE b IS a LEFT ITS TEMPORARY LINK BEHIND, and the eleventh such run failed.
+rm -rf tw; mkdir tw; echo A > tw/a; ln tw/a tw/b
+i=0; bad=0
+while [ "$i" -lt 12 ]; do "$BIN" ln -f tw/a tw/b 2>/dev/null || bad=$((bad + 1)); i=$((i + 1)); done
+expect_eq "ln -f onto the same file, 12 times: none fails" "0" "$bad"
+expect_eq "...and nothing is left behind" "a b " "$(ls -A tw | tr '\n' ' ')"
+
+# ⛔ THE BACKUP CAME FIRST, so a link that could not be made left nothing under the name.
+rm -rf bu; mkdir -p bu/dir; echo KEEP > bu/dst
+expect_exit "ln -b missing dst"       1 "$BIN" ln -b bu/nope bu/dst
+expect_exit "ln -b directory dst"     1 "$BIN" ln -b bu/dir bu/dst
+expect_eq "...dst is where it was"    "KEEP dir dst " "$(cat bu/dst 2>/dev/null) $(ls bu | tr '\n' ' ')"
+rm -rf bu; mkdir bu; echo OLD > bu/a; echo NEW > bu/a~
+expect_exit "ln -b a~ a would back a up over a~" 1 sh -c "cd bu && '$BIN' ln -b a~ a"
+expect_eq "...and does not"           "OLD NEW" "$(cat bu/a) $(cat bu/a~)"
+expect_exit "ln -sb a a keeps the file as a~" 0 sh -c "cd bu && '$BIN' ln -sb a a"
+expect_eq "...with its contents"      "OLD" "$(cat bu/a~)"
+
+# ⛔ `ln -sbT t d` MOVED THE DIRECTORY ASIDE and put a link in its place.
+mkdir bu/d; : > bu/d/f
+expect_exit "a directory is not backed up"  1 "$BIN" ln -sbT x bu/d
+expect_eq "...and stays"              "f no" "$(ls bu/d 2>/dev/null) $([ -e bu/d~ ] && echo yes || echo no)"
+
+# ⛔ `ln -f a/f b/f d` KEPT ONE LINK OF THE TWO, exit 0.
+rm -rf jc; mkdir -p jc/a jc/b jc/d; echo A > jc/a/f; echo B > jc/b/f
+expect_exit "two targets of one name under -f" 1 "$BIN" ln -f jc/a/f jc/b/f jc/d
+expect_eq "...the first link stays"   "A" "$(cat jc/d/f)"
+expect_exit "...a numbered backup keeps both" 0 "$BIN" ln -f --backup=numbered jc/a/f jc/b/f jc/d
+expect_eq "...the last under the name" "B" "$(cat jc/d/f)"
+
+# --- 1.9.5: what it says, and which options it takes --------------------------
+expect_eq "a missing target is the one it names" "1 kriya ln: nope: no such file or directory" "$(said "$BIN" ln nope new)"
+esc=$(printf 'e\033[2Jx')
+expect_eq "-v quotes the names" "0 kriya ln: 'e'\$'\\033''[2Jx' -> 'x'" "$(said "$BIN" ln -sv x "$esc")"
+: > lp; ln -s lp lpl
+"$BIN" ln -P -L lpl lp1 || true
+"$BIN" ln -L -P lpl lp2 || true
+expect_eq "the last of -L and -P wins" "file link" \
+    "$([ -L lp1 ] && echo link || echo file) $([ -L lp2 ] && echo link || echo file)"
+# ⛔ -t WAS READ AS "given twice" when its value was attached or held a `t`.
+mkdir tdir; : > tsrc
+expect_exit "-tDIR"                   0 "$BIN" ln -s -ttdir tsrc
+expect_eq "...links into it"          "tsrc" "$(readlink tdir/tsrc || true)"
+expect_exit "-sfttdir in one word"    0 "$BIN" ln -sfttdir tsrc
+expect_exit "a t inside -S's value"   0 "$BIN" ln -sf -S.txt -t tdir tsrc
+expect_exit "...and two -t are two"   2 "$BIN" ln -sf -t tdir -ttdir tsrc
+if [ "$(id -u)" != 0 ]; then
+    mkdir -p shut/d; chmod 000 shut
+    expect_eq "a directory it cannot look at is no usage error" "1 kriya ln: shut/d: permission denied" \
+        "$(said "$BIN" ln -s a b shut/d)"
+    chmod 755 shut
+fi
+# ⛔ -r FELL BACK ON THE TEXT IT WAS GIVEN when a path passed 4,096 bytes, and that is relative to the
+# wrong directory: `f`, for a link in s/, exit 0.
+if command -v python3 >/dev/null 2>&1; then
+    expect_eq "ln -sr in a directory past PATH_MAX" "0 ../f" "$(python3 -I - "$BIN" <<'PY'
+import os, subprocess, sys
+for i in range(24):
+    os.mkdir("d" * 200); os.chdir("d" * 200)
+open("f", "w").close(); os.mkdir("s")
+print(subprocess.run([sys.argv[1], "ln", "-sr", "f", "s/l"]).returncode, os.readlink("s/l"))
+PY
+)"
+fi
+
+# One failure among the operands is exit 1, wherever it stands.
+mkdir -p of; echo o > of/g; echo g > g; echo n > n
+expect_exit "the first of two fails"  1 "$BIN" ln g n of
+expect_eq "...and the last is linked" "n" "$(cat of/n)"
+rm of/n
+expect_exit "...the same with -t"     1 "$BIN" ln -t of g n
+expect_eq "...and is linked"          "n" "$(cat of/n)"
+mkdir -p dd/f/x
+expect_exit "a full directory is not replaced" 1 "$BIN" ln -sfT n dd/f
+expect_eq "...and stays"              "x" "$(ls -A dd/f)"
+# ⭐ /proc is always another file system, and only the kernel can find that out: by then the backup is
+# made, so it must go back.
+if [ -f /proc/version ]; then
+    rm -rf un; mkdir un; echo KEEP > un/dst
+    expect_exit "ln -b across file systems" 1 "$BIN" ln -b /proc/version un/dst
+    expect_eq "...puts dst back"      "dst KEEP" "$(ls -A un | tr '\n' ' ')$(cat un/dst 2>/dev/null)"
+fi
+# ⛔ A DIRECTORY THAT CAN BE WRITTEN AND NOT READ takes a backup like any other. ⚠ And there too none that
+# exists is replaced: GNU 9.12 writes over the `.~1~` or the `~` that these two find.
+if [ "$(id -u)" != 0 ]; then
+    for c in -b --backup=numbered; do
+        rm -rf wo; mkdir wo; echo A > wo/a; chmod 300 wo
+        expect_exit "ln -f $c in a directory it cannot read" 0 "$BIN" ln -sf $c x wo/a
+        chmod 700 wo
+        case $c in -b) b='a~' ;; *) b='a.~1~' ;; esac
+        expect_eq "...keeps the old file"     "a $b x A" "$(ls wo | tr '\n' ' ')$(readlink wo/a) $(cat "wo/$b" 2>/dev/null)"
+    done
+    for c in -b --backup=numbered; do
+        rm -rf wo; mkdir wo; echo A > wo/a; echo 1 > 'wo/a.~1~'; echo 2 > 'wo/a.~2~'; echo S > 'wo/a~'; chmod 300 wo
+        expect_exit "...and $c with others there" 0 "$BIN" ln -sf $c x wo/a
+        chmod 700 wo
+        expect_eq "...takes the next number"  "a a.~1~ a.~2~ a.~3~ a~ 1 2 A S" \
+            "$(ls wo | tr '\n' ' ')$(cat 'wo/a.~1~' 'wo/a.~2~' 'wo/a.~3~' 'wo/a~' 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+    done
+fi
+# The backup may be another name of the same file already, and then dst does not move at all.
+rm -rf same; mkdir same; echo A > same/a; ln same/a same/b; ln same/a 'same/b~'
+expect_exit "ln -bf, all three one file" 0 "$BIN" ln -bf same/a same/b
+expect_eq "...and three names stay"   "a b b~ " "$(ls -A same | tr '\n' ' ')"
+# ⚠ Of everything above: whatever happened, no temporary name is left.
+expect_eq "no temporary name is left anywhere" "" "$(find . -name '.kriya-ln-tmp-*' 2>/dev/null)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

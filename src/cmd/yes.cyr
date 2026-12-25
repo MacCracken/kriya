@@ -1,46 +1,51 @@
-# yes — POSIX `yes(1)`: repeatedly print `y\n`, or args joined with
-# spaces and terminated with `\n`, until the write fails (broken pipe).
+# yes — print a line over and over until it cannot be written (GNU and BSD; not in POSIX, ADR 0006).
 #
-# POSIX yes takes no flags. All argv operands form the line; if there
-# are none, the line is `y`. We cap the line at 8 KiB — long enough
-# for any reasonable shell pipeline, short enough that the buffer
-# stays in L1.
+# The line is the operands joined with blanks, or `y` when there are none.
+#
+# ⛔ AN OPERAND THAT DID NOT FIT 8 KiB WAS LEFT OUT WITHOUT A WORD until 1.9.5: `yes "$long"` printed
+# nothing at all, exit 0, and a long last operand took the newline with it. The line has no limit now.
+# ⚠ `--` and options are GNU's since then too: a `--` is dropped, so `yes -- -n` prints `-n`, and
+# `yes -n`, a slip for `echo -n`, is a usage error. Both used to be printed.
+
+# One write is this much, in whole lines. Written a line at a time, `y` came at 1.3 MB/s.
+enum YesBlock { YES_BLOCK = 131072; }
 
 fn cmd_yes(start: i64): i64 {
     yes_help_declare();
-    help_if_requested(0, start);
-    var n = kriya_argv_count();
-    var buf = alloc(8192);
-    var blen: i64 = 0;
+    var spec = flags_new();
+    if (kriya_args_parse(spec, start) != 0) { return EXIT_USAGE; }
+    var n = flags_positional_count(spec);
+    var len: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) { len = len + strlen(flags_positional(spec, i)) + 1; i = i + 1; }
+    if (n == 0) { len = 2; }
+    var size = len;
+    if (len < YES_BLOCK) { size = YES_BLOCK - YES_BLOCK % len; }
+    var buf = alloc(size);
 
-    if (start >= n) {
-        store8(buf, 121);
-        store8(buf + 1, 10);
-        blen = 2;
-    }
-    var i = start;
+    # One line, then copies of it until the block is full.
+    var have: i64 = 0;
+    if (n == 0) { store8(buf, 121); have = 2; }
+    i = 0;
     while (i < n) {
-        var arg = kriya_arg(i);
+        var arg = flags_positional(spec, i);
         var alen = strlen(arg);
-        if (blen + alen + 1 < 8192) {
-            memcpy(buf + blen, arg, alen);
-            blen = blen + alen;
-            if (i + 1 < n) {
-                store8(buf + blen, 32);
-                blen = blen + 1;
-            } else {
-                store8(buf + blen, 10);
-                blen = blen + 1;
-            }
-        }
+        memcpy(buf + have, arg, alen);
+        store8(buf + have + alen, 32);
+        have = have + alen + 1;
         i = i + 1;
     }
-
-    var go: i64 = 1;
-    while (go == 1) {
-        var w = k_write( 1, buf, blen);
-        if (w <= 0) { go = 0; }
+    store8(buf + have - 1, 10);
+    while (have < size) {
+        var more = have;
+        if (more > size - have) { more = size - have; }
+        memcpy(buf + have, buf, more);
+        have = have + more;
     }
+
+    # Not through `k_write`'s buffer: there is nothing to collect. The failure is recorded all the same.
+    var w: i64 = 0;
+    while (w >= 0) { w = k_write_fd(1, buf, size); }
     return EXIT_SUCCESS;
 }
 
@@ -50,6 +55,8 @@ fn cmd_yes(start: i64): i64 {
 fn yes_help_declare(): i64 {
     help_begin("yes", "Print a string repeatedly until killed.",
       "yes [STRING...]");
+    help_exit(0, "only for --help and --version: it runs until a signal or a write error ends it");
+    help_exit(1, "a write error");
     help_positional(0, HELP_POS_UNBOUNDED, "STRING");
     help_no_options();
     help_example("yes");

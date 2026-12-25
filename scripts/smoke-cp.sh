@@ -382,7 +382,8 @@ cpf_case "-f onto a directory"              'mkdir -p dst/src'                  
 expect_eq "...the directory is still there" "dir" "$([ -d cpf_k/dst/src ] && echo dir || echo GONE)"
 # ⚠ Without `-f` kriya still refuses — its own rule (CLAUDE.md), where GNU fails
 # on the open instead. Same exit, same untouched destination.
-cpf_case "no -f: refused, destination untouched" 'printf old > dst; chmod 0400 dst'           src dst
+# ⚠ Not as root, whom the mode does not stop: GNU writes there.
+[ "$(id -u)" = 0 ] || cpf_case "no -f: refused, destination untouched" 'printf old > dst; chmod 0400 dst' src dst
 # ⛔ A RUNNING EXECUTABLE: the open fails ETXTBSY, and GNU replaces it. Needs a
 # binary that can execute from $WORK, so it is probed rather than assumed.
 cp "$(command -v sleep)" busy_probe 2>/dev/null || true
@@ -420,6 +421,19 @@ done
 # registered `--no-deref`, which GNU accepts only as an abbreviation.
 expect_exit "--no-dereference is accepted"     0 "$BIN" cp --no-dereference pl_link pl_nd
 expect_exit "--no-preserve=bogus is refused"   2 "$BIN" cp --no-preserve=bogus pl_target pl_np
+expect_eq "...by name, with those there are" \
+    "kriya cp: --no-preserve: 'bogus' is not an attribute (mode, ownership, timestamps, links, xattr, context, all)" \
+    "$("$BIN" cp --no-preserve=bogus pl_target pl_np 2>&1 || true)"
+expect_eq "--preserve=context is refused, and why" \
+    "2 kriya cp: --preserve: 'context' is not preserved by kriya (it has no SELinux support)" \
+    "$(_r=0; _o=$("$BIN" cp --preserve=context pl_target pl_np 2>&1) || _r=$?; echo "$_r $(echo "$_o" | head -1)")"
+mkdir -p fd_s fd_d/f; echo x > fd_s/f
+expect_eq "a file never replaces a directory" "1 kriya cp: fd_d/./f: is a directory" \
+    "$(_r=0; _o=$("$BIN" cp -Rf fd_s/. fd_d 2>&1) || _r=$?; echo "$_r $_o")"
+if [ "$(id -u)" = 0 ]; then
+    echo x > ow_a; chown 12:34 ow_a; "$BIN" cp --preserve=ownership ow_a ow_b
+    expect_eq "--preserve=ownership" "12:34" "$(stat -c %u:%g ow_b)"
+fi
 expect_exit "--no-preserve with no list"       2 "$BIN" cp pl_target pl_np2 --no-preserve
 
 # --- 1.6.16: -f, -i and -n as GNU's cp resolves them (ADR 0024) --------------

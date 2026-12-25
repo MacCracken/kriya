@@ -1,6 +1,6 @@
 # 0008 — POSIX exit-code policy: three-tier convention + per-utility specifics
 
-**Status**: Accepted; amended at 1.8.11 (`ls` keeps the baseline's 1 where GNU exits 2) and at 1.9.1 (`sort` exits 2 for every error)
+**Status**: Accepted; amended at 1.8.11 (`ls` keeps the baseline's 1 where GNU exits 2) at 1.9.1 (`sort` exits 2 for every error) and at 1.9.5 (three rows of the table corrected; output that is lost)
 **Date**: 2026-05-18
 
 ## Context
@@ -17,7 +17,7 @@ This three-tier convention is consistent across every utility — `kriya cp /mis
 
 - `grep`: 0 (any match), 1 (no match), 2 (error). 1-on-no-match means "no match" is *not* an error.
 - `find`: 0 (all ops succeeded), >0 (any error).
-- `xargs`: 0, 123 (any child non-zero), 124 (child exit 255), 125 (xargs killed), 126 (child cannot execute), 127 (child not found).
+- `xargs`: 0, 123 (any child non-zero), 124 (child exit 255), 125 (a child killed by a signal), 126 (child cannot execute), 127 (child not found).
 - `env`: child's exit on success, 126 (cannot execute), 127 (not found).
 - `test`/`[`: 0 (true), 1 (false), 2 (error).
 - `diff`: 0 (no diff), 1 (diff), 2 (trouble).
@@ -42,22 +42,23 @@ The M7 audit catalogs the shipped utilities as conformant for exit codes, but th
 
 | Utility | Code | Meaning |
 |---|---|---|
-| `grep` | 0 | Any match found across input. |
-|  | 1 | No match (NOT an error — pipeline tools depend on this). |
-|  | 2 | Filesystem error, regex compile failure, invalid options. `-s` suppresses 2 down to 1. |
+| `grep` | 0 | A line was selected, in any input. Under `-L` too: 0 does not mean that a name was printed (1.9.5). |
+|  | 1 | No line was selected (NOT an error — pipeline tools depend on this). |
+|  | 2 | Filesystem error, regex compile failure, invalid options. `-s` hides the message and keeps the 2. |
 | `find` | 0 | All operations succeeded. |
-|  | 1 | Any operation failed (missing operand, predicate eval error, `-exec` non-zero return). |
+|  | 1 | Any operation failed: an entry or `-newer`'s FILE could not be read, an entry could not be deleted, a command could not be run or was killed, or a command of `-exec … {} +` returned non-zero. A non-zero return under `-exec … ;` only makes the primary false. |
 |  | 2 | Usage error (unknown predicate, bad `-size` suffix, missing `-exec ;`). |
 | `xargs` | 0 | All child invocations succeeded. |
+|  | 1 | Unusable input (an unmatched quote, a line too long, a read error), or no process to run a command in, when no command had failed before it. |
 |  | 123 | Any child exited non-zero. |
 |  | 124 | Any child exited with status 255 (xargs convention for "stop processing"). |
-|  | 125 | xargs itself was killed by a signal. |
+|  | 125 | A child was killed by a signal. It wins over 124, and both over 123. |
 |  | 126 | A child command was found but could not be executed (permission, etc.). |
 |  | 127 | A child command was not found. |
 |  | 2 | xargs usage error. |
 | `env` | child's exit | Successful exec: env returns the child's exit code unchanged. |
-|  | 126 | Command found but cannot execute (EACCES, ENOEXEC). |
-|  | 127 | Command not found (ENOENT, ENOTDIR). |
+|  | 126 | Command found but cannot execute (EACCES, ENOTDIR). A file with no `#!` line is run by `/bin/sh` (1.9.5). |
+|  | 127 | Command not found (ENOENT). |
 |  | 2 | env usage error. |
 | `diff` (future) | 0 | No differences. |
 |  | 1 | Differences found. |
@@ -85,6 +86,12 @@ only output is its status, could not tell a missing file from a disorder. Every 
 GNU status is not followed: a bad `--check=WORD` or `--sort=WORD` is GNU's `argmatch` failure, exit 1,
 which for `--check` is the disorder status; kriya keeps 2, its usage error, and `smoke-sort.sh`
 asserts it ([ADR 0033](0033-sort-compares-keys-as-gnus-keycompare-in-the-c-locale.md)).
+
+**Amended at 1.9.5: output that is lost has a status.** When standard output cannot be written, or
+closing it fails, an otherwise successful run ends with `write error: <reason>` and GNU's status for
+it: 1, but 2 for `grep` and `sort`, where 1 is an answer, and 125 for `env`. `ls` keeps 1, as above.
+The same release corrected this table: `grep -s` has kept the 2 since 1.8.6, `xargs`'s 125 is about a
+child, and a command under a path that is not a directory is 126, as in GNU's `env` and `xargs`.
 
 **Multi-operand atomicity policy:** for utilities that take multiple operands (`cp foo bar dst/`, `rm a b c`, `wc a b c`), each operand is attempted independently. The invocation exits 1 if *any* operand failed; the others still get processed. Exception: `rm`'s protected-paths refusal (ADR 0004) is invocation-atomic — if any operand matches a protected path, *no* operand is touched and exit is 2.
 

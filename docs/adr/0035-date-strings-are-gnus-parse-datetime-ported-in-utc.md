@@ -57,7 +57,7 @@ For `touch`:
   source*).
 - `-d now` without `-a` or `-m` is the current time set by the kernel, as GNU arranges.
 
-Four choices differ from GNU, and `smoke-date.sh` and `smoke-touch.sh` assert each:
+Five choices differ from GNU, and `smoke-date.sh` and `smoke-touch.sh` assert each:
 
 - **The local zone is UTC** ([ADR 0007](0007-date-utc-only-at-v0-7-0.md)). A string without a zone is read
   as UTC, where GNU uses `TZ` or `/etc/localtime`. Under `TZ=UTC`, which is what every test sets,
@@ -65,10 +65,14 @@ Four choices differ from GNU, and `smoke-date.sh` and `smoke-touch.sh` assert ea
 - **A leading `TZ="ZONE"` is refused**, exit 2, with a message naming ADR 0007. GNU loads that
   zone from tzdata, which kriya does not read. It is refused rather than skipped, because skipping
   it would print a wrong time at exit 0.
+- **A minute or a second of 2^31 and more is refused** (1.9.5). GNU stores it in an `int` without a
+  check, so `10:4294967326` is 10:30 there.
 - **An invalid date exits 2**, kriya's usage error ([ADR 0008](0008-posix-exit-code-policy.md)), as
   do the conflicting `touch` sources; GNU exits 1. A valid date whose year is out of range exits 1,
   as in GNU.
 - **`DD.MM.YYYY` is read on every host.** kriya follows 9.12; GNU before 9.11 refuses those strings.
+
+`date -f FILE` (1.9.5) reads one such string a line through the same parser.
 
 `--debug` is not implemented. It is refused as an unknown option, exit 2.
 
@@ -77,7 +81,9 @@ Four choices differ from GNU, and `smoke-date.sh` and `smoke-touch.sh` assert ea
 - **Positive**
   - GNU's answer, to the nanosecond, on every string tested:
     - 106 of the 107 probe strings agree with GNU 9.12; the 107th is the `TZ=` refusal;
-    - 18,000 fuzz cases on 9.12 show 0 differences;
+    - 18,000 fuzz cases on 9.12 show 0 differences. ⚠ 1.9.5's fuzz goes through `date -f`, runs
+      100,000 in seconds, and found three overflow defects those had missed; since then 800,000
+      cases show 0;
     - on 9.4 and 9.7 the only differences are the dotted dates those releases predate.
   - `touch` gains POSIX's `-d`, and GNU's phrases with it, including `-r FILE -d '+1 day'`.
   - `date +%N` prints the real nanoseconds; it printed nine zeros. `touch -r` copies the

@@ -57,7 +57,6 @@ fn _xf_emax(fmt): i64 { if (fmt == XF_DBL) { return 1023; } return 16383; }
 
 # Set by the last `xf_parse` / `_xf_round`: 1 when the result was out of range (glibc's ERANGE).
 var _xf_erange = 0;
-var _xf_inexact = 0;
 
 fn xf_new(): i64 {
     var r = alloc(XF_RECSZ);
@@ -98,7 +97,6 @@ fn _xb_new(): i64 {
     return b;
 }
 
-fn _xb_n(b): i64 { return load64(b); }
 fn _xb_limb(b, i): i64 {
     if (i >= load64(b)) { return 0; }
     if (i < 0) { return 0; }
@@ -187,10 +185,7 @@ fn _xb_mul_pow10(b, e): i64 {
 fn _xb_bitlen(b): i64 {
     var n = load64(b);
     if (n == 0) { return 0; }
-    var top = _xb_limb(b, n - 1);
-    var l: i64 = 0;
-    while (top != 0) { top = top >> 1; l = l + 1; }
-    return (n - 1) * 32 + l;
+    return (n - 1) * 32 + _xf_ulen(_xb_limb(b, n - 1));
 }
 
 # Bit `i`, 0 beyond the value.
@@ -278,21 +273,6 @@ fn _xb_shr(b, s): i64 {
         i = i + 1;
     }
     store64(b, n - w);
-    _xb_trim(b);
-    return 0;
-}
-
-# b = b >> 1.
-fn _xb_shr1(b): i64 {
-    var n = load64(b);
-    var d = load64(b + 16);
-    var i: i64 = 0;
-    while (i < n) {
-        var v = load64(d + i * 8) >> 1;
-        if (i + 1 < n) { v = v | ((load64(d + (i + 1) * 8) & 1) << 31); }
-        store64(d + i * 8, v);
-        i = i + 1;
-    }
     _xb_trim(b);
     return 0;
 }
@@ -408,7 +388,7 @@ fn _xb_mul(dst, a, b): i64 {
 # --- rounding an exact value into a format ---------------------------------------
 #
 # Round B * 2^e_lsb (B >= 0, exact) to the nearest value of `fmt`, ties to even, into `out` with
-# sign `sign`. Sets `_xf_inexact`, and `_xf_erange` on overflow (the result is then infinite) or on
+# sign `sign`. Sets `_xf_erange` on overflow (the result is then infinite) or on
 # an inexact result that is TINY AFTER ROUNDING: below the smallest normal once rounded to the full
 # precision with no lower exponent limit, x86's rule and so glibc's there. Measured:
 # `0x1.fffffffffffffffep-16383` sets it (64 significant bits, exact at full precision, still tiny)
@@ -418,8 +398,12 @@ fn _xb_mul(dst, a, b): i64 {
 fn _xf_ulen(v): i64 {
     var l: i64 = 0;
     var x = v;
-    while (x != 0) { x = x >> 1; l = l + 1; }
-    return l;
+    var h: i64 = 32;
+    while (h > 0) {
+        if ((x >> h) != 0) { x = x >> h; l = l + h; }
+        h = h >> 1;
+    }
+    return l + x;                            # what is left is the top bit, or 0
 }
 
 # Round `B` at precision `p` bits, B's top bit counted as bit `L - 1`. Returns the kept bits and
@@ -461,7 +445,7 @@ fn _xf_round_bits(B, L, p, carry_p, inex_p): i64 {
 }
 
 fn _xf_round(B, e_lsb, sign, fmt, out): i64 {
-    _xf_inexact = 0;
+    _xf_erange = 0;
     var L = _xb_bitlen(B);
     if (L == 0) {
         xf_set(out, XF_ZERO, sign, 0, 0);
@@ -476,13 +460,12 @@ fn _xf_round(B, e_lsb, sign, fmt, out): i64 {
     var carry: i64 = 0;
     var inex: i64 = 0;
     var kept = _xf_round_bits(B, L, p, &carry, &inex);
-    _xf_inexact = inex;
     # value = kept * 2^scale, scale the weight of the lowest kept bit.
     var scale = E2 - p + 1;
     if (carry == 1) {
         # 2^p * 2^scale: one bit, at E2 + 1.
         if (p > 0) { kept = 1 << (p - 1); scale = scale + 1; }
-        else { kept = 1; scale = E2 + 1 - (p - 1) - 1 + 1; scale = emin - pmax + 1; }
+        else { kept = 1; scale = emin - pmax + 1; }
     }
     # Tiny after rounding: below 2^emin once rounded at full precision, with no exponent floor.
     var tiny: i64 = 0;
@@ -495,8 +478,7 @@ fn _xf_round(B, e_lsb, sign, fmt, out): i64 {
             if (c2 == 1) { tiny = 0; }
         }
     }
-    _xf_erange = 0;
-    if (inex == 1) { if (tiny == 1) { _xf_erange = 1; } }
+    if (inex == 1 && tiny == 1) { _xf_erange = 1; }
     if (kept == 0) {
         xf_set(out, XF_ZERO, sign, 0, 0);
         return 0;
@@ -505,7 +487,6 @@ fn _xf_round(B, e_lsb, sign, fmt, out): i64 {
     var ex = bl - 1 + scale;
     if (ex > emax) {
         _xf_erange = 1;
-        _xf_inexact = 1;
         xf_set(out, XF_INF, sign, 0, 0);
         return 0;
     }
@@ -539,11 +520,12 @@ fn _xf_isdigit(c): i64 {
     return 0;
 }
 
-fn _xf_hexval(c): i64 {
-    if (c >= 48) { if (c <= 57) { return c - 48; } }
-    if (c >= 97) { if (c <= 102) { return c - 87; } }
-    if (c >= 65) { if (c <= 70) { return c - 55; } }
-    return 0 - 1;
+# e E f F g G a A, the conversions `xf_format` takes.
+fn xf_is_conv(c): i64 {
+    var l = _xf_lower(c);
+    if (l == 97) { return 1; }
+    if (l >= 101 && l <= 103) { return 1; }
+    return 0;
 }
 
 fn _xf_isspace(c): i64 {
@@ -593,8 +575,9 @@ fn _xb_div_small(b, d): i64 {
     while (i > 0) {
         i = i - 1;
         var cur = (rem << 32) | load64(dp + i * 8);
-        store64(dp + i * 8, cur / d);
-        rem = cur % d;
+        var q = cur / d;
+        store64(dp + i * 8, q);
+        rem = cur - q * d;
     }
     _xb_trim(b);
     return rem;
@@ -678,8 +661,8 @@ fn xf_parse(s, fmt, out): i64 {
     var hex: i64 = 0;
     if (load8(s + i) == 48) {
         if (_xf_lower(load8(s + i + 1)) == 120) {
-            if (_xf_hexval(load8(s + i + 2)) >= 0) { hex = 1; }
-            if (load8(s + i + 2) == 46) { if (_xf_hexval(load8(s + i + 3)) >= 0) { hex = 1; } }
+            if (str_hexval(load8(s + i + 2)) >= 0) { hex = 1; }
+            if (load8(s + i + 2) == 46) { if (str_hexval(load8(s + i + 3)) >= 0) { hex = 1; } }
         }
     }
     if (hex == 1) {
@@ -692,7 +675,7 @@ fn xf_parse(s, fmt, out): i64 {
         var going: i64 = 1;
         while (going == 1) {
             var c2 = load8(s + j2);
-            var hv = _xf_hexval(c2);
+            var hv = str_hexval(c2);
             if (hv >= 0) {
                 if (nd < XF_MAXDIG) {
                     if (nd > 0) { _xb_mul_add(D, 16, hv); nd = nd + 1; }
@@ -831,8 +814,8 @@ fn _xd_mul_add(b, m, a): i64 {
     var i: i64 = 0;
     while (i < n) {
         var t = load64(d + i * 8) * m + carry;
-        store64(d + i * 8, t % 1000000000);
         carry = t / 1000000000;
+        store64(d + i * 8, t - carry * 1000000000);
         i = i + 1;
     }
     while (carry != 0) {
@@ -1077,20 +1060,16 @@ fn _xo_put(c): i64 {
 
 fn _xo_pre_put(c): i64 { store8(_xo_pre + _xo_pl, c); _xo_pl = _xo_pl + 1; return 0; }
 
-# The exponent suffix: `mark` then a sign and at least `mind` digits.
+# The exponent suffix: `mark` then a sign and at least `mind` digits, 1 or 2.
 fn _xo_exp(mark, e, mind): i64 {
     store8(_xo_suf, mark);
     var v = e;
     var sg: i64 = 43;
     if (v < 0) { sg = 45; v = 0 - v; }
     store8(_xo_suf + 1, sg);
-    var tmp[24];
-    var n: i64 = 0;
-    while (v > 0) { store8(&tmp + n, 48 + v % 10); v = v / 10; n = n + 1; }
-    while (n < mind) { store8(&tmp + n, 48); n = n + 1; }
-    var i: i64 = 0;
-    while (i < n) { store8(_xo_suf + 2 + i, load8(&tmp + n - 1 - i)); i = i + 1; }
-    _xo_sl = 2 + n;
+    var n: i64 = 2;
+    if (mind > 1 && v < 10) { store8(_xo_suf + 2, 48); n = 3; }
+    _xo_sl = n + str_u64_digits(v, 10, 0, _xo_suf + n);
     return 0;
 }
 
@@ -1248,13 +1227,19 @@ fn _xf_body_e(p, hash, zero_val, conv): i64 {
     return 0;
 }
 
+fn _xo_has_point(): i64 {
+    var i: i64 = 0;
+    while (i < _xo_bl) {
+        if (load8(_xo_body + i) == 46) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # Drop trailing zeros after a point, and the point when nothing follows it (%g without #).
 fn _xf_strip_zeros(): i64 {
     _xo_zr = 0;
-    var has_point: i64 = 0;
-    var i: i64 = 0;
-    while (i < _xo_bl) { if (load8(_xo_body + i) == 46) { has_point = 1; } i = i + 1; }
-    if (has_point == 0) { return 0; }
+    if (_xo_has_point() == 0) { return 0; }
     while (_xo_bl > 0) {
         var c = load8(_xo_body + _xo_bl - 1);
         if (c == 48) { _xo_bl = _xo_bl - 1; }
@@ -1334,8 +1319,9 @@ fn _xf_body_a(r, p, hash, conv): i64 {
 }
 
 # Lay out `r` under conversion `conv` (e E f F g G a A), flags, `width` (< 0 none) and `prec`
-# (< 0 none). The result is in the `_xo_` pieces; `xf_out_len`, `xf_emit_fd` and `xf_to_str` read it.
+# (< 0 none). The result is in the `_xo_` pieces; `xf_emit_fd` writes it and `xf_text` reads it back.
 fn xf_format(r, conv, flags, width, prec): i64 {
+    _xf_init();                              # `r` need not come from `xf_parse`
     _xo_reset();
     var cls = load64(r + XF_CLS);
     var neg = load64(r + XF_SIGN);
@@ -1417,69 +1403,30 @@ fn xf_format(r, conv, flags, width, prec): i64 {
     return 0;
 }
 
-fn xf_out_len(): i64 {
-    return _xo_lpad + _xo_pl + _xo_zpad + _xo_bl + _xo_zr + _xo_sl + _xo_rpad;
-}
-
-# Write `n` copies of byte `c` to `fd`, in chunks.
-fn _xo_run(fd, c, n): i64 {
-    if (n <= 0) { return 0; }
-    var chunk[512];
-    var k: i64 = 0;
-    while (k < 512) { store8(&chunk + k, c); k = k + 1; }
-    var left = n;
-    while (left > 0) {
-        var w = left;
-        if (w > 512) { w = 512; }
-        k_write( fd, &chunk, w);
-        left = left - w;
-    }
-    return 0;
-}
-
+# Write the field to `fd`. After a failed write the rest returns at once, a run of two gigabytes too.
 fn xf_emit_fd(fd): i64 {
-    _xo_run(fd, 32, _xo_lpad);
-    if (_xo_pl > 0) { k_write( fd, _xo_pre, _xo_pl); }
-    _xo_run(fd, 48, _xo_zpad);
-    if (_xo_bl > 0) { k_write( fd, _xo_body, _xo_bl); }
-    _xo_run(fd, 48, _xo_zr);
-    if (_xo_sl > 0) { k_write( fd, _xo_suf, _xo_sl); }
-    _xo_run(fd, 32, _xo_rpad);
+    k_write_fill(fd, 32, _xo_lpad);
+    k_write( fd, _xo_pre, _xo_pl);
+    k_write_fill(fd, 48, _xo_zpad);
+    k_write( fd, _xo_body, _xo_bl);
+    k_write_fill(fd, 48, _xo_zr);
+    k_write( fd, _xo_suf, _xo_sl);
+    k_write_fill(fd, 32, _xo_rpad);
     return 0;
 }
 
-fn _xo_fill(dst, c, n): i64 {
-    var i: i64 = 0;
-    while (i < n) { store8(dst + i, c); i = i + 1; }
-    return n;
-}
-
-# The whole field into `dst`, which has room for `xf_out_len()` bytes. Returns the length.
-fn xf_write_to(dst): i64 {
-    var w: i64 = 0;
-    w = w + _xo_fill(dst + w, 32, _xo_lpad);
-    memcpy(dst + w, _xo_pre, _xo_pl); w = w + _xo_pl;
-    w = w + _xo_fill(dst + w, 48, _xo_zpad);
-    memcpy(dst + w, _xo_body, _xo_bl); w = w + _xo_bl;
-    w = w + _xo_fill(dst + w, 48, _xo_zr);
-    memcpy(dst + w, _xo_suf, _xo_sl); w = w + _xo_sl;
-    w = w + _xo_fill(dst + w, 32, _xo_rpad);
-    return w;
-}
-
-# The whole field as a NUL-terminated string.
-fn xf_to_str(): i64 {
-    var n = xf_out_len();
-    var s = alloc(n + 1);
-    var w: i64 = 0;
-    w = w + _xo_fill(s + w, 32, _xo_lpad);
-    memcpy(s + w, _xo_pre, _xo_pl); w = w + _xo_pl;
-    w = w + _xo_fill(s + w, 48, _xo_zpad);
-    memcpy(s + w, _xo_body, _xo_bl); w = w + _xo_bl;
-    w = w + _xo_fill(s + w, 48, _xo_zr);
-    memcpy(s + w, _xo_suf, _xo_sl); w = w + _xo_sl;
-    w = w + _xo_fill(s + w, 32, _xo_rpad);
-    store8(s + w, 0);
+# The field as a string, for reading its number back: without the padding, and without the zeros that
+# end its fraction, which are all counted in `_xo_zr` and may be two gigabytes of them. Two fields of
+# one format are the same text when their strings and their `_xo_zr` are.
+fn xf_text(): i64 {
+    if (_xo_has_point() == 1) {
+        while (load8(_xo_body + _xo_bl - 1) == 48) { _xo_bl = _xo_bl - 1; _xo_zr = _xo_zr + 1; }
+    }
+    var s = alloc(_xo_pl + _xo_bl + _xo_sl + 1);
+    memcpy(s, _xo_pre, _xo_pl);
+    memcpy(s + _xo_pl, _xo_body, _xo_bl);
+    memcpy(s + _xo_pl + _xo_bl, _xo_suf, _xo_sl);
+    store8(s + _xo_pl + _xo_bl + _xo_sl, 0);
     return s;
 }
 
@@ -1489,13 +1436,13 @@ fn xf_to_str(): i64 {
 # computes `first + i * step` in `long double`, two roundings, and its output depends on both.
 
 fn xf_from_i64(n, out): i64 {
-    _xf_init();
     if (n == 0) { xf_set(out, XF_ZERO, 0, 0, 0); return 0; }
     var sign: i64 = 0;
     var m = n;
     if (n < 0) { sign = 1; m = 0 - n; }      # i64's minimum reads right unsigned
-    _xb_set_u64(_xf_b1, m);
-    _xf_round(_xf_b1, 0, sign, XF_LDBL, out);
+    # Always exact: the leading bit up to bit 63.
+    var up = 64 - _xf_ulen(m);
+    xf_set(out, XF_FIN, sign, m << up, 63 - up);
     return 0;
 }
 

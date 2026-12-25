@@ -106,6 +106,8 @@ change would have converted that usage error into a silently wrong TOTAL.
 rounded to zero on its own. The parser now works in microseconds and the
 conversion to milliseconds happens ONCE, on the total. ⚠ Sub-millisecond
 resolution is still lost at the syscall; it is lost once instead of per operand.
+⚠ Not since 1.9.5: the sleep itself is in microseconds and never shorter than the total. On agnos,
+whose kernel sleeps whole milliseconds, it is rounded up.
 
 ## Alternatives considered
 

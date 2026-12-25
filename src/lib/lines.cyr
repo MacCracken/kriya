@@ -1,0 +1,470 @@
+# lines.cyr — input by the line: one line at a time, of any length, for `cut`, `nl`, `uniq`, `grep`,
+# `du` and `sort`;
+# and the first and last N lines or bytes of an input, for `head` and `tail`.
+#
+# ⛔ `uniq`, `cut`, `nl` and `grep` EACH HAD THEIR OWN 64 KiB LINE BUFFER, and dropped what did not
+# fit after a warning (1.9.5): `uniq` merged records that differed past byte 65,535, `cut` and `grep`
+# answered from the shortened line, and all exited as if they had read it. A minified JSON file is
+# commonly one longer line.
+#
+# ⭐ A line is handed out where it was read, not copied: a pointer into the read buffer, good until
+# the next call. The buffer grows only for a line that does not fit, and each byte is looked at once,
+# a word at a time (the stdlib's `memchr`). A caller that can work on a part of a line takes it in
+# parts (`lines_part`), and needs no memory for a long one.
+
+enum LinesF {
+    LN_FD   = 0;
+    LN_BUF  = 8;
+    LN_CAP  = 16;
+    LN_POS  = 24;     # the first byte not handed out yet
+    LN_END  = 32;     # past the last byte read
+    LN_EOF  = 40;     # 1 at the end of the input, the negative errno of a failed read, or 0
+    LN_PTR  = 48;     # the line: where, how long, and 1 when its terminator was there
+    LN_LEN  = 56;
+    LN_TERM = 64;
+    LN_NUL  = 72;     # 1: a NUL ends a line too once one was read (`lines_split_nul`); 2: one was
+    LN_MORE = 80;     # 1 when the line goes on in the next part
+    LN_SIZE = 88;
+}
+
+enum LinesSz {
+    LN_READ = 65536;  # one read
+}
+
+fn lines_new(): i64 {
+    var r = alloc(LN_SIZE);
+    memset(r, 0, LN_SIZE);
+    return r;
+}
+
+# Read lines from `fd` from now on. The buffer is kept, so one reader serves every operand.
+fn lines_open(r, fd): i64 {
+    store64(r + LN_FD, fd);
+    store64(r + LN_POS, 0);
+    store64(r + LN_END, 0);
+    store64(r + LN_EOF, 0);
+    store64(r + LN_NUL, 0);
+    store64(r + LN_MORE, 0);
+    return 0;
+}
+
+# From now on a NUL ends a line as well, from the first read that brings one: GNU grep's rule for a
+# file that is not text. `lines_saw_nul` says whether one did.
+fn lines_split_nul(r): i64 { store64(r + LN_NUL, 1); return 0; }
+fn lines_saw_nul(r): i64   { return load64(r + LN_NUL) >> 1; }
+
+fn _lines_split(r, p, n, term): i64 {
+    var at = memchr(p, 0, n);
+    while (at >= 0) {
+        store64(r + LN_NUL, 2);
+        store8(p + at, term);
+        p = p + at + 1;
+        n = n - at - 1;
+        at = memchr(p, 0, n);
+    }
+    return 0;
+}
+
+# What was read and not handed out yet, for a caller that can tell from a whole block which lines it
+# does not want: `lines_drop` passes over the first `n` bytes, which must end where a line does.
+fn lines_rest(r): i64     { return load64(r + LN_BUF) + load64(r + LN_POS); }
+fn lines_rest_len(r): i64 { return load64(r + LN_END) - load64(r + LN_POS); }
+fn lines_drop(r, n): i64  { store64(r + LN_POS, load64(r + LN_POS) + n); return 0; }
+
+# One more read, behind the bytes not handed out yet, or LN_EOF set. 0, or -ENOMEM.
+fn _lines_fill(r, term): i64 {
+    var buf = load64(r + LN_BUF);
+    var pos = load64(r + LN_POS);
+    var end = load64(r + LN_END);
+    # ⛔ With standard output gone there is nothing to read on for: the input ends here, and `main`
+    # reports the write error. `cut`, `nl`, `uniq` and `grep` read on until the end of their input,
+    # which for `yes | cut -c1 >/dev/full`, or a reader that left while SIGPIPE was ignored, never
+    # comes (1.9.5). ⚠ Not `k_write_failed`: a failure on standard error counts there too.
+    if (k_flush() < 0) {
+        store64(r + LN_POS, end);
+        store64(r + LN_EOF, 1);
+        return 0;
+    }
+    # The part of a line goes to the front when that makes room enough, which is one move a line at
+    # most, and into a buffer twice the size when it does not.
+    var cap = load64(r + LN_CAP);
+    var held = end - pos;
+    if (cap - end < LN_READ) {
+        if (cap - held < LN_READ) {
+            cap = cap * 2;
+            if (cap == 0) { cap = 2 * LN_READ; }
+            var nb = alloc(cap);
+            if (nb == 0) { return 0 - 12; }
+            if (held > 0) { memcpy(nb, buf + pos, held); }
+            store64(r + LN_BUF, nb);
+            store64(r + LN_CAP, cap);
+            buf = nb;
+        } elif (held > 0) {
+            memmove(buf, buf + pos, held);
+        }
+        store64(r + LN_POS, 0);
+        end = held;
+    }
+    var n = k_read(load64(r + LN_FD), buf + end, LN_READ);
+    if (n < 0) { store64(r + LN_EOF, n); }
+    elif (n == 0) { store64(r + LN_EOF, 1); }
+    else {
+        if (load64(r + LN_NUL) != 0) { _lines_split(r, buf + end, n, term); }
+        end = end + n;
+    }
+    store64(r + LN_END, end);
+    return 0;
+}
+
+# Hand out the next `len` bytes and pass the terminator behind them, when there is one (`term` 1).
+fn _lines_give(r, len, term, more): i64 {
+    var pos = load64(r + LN_POS);
+    store64(r + LN_PTR, load64(r + LN_BUF) + pos);
+    store64(r + LN_LEN, len);
+    store64(r + LN_TERM, term);
+    store64(r + LN_MORE, more);
+    store64(r + LN_POS, pos + len + term);
+    return 1;
+}
+
+# The next line, ended by the byte `term`: 1 with it in `lines_ptr` / `lines_len`, 0 at the end of
+# the input, or a negative errno (-ENOMEM when a line is longer than there is memory for). ⚠ The
+# last line may have no terminator: `lines_term` says.
+fn lines_next(r, term): i64 {
+    var seen: i64 = 0;                                     # bytes of this line already searched
+    while (1 == 1) {
+        var pos = load64(r + LN_POS);
+        var n = load64(r + LN_END) - pos;
+        if (seen < n) {
+            var at = memchr(load64(r + LN_BUF) + pos + seen, term, n - seen);
+            if (at >= 0) { return _lines_give(r, seen + at, 1, 0); }
+            seen = n;
+        }
+        var eof = load64(r + LN_EOF);
+        if (eof < 0) { return eof; }
+        if (eof == 1) {
+            if (n == 0) { return 0; }
+            return _lines_give(r, n, 0, 0);
+        }
+        if (_lines_fill(r, term) < 0) { return 0 - 12; }
+    }
+    return 0;
+}
+
+# As `lines_next`, but what has been read of a line is handed out without waiting for the rest of it:
+# `lines_more` is 1 when the line goes on in the next part, and its last part, which may be empty, has 0.
+# A line that a failed read cut short ends there, and the call after it returns the errno.
+fn lines_part(r, term): i64 {
+    var seen: i64 = 0;                                     # what was given back has no terminator in it
+    var more = load64(r + LN_MORE);
+    if (more == 1 || load64(r + LN_POS) == load64(r + LN_END)) {
+        seen = load64(r + LN_END) - load64(r + LN_POS);
+        if (load64(r + LN_EOF) == 0) { if (_lines_fill(r, term) < 0) { return 0 - 12; } }
+        var eof = load64(r + LN_EOF);
+        if (eof != 0) {
+            if (more == 1) { return _lines_give(r, load64(r + LN_END) - load64(r + LN_POS), 0, 0); }
+            if (eof < 0) { return eof; }
+            return 0;
+        }
+    }
+    var pos = load64(r + LN_POS);
+    var n = load64(r + LN_END) - pos;
+    var at = memchr(load64(r + LN_BUF) + pos + seen, term, n - seen);
+    if (at < 0) { return _lines_give(r, n, 0, 1); }
+    return _lines_give(r, seen + at, 1, 0);
+}
+
+# Give back the last `k` bytes of a part that has more to come: the next one starts with them. ⭐ All of
+# it, time after time, holds the line until a caller has seen what it needs.
+fn lines_back(r, k): i64 {
+    store64(r + LN_POS, load64(r + LN_POS) - k);
+    return 0;
+}
+
+# Room for a line of `n` bytes now, so that `lines_next` allocates nothing for one no longer: 0, or
+# -ENOMEM. The line handed out last stays where it was.
+fn lines_fit(r, n): i64 {
+    var cap = load64(r + LN_CAP);
+    if (cap - n >= LN_READ) { return 0; }
+    if (cap == 0) { cap = 2 * LN_READ; }
+    while (cap - n < LN_READ) { cap = cap * 2; }
+    var nb = alloc(cap);
+    if (nb == 0) { return 0 - 12; }
+    var pos = load64(r + LN_POS);
+    var held = load64(r + LN_END) - pos;
+    if (held > 0) { memcpy(nb, load64(r + LN_BUF) + pos, held); }
+    store64(r + LN_BUF, nb);
+    store64(r + LN_CAP, cap);
+    store64(r + LN_POS, 0);
+    store64(r + LN_END, held);
+    return 0;
+}
+
+fn lines_ptr(r): i64  { return load64(r + LN_PTR); }
+fn lines_len(r): i64  { return load64(r + LN_LEN); }
+fn lines_term(r): i64 { return load64(r + LN_TERM); }
+fn lines_more(r): i64 { return load64(r + LN_MORE); }
+
+# --- counting a byte ----------------------------------------------------------
+
+# The offset just past the `k`th byte `c` of `p[0..n)`, `k` from 1. When there are only `m` of them,
+# fewer than `k`, the answer is 0 - 1 - m, so a caller that goes on to the next buffer knows how many
+# it passed. A word at a time: `t` has the top bit of a byte clear exactly where that byte is `c`.
+fn bytes_nth(p, n, c, k): i64 {
+    var ones = 0x0101010101010101;
+    var low7 = 0x7f7f7f7f7f7f7f7f;
+    var cc = c * ones;
+    var left = k;
+    var i: i64 = 0;
+    var words = n - 8;
+    while (i <= words) {
+        var x = load64(p + i) ^ cc;
+        var t = ((x & low7) + low7) | x;
+        var m = (((~t >> 7) & ones) * ones) >> 56;
+        if (m >= left) { words = 0 - 1; }                  # it is in this word
+        else {
+            left = left - m;
+            i = i + 8;
+        }
+    }
+    while (i < n) {
+        if (load8(p + i) == c) {
+            left = left - 1;
+            if (left == 0) { return i + 1; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1 - (k - left);
+}
+
+# How many bytes of `p[0..n)` are `c`.
+fn bytes_count(p, n, c): i64 {
+    return 0 - 1 - bytes_nth(p, n, c, 9223372036854775807);
+}
+
+# --- the parts `head` and `tail` share ----------------------------------------
+
+var _in_win = 0;               # one read, for everything below that holds nothing
+var input_nonblock = 0;        # 1: EAGAIN, nothing to read yet, is the end of what there is
+
+fn input_window(): i64 {
+    if (_in_win == 0) { _in_win = alloc(LN_READ); }
+    return _in_win;
+}
+
+# `==> NAME <==`, with an empty line in front of every one but the first.
+fn input_header(name, first): i64 {
+    if (first == 0) { k_write( 1, "\n", 1); }
+    k_write( 1, "==> ", 4);
+    k_write( 1, name, strlen(name));
+    k_write( 1, " <==\n", 5);
+    return 0;
+}
+
+# `k_read`, with the "nothing yet" of a non-blocking descriptor as 0 for the caller that follows it.
+# ⚠ Only for that one: to anybody else EAGAIN is an error, and 0 would be a silent end.
+fn input_read(fd, buf, n): i64 {
+    var got = k_read(fd, buf, n);
+    if (got == (0 - 11)) { if (input_nonblock == 1) { return 0; } }
+    return got;
+}
+
+# The size of the regular file on `fd`, or -1 when it is something else or its size says nothing.
+#
+# ⛔ ONLY A SIZE OF MORE THAN ONE READ IS BELIEVED. A file in /proc says 0 whatever it holds and one in
+# /sys a page: `tail -c +5` sought to the "end" of /proc/PID/cmdline, landed on its first byte and
+# printed the whole file (1.9.5). GNU draws the same line at one block; a real file that small costs a
+# single read the other way.
+fn input_size(fd): i64 {
+    var st[144];
+    if (fs_fstatat(fd, "", &st, 4096) != 0) { return 0 - 1; }      # AT_EMPTY_PATH: fstat
+    if (fs_is_reg(&st) == 0) { return 0 - 1; }
+    var size = load64(&st + 48);
+    if (size <= LN_READ) { return 0 - 1; }
+    return size;
+}
+
+# Copy up to `limit` bytes of `fd` to standard output, never reading past them: a pipe keeps the rest
+# for its next reader, and a file is left where the copy stopped. How many there were, or a negative
+# errno — the output's when `k_flush` has it too.
+fn input_copy(fd, limit): i64 {
+    var buf = input_window();
+    if (buf == 0) { return 0 - 12; }
+    var done: i64 = 0;
+    while (done < limit) {
+        var want = limit - done;
+        if (want > LN_READ) { want = LN_READ; }
+        var n = input_read(fd, buf, want);
+        if (n < 0) { return n; }
+        if (n == 0) { return done; }
+        var w = k_write( 1, buf, n);
+        if (w < 0) { return w; }
+        done = done + n;
+    }
+    return done;
+}
+
+# Where the last `n` lines of `[from, end)` of the file on `fd` begin, found by reading back from `end`;
+# `from` when there are no more than `n`. -ENODATA when the file is not as long as it said, and the
+# caller reads it forward instead. ⚠ Leaves the file's position anywhere.
+#
+# ⚠ A LINE IS WHAT GNU COUNTS: every newline ends one, and bytes after the last newline are one more.
+fn input_last_at(fd, from, end, n): i64 {
+    if (n == 0) { return end; }
+    var buf = input_window();
+    if (buf == 0) { return 0 - 12; }
+    var at = end;
+    var need = n;                                          # newlines still to pass, going back
+    while (at > from) {
+        var w = LN_READ;
+        if (at - from < w) { w = at - from; }
+        var s = k_lseek(fd, at - w, 0);                    # SEEK_SET
+        if (s < 0) { return s; }
+        var got: i64 = 0;
+        while (got < w) {
+            var r = k_read(fd, buf + got, w - got);
+            if (r < 0) { return r; }
+            if (r == 0) { return 0 - 61; }
+            got = got + r;
+        }
+        # The newline at the very end ends the last line and starts no other.
+        if (at == end) {
+            if (load8(buf + w - 1) == 10) { if (need < 9223372036854775807) { need = need + 1; } }
+        }
+        at = at - w;
+        var c = bytes_count(buf, w, 10);
+        if (c >= need) { return at + bytes_nth(buf, w, 10, c - need + 1); }
+        need = need - c;
+    }
+    return from;
+}
+
+# The blocks `input_last` holds, in order: a link to the next one, then LN_READ bytes. Every block but
+# the last is full.
+# ⛔ `tail` READ INTO ONE 16 MiB BUFFER, A NEW ONE FOR EVERY OPERAND (1.9.5): 3,000 one-line files took
+# 6.5 GB, and past 16 MiB every read moved all of it down by a byte loop — `tail -n1` of 47 MB took 42
+# seconds, and `tail -c 20M` printed the last 16 at exit 0. `head` grew one by doubling and never gave
+# the old ones back. A block that has been passed is used again, by the next operand too, so there is
+# never more than what is held and one read.
+var _lb_first = 0;
+var _lb_last  = 0;
+var _lb_free  = 0;
+var _lb_off   = 0;             # the first held byte, in the first block
+var _lb_fill  = LN_READ;       # past the last one, in the last block
+
+fn _lb_drop_first(): i64 {
+    var b = _lb_first;
+    _lb_first = load64(b);
+    if (_lb_first == 0) {
+        _lb_last = 0;
+        _lb_fill = LN_READ;
+    }
+    _lb_off = 0;
+    store64(b, _lb_free);
+    _lb_free = b;
+    return 0;
+}
+
+# An empty block at the end. -ENOMEM when there is no memory for one.
+fn _lb_append(): i64 {
+    var b = _lb_free;
+    if (b != 0) { _lb_free = load64(b); }
+    else { b = alloc(8 + LN_READ); }
+    if (b == 0) { return 0 - 12; }
+    store64(b, 0);
+    if (_lb_last == 0) { _lb_first = b; }
+    else { store64(_lb_last, b); }
+    _lb_last = b;
+    _lb_fill = 0;
+    return 0;
+}
+
+# Pass the first `k` held bytes, writing them when `show` is 1. 0, or the output's negative errno.
+fn _lb_pass(k, show): i64 {
+    var left = k;
+    while (left > 0) {
+        var end = LN_READ;
+        if (_lb_first == _lb_last) { end = _lb_fill; }
+        var m = end - _lb_off;
+        if (m > left) { m = left; }
+        if (show == 1) {
+            var w = k_write( 1, _lb_first + 8 + _lb_off, m);
+            if (w < 0) { return w; }
+        }
+        left = left - m;
+        _lb_off = _lb_off + m;
+        if (_lb_off == LN_READ) { _lb_drop_first(); }
+    }
+    return 0;
+}
+
+# How many held bytes there are up to and including the `k`th newline among them, or all of them when
+# there are fewer.
+fn _lb_through(k): i64 {
+    var left = k;
+    var base: i64 = 0;
+    var off = _lb_off;
+    var b = _lb_first;
+    while (b != 0) {
+        var end = LN_READ;
+        if (b == _lb_last) { end = _lb_fill; }
+        var at = bytes_nth(b + 8 + off, end - off, 10, left);
+        if (at >= 0) { return base + at; }
+        left = left - (0 - 1 - at);
+        base = base + end - off;
+        off = 0;
+        b = load64(b);
+    }
+    return base;
+}
+
+# Read all of `fd` and split it before its last `n` lines (`by_line` 1) or bytes: with `last` 1 those
+# are printed (`tail`), with 0 everything in front of them (`head -n -N`). Returns how many bytes were
+# in front, or a negative errno.
+#
+# ⭐ ONLY WHAT MAY STILL BE AMONG THE LAST `n` IS HELD, and what is in front of it is printed as soon as
+# it is known to be: `head -n -1` of an endless pipe streams rather than waiting for an end that never
+# comes.
+fn input_last(fd, n, by_line, last): i64 {
+    while (_lb_first != 0) { _lb_drop_first(); }           # what an operand before this one left
+    var passed: i64 = 0;
+    var have: i64 = 0;
+    var nl: i64 = 0;                                       # newlines among the held bytes
+    var ended: i64 = 1;                                    # 1 when the last byte read was one
+    var got: i64 = 1;
+    while (got > 0) {
+        if (_lb_fill == LN_READ) { if (_lb_append() < 0) { return 0 - 12; } }
+        var at = _lb_last + 8 + _lb_fill;
+        got = input_read(fd, at, LN_READ - _lb_fill);
+        if (got < 0) { return got; }
+        var front: i64 = 0;
+        if (got > 0) {
+            _lb_fill = _lb_fill + got;
+            have = have + got;
+            if (by_line == 0) {
+                if (have > n) { front = have - n; }
+            } else {
+                ended = 0;
+                if (load8(at + got - 1) == 10) { ended = 1; }
+                nl = nl + bytes_count(at, got, 10);
+                if (nl > n) {
+                    front = _lb_through(nl - n);
+                    nl = n;
+                }
+            }
+        } elif (ended == 0) {
+            if (nl == n) { front = _lb_through(1); }       # bytes after the last newline are a line too
+        }
+        if (front > 0) {
+            var r = _lb_pass(front, 1 - last);
+            if (r < 0) { return r; }
+            have = have - front;
+            passed = passed + front;
+        }
+    }
+    if (last == 1) {
+        var w = _lb_pass(have, 1);
+        if (w < 0) { return w; }
+    }
+    return passed;
+}

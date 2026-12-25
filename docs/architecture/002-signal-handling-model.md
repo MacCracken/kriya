@@ -22,7 +22,7 @@ kriya utilities run as short-lived processes invoked from a shell or pipeline. T
 |---|---|---|---|
 | `cp`, `mv`, `rm` (destructive) | SIGINT, SIGTERM | Set a `_kriya_interrupted = 1` flag. Main loop checks the flag between operations and exits 130/143 cleanly without leaving a half-copied file. No mid-syscall `cleanup()` — the worst case is one partially-written destination file, which the user sees via the exit code and can resume. | unscheduled |
 | `find`, `xargs` (long-running) | SIGINT, SIGTERM | Same flag pattern, checked between directory entries / batched exec spawns. | unscheduled |
-| `ls --color`, `wc` on a tty | SIGINT | Restore ANSI defaults (`\x1b[0m`) to stderr before `_exit`. Without it, a ^C mid-output leaves the terminal in a coloured state. | unscheduled |
+| `ls --color` | SIGINT | Restore ANSI defaults (`\x1b[0m`) to stderr before `_exit`. Without it, a ^C mid-output leaves the terminal in a coloured state. | unscheduled |
 | `tail -f` | SIGINT | Cleanly close the watched file descriptor and exit 130. | unscheduled |
 
 ⚠ The milestones these rows first named (M2–M5) closed without them, and no roadmap slot holds them
@@ -58,6 +58,9 @@ rows above rely on never arrives there. What arrives instead is a return value, 
   dispatcher prints `write error: broken pipe` and exits 1 — GNU's exit on Linux with SIGPIPE
   ignored, the only environment agnos has (GNU's words differ: `yes: standard output: Broken pipe`).
   `kriya yes | head -1` ends that way there, where Linux kills `yes` with 141 and prints nothing.
+  ⚠ `yes` and `seq inf` have no end of their own, so where SIGPIPE is ignored they stop at the first
+  write that fails (1.9.5; `seq` did not). Anything that can write for ever must test `k_write`'s
+  result or `k_write_failed()`.
 - **A file kriya opened itself is never a pipe** on agnos — `open#7` returns no FIFOs — so its -1
   is EIO, and one that takes nothing is ENOSPC at once. ⛔ Labelled EPIPE, a FAT output's -1 at the
   kernel's 4 KiB write-back limit was a "pipe error" to `tee -p`, which dropped it silently at
@@ -89,8 +92,12 @@ Every M1 utility is bounded: it either does one syscall and returns (`true`, `fa
 
 ## Out of scope
 
-- **SIGCHLD reaping** — `find -exec` and `xargs` are parents, but each waits for its one child
-  before starting the next, so there is nothing to reap asynchronously. When `xargs -P` lands
-  (roadmap 1.8.2), it gets its own SIGCHLD note.
+- **SIGCHLD handling** — `find -exec` and `xargs` are parents, and collect children with `wait4`.
+  `xargs -P` keeps the pids it started and passes over any other child, takes in what has ended before each
+  start, and waits for one of its own when its places are taken or there is no room for another process.
+  `find` stops at a failed fork: with no process there is no answer, and `!` would make it "true". Nothing is
+  reaped asynchronously. ⛔ That needs SIGCHLD at its default: ignored, which a process inherits from its
+  parent, the kernel reaps children itself and every status is lost, so the first spawn restores
+  the default (`src/lib/spawn.cyr`, 1.9.5).
 - **Signal masking around `*at()` syscalls** — POSIX guarantees these are atomic with respect to signals; no masking needed. If a future utility nests `*at()` calls in a way that requires atomic windows, that's its own arch note, not a global policy.
 - **Real-time signals (SIGRTMIN..SIGRTMAX)** — not used by kriya.

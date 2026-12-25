@@ -43,9 +43,9 @@ descriptor the walk opened the parent with.**
 - **A protected starting point refuses the whole invocation** (exit 2), before anything is touched. It
   is the same `is_protected_path` check, and the same atomicity, as `rm`'s ADR 0004 refusal. `find /`,
   `find .` with `/` as the cwd, and `find t /` are all refused.
-- **A slashed symlink starting point is refused per starting point** (ADR 0010; exit 1, the other
-  starting points still run). This uses the same check as `rm`, `protected_is_slashed_symlink`, which
-  now lives in `src/lib/protected.cyr`. So does a starting point that is a symlink under `-H`, which
+- **A starting point that names a directory through a symlink is refused per starting point**: `link/`, and
+  since 1.9.5 `link/.` and a `link/..` that leads out of the directory the link is in (ADR 0010; exit 1, the other starting points still run). This is `rm`'s
+  check, `protected_through_symlink` in `src/lib/protected.cyr`. So does a starting point that is a symlink under `-H`, which
   GNU follows to the same end.
 - **Under `-P`, a symlink is unlinked as a link** (the walk's stat is an lstat), as GNU does and as
   ADR 0003 requires.
@@ -55,8 +55,10 @@ descriptor the walk opened the parent with.**
   the directory the walk actually opened. `smoke-find.sh` pins this with a mid-walk swap: an `-exec`
   replaces `t/a` with a symlink to `../outside` on the first entry. `outside/` keeps all eight files,
   and a mutant that unlinks by full path deletes them.
-- **agnos keeps the full path.** It has no open-relative-to-fd and no symlinks, so there is no swap to
-  defend against.
+- **agnos keeps the full path.** It has no open-relative-to-fd, so a parent swapped for a symlink
+  mid-walk could redirect a removal there. ⚠ Amended at 1.9.5: this said agnos had no symlinks. It
+  has, and kriya's `lstat` followed them, so `find -delete` went through a link and emptied its
+  target. It uses the kernel's `lstat#102` now.
 
 Everything else follows GNU, case for case. `-delete` is an action (no implicit `-print`). It turns on
 `-depth`. It is true when the entry is gone. A failure is reported and makes `find` exit 1. A starting

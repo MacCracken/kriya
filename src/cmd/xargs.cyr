@@ -55,7 +55,7 @@
 #   -0     : items end at NUL, no escapes, and an EMPTY item is an argument
 #            (`printf 'a\0\0b\0'` is three). kriya dropped empty items.
 #
-# Option recognition STOPS AT THE FIRST OPERAND (`kriya_argv_option_end`),
+# Option recognition STOPS AT THE FIRST OPERAND (`kriya_args_parse_lead`),
 # because the operands here are another command's argv. Everything from that
 # point is passed to the child verbatim — its flags, and its `--`.
 #
@@ -67,11 +67,17 @@
 #   126     the command was found but could not be run; nothing more runs
 #   127     the command was not found; nothing more runs
 #   1       input xargs could not use: an unmatched quote, an item or command
-#           too long for -s, `-x` exceeded
+#           too long for -s, `-x` exceeded, a read error. ⚠ Or no process to run
+#           the command in. A command that failed before that wins: 123, 124 or
+#           125, as in GNU (1.9.5)
 #   2       usage error (ADR 0008; GNU exits 1)
+# Whatever ends xargs, it first waits for the commands still running. 125 wins
+# over 124, and both over 123.
 #
 # ⚠ Deliberate divergences: usage errors exit 2, a bad -d DELIM included; -E stops at a
 # matching item even as the last of an unterminated line (GNU passes it through there);
+# a command line that -I, -L or `-x -n` may not split, and that the kernel refuses as too long,
+# ends xargs (GNU tries it with fewer arguments, and under -I runs a command nobody wrote);
 # -o and -p open /dev/tty once, before the first command or prompt, and a failure is exit 1
 # with nothing run or asked (GNU's -o child dies of an assertion, and its -p prints the
 # command first); GNU's SIGUSR1 / SIGUSR2 adjustment of -P is not taken, nor
@@ -95,6 +101,8 @@ var _xa_a_idx    = 0;
 var _xa_E_idx    = 0;
 var _xa_o_idx    = 0;
 var _xa_p_idx    = 0;
+var _xa_d_idx = 0;
+var _xa_P_idx = 0;
 
 var _xa_path_env = 0;
 
@@ -111,11 +119,11 @@ fn _xa_init_spec(): i64 {
     _xa_x_idx    = flags_add_bool(s, 120, "exit",               0, "exit if a command line would exceed -s");
     _xa_sl_idx   = flags_add_bool(s, 0,   "show-limits",        0, "print the command-line size limits");
     _xa_a_idx    = flags_add_str (s, 97,  "arg-file",           0, "read items from FILE; the command keeps stdin");
-    flags_add_str (s, 100, "delimiter",          0, "items end at DELIM (a character or a C escape)");
+    _xa_d_idx    = flags_add_str (s, 100, "delimiter",          0, "items end at DELIM (a character or a C escape)");
     _xa_E_idx    = flags_add_str (s, 69,  "eof",                0, "an item equal to STR ends the input");
     _xa_o_idx    = flags_add_bool(s, 111, "open-tty",           0, "the command reads /dev/tty");
     _xa_p_idx    = flags_add_bool(s, 112, "interactive",        0, "ask on /dev/tty before each command");
-    flags_add_str (s, 80,  "max-procs",          0, "run up to N commands at once (0: no limit)");
+    _xa_P_idx    = flags_add_str (s, 80,  "max-procs",          0, "run up to N commands at once (0: no limit)");
     _xa_spec = s;
     xargs_help_declare();
     return 0;
@@ -130,7 +138,7 @@ fn xargs_help_declare(): i64 {
     help_positional(0, HELP_POS_UNBOUNDED, "COMMAND,ARG");
     help_destructive(1);
     help_operands("⚠ Option recognition stops at the first operand — everything after reaches COMMAND verbatim, including its own flags and its `--`. COMMAND runs once even for empty input unless -r is given. -I replaces REPLSTR in the ARGs, never in COMMAND itself. COMMAND reads /dev/null, except under -a FILE (it keeps xargs's stdin) and -o (it reads the terminal). -d DELIM takes a byte or a C escape, and keeps empty items; -E STR ends the input at an item equal to STR. -P N runs up to N commands at once (0: no limit); a command that exits 255 or is killed stops new ones, and xargs waits for the rest. -p asks on /dev/tty before each command and runs it on an answer starting with y.");  #skip-lint
-    help_exit(1, "unusable input: an unmatched quote, a command line that cannot fit, an -a FILE that cannot be opened, or -o with no terminal");  #skip-lint
+    help_exit(1, "unusable input: an unmatched quote, a command line that cannot fit, an -a FILE that cannot be read, or -o with no terminal, when no command failed before it");  #skip-lint
     help_exit(123, "a command exited non-zero");
     help_exit(124, "a command exited 255; xargs aborted");
     help_exit(125, "a command was killed by a signal");
@@ -166,9 +174,9 @@ var _xa_nullwarned  = 0;
 var _xa_eof         = 0;   # the reader's own EOF, as GNU's static `eof`
 var _xa_linebuf     = 0;
 var _xa_insertbuf   = 0;
-var _xa_exec_path   = 0;   # CMD resolved once; it never changes
 var _xa_read_failed = 0;
 var _xa_infd        = 0;   # where items are read from: stdin, or -a FILE
+var _xa_inname      = 0;   # ...and its name, for a read error
 var _xa_delim       = 0;   # the byte that ends an item in -0 / -d mode
 var _xa_eofstr      = 0;   # -E: an item equal to it ends the input, or 0
 var _xa_child_flags = 0;   # K_SPAWN_STDIN_NULL unless -a FILE gave the input elsewhere
@@ -178,8 +186,8 @@ var _xa_interactive = 0;   # -p
 var _xa_max_procs   = 1;   # -P; 0 is read as no limit
 var _xa_parallel    = 0;   # -P other than 1, where commands can run at once (never on agnos)
 var _xa_running     = 0;   # ...how many are running now
-var _xa_abort       = 0;   # ...124 or 125 once one exited 255 or was killed: nothing new starts
-var _xa_cmd_name    = 0;   # COMMAND as written, for the diagnostics about a finished one
+var _xa_abort       = 0;   # 124 or 125 once a command exited 255 or was killed: nothing new starts
+var _xa_cmd_name    = 0;   # COMMAND as written, for the diagnostics
 
 # Buffered stdin.
 var _xa_ibuf = 0;
@@ -194,16 +202,20 @@ fn _xa_note(msg): i64 {
     return 0;
 }
 
-# End xargs NOW with `code`, as GNU's `error (EXIT, …)` does: the commands still
-# to come never run.
-fn _xa_exit(code): i64 {
-    syscall(SYS_EXIT, code);
+# End xargs: nothing new starts, what is running is waited for, and the commands to come never run.
+# ⛔ `code` ONLY WHEN NO COMMAND FAILED (1.9.5): an unmatched quote after a failed command exited 1,
+# and under -P without waiting for the commands still running.
+fn _xa_quit(code): i64 {
+    _xa_wait_all();
+    if (_xa_abort != 0)       { k_exit(_xa_abort); }
+    if (_xa_child_error != 0) { k_exit(_xa_child_error); }
+    k_exit(code);
     return 0;
 }
 
 fn _xa_die(msg): i64 {
     _xa_note(msg);
-    _xa_exit(EXIT_FAILURE);
+    _xa_quit(EXIT_FAILURE);
     return 0;
 }
 
@@ -211,18 +223,14 @@ fn _xa_die(msg): i64 {
 fn _xa_getc(): i64 {
     if (_xa_ipos >= _xa_ilen) {
         if (_xa_ieof == 1) { return 0 - 1; }
-        var got: i64 = 0;
-        while (got == 0) {
-            var n = k_read( _xa_infd, _xa_ibuf, 65536);
-            if (n > 0) { _xa_ilen = n; _xa_ipos = 0; got = 1; }
-            elif (n == 0) { _xa_ieof = 1; return 0 - 1; }
-            elif (n != (0 - 4)) {
-                errmsg_report("xargs", "(stdin)", 0 - n);
-                _xa_read_failed = 1;
-                _xa_ieof = 1;
-                return 0 - 1;
-            }
+        var n = k_read( _xa_infd, _xa_ibuf, 65536);
+        if (n < 0) {
+            errmsg_report("xargs", _xa_inname, 0 - n);
+            _xa_read_failed = 1;
         }
+        if (n <= 0) { _xa_ieof = 1; return 0 - 1; }
+        _xa_ilen = n;
+        _xa_ipos = 0;
     }
     var c = load8(_xa_ibuf + _xa_ipos);
     _xa_ipos = _xa_ipos + 1;
@@ -285,8 +293,7 @@ fn _xa_tty(): i64 {
         _xa_ttyfd = k_open("/dev/tty", FS_O_CLOEXEC, 0);
         if (_xa_ttyfd < 0) {
             errmsg_report("xargs", "/dev/tty", 0 - _xa_ttyfd);
-            _xa_wait_all();
-            _xa_exit(EXIT_FAILURE);
+            _xa_quit(EXIT_FAILURE);
         }
     }
     return _xa_ttyfd;
@@ -299,65 +306,65 @@ fn _xa_prompt(argvp): i64 {
     var tfd = _xa_tty();
     _xa_print_cmd(argvp);
     k_write( 2, "?...", 4);
-    var c[8];
-    var first: i64 = 0 - 1;
-    var reading: i64 = 1;
-    while (reading == 1) {
-        var r = k_read( tfd, &c, 1);
-        if (r < 1) { reading = 0; }
-        else {
-            var ch = load8(&c);
-            if (first < 0) { first = ch; }
-            if (ch == 10) { reading = 0; }
-        }
-    }
-    if (first == 121) { return 1; }
-    if (first == 89) { return 1; }
-    return 0;
+    return ask_yes(tfd);
 }
 
 # What a finished command means for xargs, POSIX's table. 255 and a signal stop xargs: at
 # once when one command runs at a time, and under -P once the others have finished, as GNU's
-# wait does. Returns the abort code, or 0.
-fn _xa_outcome(r, first): i64 {
-    if (k_spawn_signalled(r) == 1) {
-        var sb = alloc(40);
-        memcpy(sb, "terminated by signal ", 21);
-        var sn = str_u64_digits(k_spawn_signal(r), 10, 0, sb + 21);
-        store8(sb + 21 + sn, 0);
-        report_note("xargs", first, sb);
-        return 125;
-    }
+# wait does.
+fn _xa_outcome(r): i64 {
     if (k_spawn_exited(r) == 1) {
-        var st = k_spawn_exit_status(r);
-        if (st == 255) {
+        if (r == 255) {
             # POSIX: a utility that exits 255 stops xargs, with a diagnostic.
-            report_note("xargs", first, "exited with status 255; aborting");
-            return 124;
-        }
-        if (st != 0) { _xa_child_error = 123; }
+            report_note("xargs", _xa_cmd_name, "exited with status 255; aborting");
+            if (_xa_abort == 0) { _xa_abort = 124; }
+        } elif (r != 0) { _xa_child_error = 123; }
         return 0;
     }
-    _xa_die("cannot fork");
+    k_spawn_report("xargs", _xa_cmd_name, r);
+    if (k_spawn_signalled(r) == 0) { _xa_quit(EXIT_FAILURE); }
+    _xa_abort = 125;
     return 0;
 }
 
-# -P: wait for every running command, reporting each as it ends. The first abort code wins.
+# The command could not be started. ⛔ NOTHING MORE RUNS: kriya carried on to the next batch, and
+# GNU exits, 127 for a command that is not there and 126 for one that cannot be run. Except for
+# E2BIG, which is 0, for the caller to try fewer arguments.
+fn _xa_not_started(r): i64 {
+    if (k_spawn_forkfailed(r) == 1) { _xa_outcome(r); }
+    var errno = k_spawn_errno(r);
+    if (errno == 7) { return 0; }
+    errmsg_report("xargs", _xa_cmd_name, errno);
+    if (errno == 2) { _xa_quit(127); }
+    _xa_quit(126);
+    return 0;
+}
+
+# -P: the pids of the commands running, `_xa_running` of them. ⛔ xargs CAN HAVE CHILDREN IT DID NOT
+# START (1.9.5): the producer in `bash -c 'xargs -P4 cmd < <(producer)'`, and every orphan when it is
+# PID 1. Counting those took a stranger's status for a command's, ran more than N at once, and
+# returned while commands were still running.
+var _xa_pids = 0;
+var _xa_pids_cap = 0;
+
+# Take in one child that ended, with `nohang` 1 only if one has: 1 when there was one.
+fn _xa_reap(nohang): i64 {
+    var pid: i64 = 0;
+    var r = k_spawn_reap(&pid, nohang);
+    if (r == (0 - 2)) { return 0; }
+    if (r < 0) { _xa_running = 0; return 0; }
+    var i: i64 = 0;
+    while (i < _xa_running && load64(_xa_pids + i * 8) != pid) { i = i + 1; }
+    if (i == _xa_running) { return 1; }                    # not one of ours
+    _xa_running = _xa_running - 1;
+    store64(_xa_pids + i * 8, load64(_xa_pids + _xa_running * 8));
+    _xa_outcome(r);
+    return 1;
+}
+
+# Wait for every running command, reporting each as it ends.
 fn _xa_wait_all(): i64 {
-    var more: i64 = 1;
-    while (more == 1) {
-        if (_xa_running <= 0) { more = 0; }
-        else {
-            var pid: i64 = 0;
-            var r = k_spawn_reap(&pid);
-            if (r < 0) { _xa_running = 0; more = 0; }
-            else {
-                _xa_running = _xa_running - 1;
-                var a = _xa_outcome(r, _xa_cmd_name);
-                if (_xa_abort == 0) { _xa_abort = a; }
-            }
-        }
-    }
+    while (_xa_running > 0) { _xa_reap(0); }
     return 0;
 }
 
@@ -365,40 +372,31 @@ fn _xa_wait_all(): i64 {
 # returns, because it returns only after execve has taken the arguments (the CLOEXEC pipe), so
 # the one argbatch buffer serves every running command. A command that exits 255 or is killed
 # stops new starts, and xargs exits once the others are done (124 / 125), as GNU's does.
+# ⛔ WHAT HAS ENDED IS TAKEN IN BEFORE EACH START (1.9.5), not only when the slots are full: with -P0
+# they never were, so every finished command stayed a zombie until the input ended, a limit on
+# processes ended the run partway, and the commands after a 255 still ran.
 fn _xa_start(argvp, infd): i64 {
-    var waiting: i64 = 1;
-    while (waiting == 1) {
-        if (_xa_running < _xa_max_procs) { waiting = 0; }
-        else {
-            var pid: i64 = 0;
-            var rr = k_spawn_reap(&pid);
-            if (rr < 0) { _xa_running = 0; }
-            else {
-                _xa_running = _xa_running - 1;
-                var a = _xa_outcome(rr, load64(argvp));
-                if (a != 0) {
-                    if (_xa_abort == 0) { _xa_abort = a; }
-                    _xa_wait_all();
-                    _xa_exit(_xa_abort);
-                }
-            }
-        }
-    }
+    while (_xa_running > 0 && _xa_reap(1) == 1) { }
+    while (_xa_running >= _xa_max_procs) { _xa_reap(0); }
     var cpid: i64 = 0;
-    var r = k_spawn_start(_xa_exec_path, argvp, ab_envp(), _xa_child_flags, infd, &cpid);
-    if (r != 0) {
-        var first = load64(argvp);
-        if (k_spawn_execfailed(r) == 1) {
-            var e = k_spawn_exec_errno(r);
-            if (e == 7) { return 0; }               # E2BIG: fewer arguments
-            errmsg_report("xargs", first, e);
-            _xa_wait_all();
-            if (e == 2) { _xa_exit(127); }
-            _xa_exit(126);
-        }
-        _xa_wait_all();
-        _xa_die("cannot fork");
+    var r: i64 = 0;
+    var trying: i64 = 1;
+    while (trying == 1) {
+        if (_xa_abort != 0) { _xa_quit(0); }
+        r = k_spawn_start(argvp, ab_envp(), _xa_path_env, _xa_child_flags, infd, &cpid);
+        trying = 0;
+        # No room for another process: there is once one of ours ends.
+        if (k_spawn_forkfailed(r) == 1 && _xa_running > 0) { _xa_reap(0); trying = 1; }
     }
+    if (r != 0) { return _xa_not_started(r); }
+    if (_xa_running >= _xa_pids_cap) {
+        var ncap = _xa_pids_cap * 2 + 16;
+        var np = alloc(ncap * 8);
+        if (_xa_running > 0) { memcpy(np, _xa_pids, _xa_running * 8); }
+        _xa_pids = np;
+        _xa_pids_cap = ncap;
+    }
+    store64(_xa_pids + _xa_running * 8, cpid);
     _xa_running = _xa_running + 1;
     _xa_executed = 1;
     return 1;
@@ -413,40 +411,29 @@ fn _xa_run(argvp): i64 {
         # bare command at the end, as GNU's does (measured with `-n1` on 4.11).
         if (_xa_prompt(argvp) == 0) { return 1; }
     } elif (_xa_trace == 1) { _xa_print_args(argvp); }
-    var first = load64(argvp);
-    if (_xa_exec_path == 0) {
-        # POSIX: 127 when the utility cannot be found. Reported here rather than
-        # handed to execve as a bare name, which the kernel would resolve
-        # against the current directory.
-        _xa_exec_path = fs_resolve_in_path(first, _xa_path_env);
-        if (_xa_exec_path == 0) {
-            report_note("xargs", first, "command not found");
-            _xa_exit(127);
-        }
-    }
-    # ⛔ `k_spawn_argv`, not stdlib `exec_env`: that one dup2s /dev/null onto fd
-    # 2, so the child's diagnostics vanished, and it collapses every non-exit
-    # outcome to -1, so a signalled child was indistinguishable from a failed
-    # fork. POSIX requires xargs to tell five outcomes apart.
     # -o: the command reads the terminal. ⛔ /dev/tty is opened HERE, once, before the first
     # command, and a failure ends xargs (exit 1) with nothing run. GNU opens it in each child,
     # and with no terminal its child dies of an assertion (SIGABRT) instead of exec'ing.
     var infd: i64 = 0 - 1;
     if (_xa_open_tty == 1) { infd = _xa_tty(); }
     if (_xa_parallel == 1) { return _xa_start(argvp, infd); }
-    var r = k_spawn_argv_io(_xa_exec_path, argvp, ab_envp(), _xa_child_flags, 0 - 1, infd);
-    if (k_spawn_execfailed(r) == 1) {
-        var e = k_spawn_exec_errno(r);
-        if (e == 7) { return 0; }                   # E2BIG: fewer arguments
-        errmsg_report("xargs", first, e);
-        # ⛔ NOTHING MORE RUNS. kriya carried on to the next batch; GNU exits.
-        if (e == 2) { _xa_exit(127); }
-        _xa_exit(126);
-    }
+    var r = k_spawn(argvp, ab_envp(), _xa_path_env, _xa_child_flags, 0 - 1, infd);
+    if (k_spawn_execfailed(r) == 1) { return _xa_not_started(r); }
     _xa_executed = 1;
-    var a = _xa_outcome(r, first);
-    if (a != 0) { _xa_exit(a); }
+    _xa_outcome(r);
+    if (_xa_abort != 0) { _xa_quit(0); }
     return 1;
+}
+
+# 1 when a command line may not be run in parts: under -I, and under -x (which -L implies) with -n
+# or -L.
+fn _xa_unsplittable(): i64 {
+    if (_xa_repl != 0) { return 1; }
+    if (_xa_exit_x == 1) {
+        if (_xa_lines_per > 0) { return 1; }
+        if (_xa_args_per > 0) { return 1; }
+    }
+    return 0;
 }
 
 # Run what has been built — GNU's `bc_do_exec`, E2BIG retry included. ⚠ GNU
@@ -471,7 +458,9 @@ fn _xa_do_exec(): i64 {
             limit = ab_update_limit(b, 1, limit);
             done = done + take;
         } else {
-            if (limit <= init + 1) {
+            # ⛔ NOT IN PARTS UNDER -I (1.9.5): half of the one command `mv -f a b {}` is `mv -f a`,
+            # and the next try began with an argument as the command.
+            if (limit <= init + 1 || _xa_unsplittable() == 1) {
                 _xa_die("can't call exec() due to argument size restrictions");
             }
             limit = ab_update_limit(b, 0, limit);
@@ -482,13 +471,11 @@ fn _xa_do_exec(): i64 {
     return 0;
 }
 
-# Would one more argument reach -n, or the most a command line can hold?
-fn _xa_count_full(initial): i64 {
+# Has the command line as many arguments as -n says, or as one can hold?
+fn _xa_count_full(): i64 {
     var b = _xa_ab;
-    if (initial == 0) {
-        if (_xa_args_per > 0) {
-            if (ab_argc(b) - ab_init_argc(b) == _xa_args_per) { return 1; }
-        }
+    if (_xa_args_per > 0) {
+        if (ab_argc(b) - ab_init_argc(b) == _xa_args_per) { return 1; }
     }
     if (ab_argc(b) == ab_max_count(b)) { return 1; }
     return 0;
@@ -503,18 +490,23 @@ fn _xa_push(arg, len, initial): i64 {
         var only: i64 = initial;
         if (ab_argc(b) == ab_init_argc(b)) { only = 1; }
         if (only == 1) { _xa_die("cannot fit single argument within argument list size limit"); }
-        var strict: i64 = 0;
-        if (_xa_repl != 0) { strict = 1; }
-        if (_xa_exit_x == 1) {
-            if (_xa_lines_per > 0) { strict = 1; }
-            if (_xa_args_per > 0) { strict = 1; }
-        }
-        if (strict == 1) { _xa_die("argument list too long"); }
+        if (_xa_unsplittable() == 1) { _xa_die("argument list too long"); }
         _xa_do_exec();
     }
-    if (_xa_count_full(initial) == 1) { _xa_do_exec(); }
+    # ⛔ The command's own words never fill a line and run it, nor does -I's one command in parts. On agnos,
+    # where a line holds 16, `xargs` with 17 words ran the first 15 before it had read anything, and
+    # `xargs -I{} echo 1 2 ... 15 {}` ran the line it had read as the command (1.9.5).
+    var whole = initial;
+    if (_xa_repl != 0) { whole = 1; }
+    if (whole == 1) {
+        var most = ab_max_count(b);
+        if (_xa_repl == 0) { most = most - 1; }            # an item has to fit as well
+        if (ab_argc(b) >= most) { _xa_die("argument list too long"); }
+    }
     ab_push(b, arg, len);
-    if (_xa_count_full(initial) == 1) { _xa_do_exec(); }
+    if (whole == 0) {
+        if (_xa_count_full() == 1) { _xa_do_exec(); }
+    }
     if (initial == 1) {
         # Under -I only the SIZE is remembered: every line starts from nothing.
         if (_xa_repl != 0) { ab_set_init_chars(b, ab_chars(b)); }
@@ -523,22 +515,27 @@ fn _xa_push(arg, len, initial): i64 {
     return 0;
 }
 
-# GNU's `exec_if_possible`: before a fatal input error, run what was read.
-fn _xa_exec_if_possible(): i64 {
-    if (_xa_repl != 0) { return 0; }
-    if (_xa_initial == 1) { return 0; }
-    if (ab_pending(_xa_ab) == 0) { return 0; }
-    if (_xa_exit_x == 1) { return 0; }
-    _xa_do_exec();
+# Input xargs cannot use: say so, run what was read before it (GNU's `exec_if_possible`), and stop.
+# ⛔ IN THAT ORDER (1.9.5): a last command that exited 255 ended xargs before the message, and nobody
+# was told that the input was cut short.
+fn _xa_bad_input(msg): i64 {
+    _xa_note(msg);
+    var run: i64 = 1;
+    if (_xa_repl != 0)     { run = 0; }
+    if (_xa_initial == 1)  { run = 0; }
+    if (_xa_exit_x == 1)   { run = 0; }
+    if (run == 1) {
+        if (ab_pending(_xa_ab) > 0) { _xa_do_exec(); }
+    }
+    _xa_quit(EXIT_FAILURE);
     return 0;
 }
 
 fn _xa_unmatched(quotc): i64 {
-    _xa_exec_if_possible();
     if (quotc == 34) {
-        _xa_die("unmatched double quote; by default quotes are special to xargs unless you use the -0 option");  #skip-lint
+        _xa_bad_input("unmatched double quote; by default quotes are special to xargs unless you use the -0 option");  #skip-lint
     }
-    _xa_die("unmatched single quote; by default quotes are special to xargs unless you use the -0 option");  #skip-lint
+    _xa_bad_input("unmatched single quote; by default quotes are special to xargs unless you use the -0 option");  #skip-lint
     return 0;
 }
 
@@ -547,30 +544,21 @@ fn _xa_unmatched(quotc): i64 {
 # Append `c` to the item being read, unless it would outgrow the command line.
 fn _xa_append(p, c): i64 {
     var endbuf = _xa_arg_max - ab_init_chars(_xa_ab) - 1;
-    if (p >= endbuf) {
-        _xa_exec_if_possible();
-        _xa_die("argument line too long");
-    }
+    if (p >= endbuf) { _xa_bad_input("argument line too long"); }
     store8(_xa_linebuf + p, c);
     return p + 1;
+}
+
+# -E: is the item in `_xa_linebuf` the end-of-file string? ⚠ As the command would get it, so up to a
+# NUL in the input.
+fn _xa_is_eof_item(): i64 {
+    if (_xa_eofstr == 0) { return 0; }
+    return streq(_xa_linebuf, _xa_eofstr);
 }
 
 # GNU's `read_line`: one LOGICAL line, each item pushed as it ends (none under
 # -I, where the line is the item). Returns the last item's length with its NUL,
 # or -1 at EOF.
-# -E: is the item in `_xa_linebuf[0 .. p-1)` the end-of-file string?
-fn _xa_is_eof_item(p): i64 {
-    if (_xa_eofstr == 0) { return 0; }
-    var n = strlen(_xa_eofstr);
-    if (n != p - 1) { return 0; }
-    var i: i64 = 0;
-    while (i < n) {
-        if (load8(_xa_linebuf + i) != load8(_xa_eofstr + i)) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
 fn _xa_read_line(): i64 {
     if (_xa_eof == 1) { return 0 - 1; }
     var state: i64 = 1;          # 0 NORM, 1 SPACE, 2 QUOTE, 3 BACKSLASH
@@ -591,7 +579,7 @@ fn _xa_read_line(): i64 {
             # ⚠ -E ends the input here too. GNU checks only the line's FIRST item at the end
             # of the input, so `printf 'a STOP' | xargs -E STOP` passes STOP through; POSIX's
             # "logical end-of-file string" has no such exception, and neither does kriya.
-            if (_xa_is_eof_item(p) == 1) { return 0 - 1; }
+            if (_xa_is_eof_item() == 1) { return 0 - 1; }
             if (_xa_repl == 0) { _xa_push(_xa_linebuf, p, _xa_initial); }
             return p;
         }
@@ -615,7 +603,7 @@ fn _xa_read_line(): i64 {
                     if (append == 1) {
                         store8(_xa_linebuf + p, 0);
                         p = p + 1;
-                        if (_xa_is_eof_item(p) == 1) { _xa_eof = 1; return 0 - 1; }
+                        if (_xa_is_eof_item() == 1) { _xa_eof = 1; return 0 - 1; }
                         if (_xa_repl == 0) { _xa_push(_xa_linebuf, p, _xa_initial); }
                         return p;
                     }
@@ -625,7 +613,7 @@ fn _xa_read_line(): i64 {
                         if (_xa_is_blank(c) == 1) {
                             store8(_xa_linebuf + p, 0);
                             p = p + 1;
-                            if (_xa_is_eof_item(p) == 1) { _xa_eof = 1; return 0 - 1; }
+                            if (_xa_is_eof_item() == 1) { _xa_eof = 1; return 0 - 1; }
                             _xa_push(_xa_linebuf, p, _xa_initial);
                             p = 0;
                             state = 1;
@@ -803,7 +791,7 @@ fn _xa_parse_num(str, x, min, max, fatal): i64 {
     var r = kriya_parse_signed(str, &v);
     if (r == (0 - 1)) {
         report_note("xargs", str, _xa_msg("invalid number for -", x, " option"));
-        _xa_exit(EXIT_USAGE);
+        k_exit(EXIT_USAGE);
     }
     if (r == (0 - 2)) {
         # strtol saturates at LONG_MAX, or LONG_MIN for a negative.
@@ -813,12 +801,12 @@ fn _xa_parse_num(str, x, min, max, fatal): i64 {
     }
     if (v < min) {
         report_note("xargs", str, _xa_bound_msg(x, " option should be >= ", min));
-        if (fatal == 1) { _xa_exit(EXIT_USAGE); }
+        if (fatal == 1) { k_exit(EXIT_USAGE); }
         v = min;
     } elif (max >= 0) {
         if (v > max) {
             report_note("xargs", str, _xa_bound_msg(x, " option should be <= ", max));
-            if (fatal == 1) { _xa_exit(EXIT_USAGE); }
+            if (fatal == 1) { k_exit(EXIT_USAGE); }
             v = max;
         }
     }
@@ -837,47 +825,19 @@ fn _xa_exclusive(option, offending): i64 {
     return 0;
 }
 
-# Is expanded-argv token `tok` the option `-X` or `--long` (bare or `=VALUE`)?
-# Returns 0 for no, 1 for a value in the NEXT token, 2 for `--long=VALUE`.
-fn _xa_is_opt(tok, x, long): i64 {
-    if (load8(tok) != 45) { return 0; }
-    if (load8(tok + 1) == 45) {
-        var ll = strlen(long);
-        var k: i64 = 0;
-        while (k < ll) {
-            if (load8(tok + 2 + k) != load8(long + k)) { return 0; }
-            k = k + 1;
-        }
-        var e = load8(tok + 2 + ll);
-        if (e == 0) { return 1; }
-        if (e == 61) { return 2; }
-        return 0;
-    }
-    if (load8(tok + 1) == x) { if (load8(tok + 2) == 0) { return 1; } }
-    return 0;
-}
-
 # -d's DELIM, GNU's `get_input_delimiter` ported as it stands: one byte, or `\a \b \f \n
 # \r \t \v \\`, or `\x` + hex or `\` + octal up to 0xff. ⚠ Its quirks are GNU's too: only
 # the byte after the backslash is read for the letter escapes, and `\x` with no digits is
-# NUL. A bad DELIM is a usage error with GNU's words.
-fn _xa_delim_error(spec, tail): i64 {
-    k_write( 2, "kriya xargs: Invalid escape sequence ", 37);
-    k_write( 2, spec, strlen(spec));
-    k_write( 2, " in input delimiter specification", 33);
-    k_write( 2, tail, strlen(tail));
-    k_write( 2, "\n", 1);
-    _xa_exit(EXIT_USAGE);
+# NUL. A bad DELIM is a usage error.
+fn _xa_bad_delim(msg, spec): i64 {
+    k_exit(report_usage("xargs", msg, spec));
     return 0;
 }
 
 fn _xa_parse_delim(spec): i64 {
     if (strlen(spec) == 1) { return load8(spec); }
     if (load8(spec) != 92) {
-        k_write( 2, "kriya xargs: Invalid input delimiter specification ", 51);
-        k_write( 2, spec, strlen(spec));
-        k_write( 2, ": the delimiter must be either a single character or an escape sequence starting with \\.\n", 89);  #skip-lint
-        _xa_exit(EXIT_USAGE);
+        _xa_bad_delim("the input delimiter must be one character or an escape sequence starting with \\, not", spec);
     }
     var c1 = load8(spec + 1);
     if (c1 == 97)  { return 7; }       # \a
@@ -891,7 +851,7 @@ fn _xa_parse_delim(spec): i64 {
     var base: i64 = 8;
     var i: i64 = 1;
     if (c1 == 120) { base = 16; i = 2; }
-    elif (c1 < 48 || c1 > 57) { _xa_delim_error(spec, "."); }
+    elif (c1 < 48 || c1 > 57) { _xa_bad_delim("invalid escape sequence as the input delimiter:", spec); }
     var v: i64 = 0;
     var more: i64 = 1;
     while (more == 1) {
@@ -907,20 +867,13 @@ fn _xa_parse_delim(spec): i64 {
         else {
             v = v * base + d;
             if (v > 255) {
-                if (base == 16) { _xa_delim_error(spec, "; character values must not exceed ff."); }
-                _xa_delim_error(spec, "; character values must not exceed 377.");
+                _xa_bad_delim("the input delimiter must not exceed \\xff or \\377:", spec);
             }
             i = i + 1;
         }
     }
     if (load8(spec + i) != 0) {
-        var t = alloc(strlen(spec) + 64);
-        var lead = "; trailing characters ";
-        memcpy(t, lead, strlen(lead));
-        var tl = strlen(spec + i);
-        memcpy(t + strlen(lead), spec + i, tl);
-        memcpy(t + strlen(lead) + tl, " not recognised.", 17);
-        _xa_delim_error(spec, t);
+        _xa_bad_delim("trailing characters after the escape sequence in the input delimiter:", spec);
     }
     return v;
 }
@@ -928,67 +881,26 @@ fn _xa_parse_delim(spec): i64 {
 # -n, -L, -I and -s IN THE ORDER GIVEN — GNU's option loop, so an option that
 # overrides an earlier one says so, and the last of -n, -L and -I wins.
 fn _xa_walk_options(posix_max): i64 {
-    var av = kriya_expanded_argv();
-    var n = kriya_expanded_argc();
-    var i: i64 = 1;
-    while (i < n) {
-        var tok = load64(av + i * 8);
-        var step: i64 = 1;
-        var val: i64 = 0;
-        var which: i64 = 0;
-        if (streq(tok, "--") == 1) { i = n; }
-        elif (streq(tok, "-0") == 1 || streq(tok, "--null") == 1) {
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_xa_spec);
+    while (o >= 0) {
+        var val = kriya_opt_value();
+        if (o == _xa_zero_idx) {
             # -0 and -d are last-wins against each other, as in GNU.
             _xa_null_mode = 1;
             _xa_delim = 0;
-        } else {
-            var k = _xa_is_opt(tok, 110, "max-args");
-            if (k > 0) { which = 110; }
-            else {
-                k = _xa_is_opt(tok, 76, "max-lines");
-                if (k > 0) { which = 76; }
-                else {
-                    k = _xa_is_opt(tok, 73, "replace");
-                    if (k > 0) { which = 73; }
-                    else {
-                        k = _xa_is_opt(tok, 115, "max-chars");
-                        if (k > 0) { which = 115; }
-                        else {
-                            k = _xa_is_opt(tok, 100, "delimiter");
-                            if (k > 0) { which = 100; }
-                            else {
-                                k = _xa_is_opt(tok, 80, "max-procs");
-                                if (k > 0) { which = 80; }
-                            }
-                        }
-                    }
-                }
-            }
-            if (which != 0) {
-                if (k == 1) { val = load64(av + (i + 1) * 8); step = 2; }
-                else {
-                    var e: i64 = 2;
-                    while (load8(tok + e) != 61) { e = e + 1; }
-                    val = tok + e + 1;
-                }
-            } elif (load8(tok) == 45) {
-                # Any other option that takes a value takes the next token.
-                if (load8(tok + 1) != 45) {
-                    if (kriya_short_type(_xa_spec, load8(tok + 1)) > 0) { step = 2; }
-                }
-            }
         }
-        if (which == 73) {
+        if (o == _xa_I_idx) {
             _xa_repl = val;
             if (_xa_args_per != 0) { _xa_exclusive("--replace/-I/-i", "--max-args"); _xa_args_per = 0; }
             if (_xa_lines_per != 0) { _xa_exclusive("--replace/-I/-i", "--max-lines"); _xa_lines_per = 0; }
         }
-        if (which == 76) {
+        if (o == _xa_L_idx) {
             _xa_lines_per = _xa_parse_num(val, 76, 1, 0 - 1, 1);
             if (_xa_args_per != 0) { _xa_exclusive("-L", "--max-args"); _xa_args_per = 0; }
             if (_xa_repl != 0) { _xa_exclusive("-L", "--replace"); _xa_repl = 0; }
         }
-        if (which == 110) {
+        if (o == _xa_n_idx) {
             _xa_args_per = _xa_parse_num(val, 110, 1, 0 - 1, 1);
             if (_xa_lines_per != 0) { _xa_exclusive("--max-args/-n", "--max-lines"); _xa_lines_per = 0; }
             if (_xa_repl != 0) {
@@ -998,18 +910,18 @@ fn _xa_walk_options(posix_max): i64 {
                 else { _xa_exclusive("--max-args/-n", "--replace"); _xa_repl = 0; }
             }
         }
-        if (which == 115) {
+        if (o == _xa_s_idx) {
             _xa_arg_max = _xa_parse_num(val, 115, 1, posix_max, 0);
         }
-        if (which == 100) {
+        if (o == _xa_d_idx) {
             _xa_null_mode = 1;
             _xa_delim = _xa_parse_delim(val);
         }
-        if (which == 80) {
+        if (o == _xa_P_idx) {
             # GNU's range: 0 (no limit) to INT_MAX, in its words.
             _xa_max_procs = _xa_parse_num(val, 80, 0, 2147483647, 1);
         }
-        i = i + step;
+        o = kriya_opt_next(_xa_spec);
     }
     return 0;
 }
@@ -1064,11 +976,7 @@ fn cmd_xargs(start: i64): i64 {
     # --no-run-if-empty), `xargs head -n 2` ran head with no options, and
     # `ls -1 | xargs rm --` had its `--` GUARD DELETED — handing `rm` a list
     # starting `-r` and recursively deleting what the `--` existed to protect.
-    var cmd_at = kriya_argv_option_end(_xa_spec, start);
-    if (kriya_args_parse_range(_xa_spec, start, cmd_at, 0) != 0) {
-        _xa_note("error: bad option (see ADR 0002 for accepted syntax)");
-        return EXIT_USAGE;
-    }
+    if (kriya_args_parse_lead(_xa_spec, start) != 0) { return EXIT_USAGE; }
     _xa_path_env = getenv("PATH");
 
     # GNU's `bc_init_controlinfo`: what the kernel allows, less the environment.
@@ -1098,21 +1006,18 @@ fn cmd_xargs(start: i64): i64 {
     # -a FILE: items come from FILE and the command KEEPS stdin, as GNU's does; `-a -` is
     # stdin, and then the command reads /dev/null as usual.
     _xa_infd = 0;
+    _xa_inname = "(stdin)";
     _xa_child_flags = K_SPAWN_STDIN_NULL;
     var afile = flags_get_str(_xa_spec, _xa_a_idx);
     if (afile != 0) {
         if (streq(afile, "-") == 0) {
             var afd = k_open(afile, FS_O_CLOEXEC, 0);
             if (afd < 0) {
-                var am = "errno";
-                if (errmsg_is_known(0 - afd) == 1) { am = errmsg_for(0 - afd); }
-                var amsg = alloc(strlen(am) + 32);
-                memcpy(amsg, "cannot open input file: ", 24);
-                memcpy(amsg + 24, am, strlen(am) + 1);
-                report_note("xargs", afile, amsg);
+                errmsg_report("xargs", afile, 0 - afd);
                 return EXIT_FAILURE;
             }
             _xa_infd = afd;
+            _xa_inname = afile;
             _xa_child_flags = 0;
         }
     }
@@ -1133,10 +1038,9 @@ fn cmd_xargs(start: i64): i64 {
     if (_xa_repl != 0) { _xa_exit_x = 1; _xa_rplen = strlen(_xa_repl); }
     if (_xa_lines_per > 0) { _xa_exit_x = 1; }
 
-    # The command: argv VERBATIM from `cmd_at` — these tokens were never
-    # interpreted, so `-r`, `-n 2` and `--` reach the child as typed.
-    var argv_n = kriya_argv_count();
-    var ncmd = argv_n - cmd_at;
+    # The command: the operands, which end the options, so `-r`, `-n 2` and `--` among them reach
+    # the child as typed.
+    var ncmd = flags_positional_count(_xa_spec);
     var cmdv = alloc(8);
     if (ncmd <= 0) {
         store64(cmdv, "echo");
@@ -1145,7 +1049,7 @@ fn cmd_xargs(start: i64): i64 {
         cmdv = alloc(ncmd * 8);
         var ci: i64 = 0;
         while (ci < ncmd) {
-            store64(cmdv + ci * 8, kriya_arg(cmd_at + ci));
+            store64(cmdv + ci * 8, flags_positional(_xa_spec, ci));
             ci = ci + 1;
         }
     }
@@ -1206,11 +1110,6 @@ fn cmd_xargs(start: i64): i64 {
             }
         }
     }
-    if (_xa_parallel == 1) {
-        _xa_wait_all();
-        if (_xa_abort != 0) { return _xa_abort; }
-    }
-    if (_xa_child_error != 0) { return _xa_child_error; }
-    if (_xa_read_failed == 1) { return EXIT_FAILURE; }
-    return EXIT_SUCCESS;
+    _xa_quit(_xa_read_failed);
+    return 0;
 }

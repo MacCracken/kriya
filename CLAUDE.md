@@ -87,11 +87,11 @@ Each symlink is a separate command; the dispatcher reads `argv[0]` to determine 
 - **Do not commit or push** — the user handles all git operations
 - **NEVER use `gh` CLI** — use `curl` to the GitHub API if needed
 - Do not skip tests before claiming changes work
-- **No `sys_system()`** — `kriya` utilities never shell out via `system()`. Use `exec_vec()` with explicit argv where exec is required (e.g. `xargs`, `find -exec`)
+- **No `sys_system()`** — `kriya` utilities never shell out via `system()`. Run a command through `src/lib/spawn.cyr` with explicit argv where exec is required (`xargs`, `find -exec`, `env`)
 - Do not trust external data — every file path from argv is validated, no `../` escape on bounded operations
 - Do not use `break` in while loops with `var` declarations — use flag + `continue`
 - **Match POSIX exit codes** — `0` success, `1` general failure, `2` usage error, plus utility-specific codes per the POSIX manual page; capture deviations in an ADR
-- **No silent file overwrites without `-f`** — `cp`, `mv` prompt or error by default; `-f` overrides
+- **No silent file overwrites by `cp` without `-f`** — it errors by default. `mv` replaces, as POSIX says (ADR 0024)
 - **`rm` is the most dangerous utility** — extra care: no recursive operation without `-r`, no force without `-f`, and it refuses to operate on `/` even with `-rf` — there is no `--no-preserve-root` escape hatch (ADR 0004)
 - Do not hardcode toolchain version in CI YAML — `cyrius = "X.Y.Z"` in `cyrius.cyml` is the source of truth
 - **If a utility grows past ~400 LOC**, propose splitting it out as its own repo. Don't let one utility dominate the multi-tool
@@ -132,11 +132,11 @@ Each symlink is a separate command; the dispatcher reads `argv[0]` to determine 
 
 Standard first-party checklist (see [first-party-standards § Security Hardening](https://github.com/MacCracken/agnosticos/blob/main/docs/development/planning/first-party-standards.md#security-hardening-required-before-every-release)) with kriya-specific emphasis:
 
-- **Path traversal** — every file path from argv passes `path_normalize()` + bounded checks. `rm -rf /` is the canonical example of what NOT to be possible by accident
+- **Path traversal** — an operand that a utility removes recursively is checked first: `rm` and `find -delete` refuse a protected directory by identity and by text (`src/lib/protected.cyr`, ADR 0004), and `cp` and `mv` refuse a directory into itself. `rm -rf /` is the canonical example of what NOT to be possible by accident
 - **TOCTOU** — `cp`, `mv`, `rm` paths use `*at()` syscall variants where available to avoid time-of-check-to-time-of-use races
 - **Buffer safety** — every `var buf[N]` verified: N is BYTES, max access < N
-- **Signal handling** — long-running utilities (`find`, `xargs`) handle SIGINT cleanly (don't leave half-modified state)
-- **Symlink awareness** — by default, kriya utilities do NOT follow symlinks on destructive operations (`rm`, `mv` of directories); `-L` opts in
+- **Signal handling** — kernel defaults, no handlers (architecture 002). What a signal may interrupt must be safe to leave half done: no state is removed before its replacement is whole
+- **Symlink awareness** — by default, kriya utilities do NOT follow symlinks on destructive operations (`rm`, `mv` of directories), and no flag opts in (ADR 0003)
 
 ## Documentation
 

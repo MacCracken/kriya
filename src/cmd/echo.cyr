@@ -66,10 +66,6 @@ fn _echo_esc_mode(): i64 {
 # the remainder of this string, every later operand, and the trailing
 # newline — and still exits 0. That is why the verdict is returned to the
 # caller instead of handled locally.
-#
-# Literal runs are written in one go rather than byte-at-a-time, so an
-# operand with no backslash in it costs exactly the one write it did before
-# `-e` existed.
 fn _echo_emit_escaped(arg): i64 {
     var slen = strlen(arg);
     var mode = _echo_esc_mode();
@@ -159,6 +155,8 @@ fn cmd_echo(start: i64): i64 {
 fn echo_help_declare(): i64 {
     help_begin("echo", "Print arguments separated by spaces.",
       "echo [-neE] [STRING...]");
+    help_exit(1, "a write error");
+    help_exit(2, "an unknown --help=FORMAT");
     help_positional(0, HELP_POS_UNBOUNDED, "STRING");
     help_example("echo hello");
     help_example("echo -n no-newline");

@@ -318,6 +318,19 @@ expect_eq "a colon in the name is quoted"    "1" \
 expect_eq "...and GNU quotes it too"         "1" \
           "$(readlink -v 'rlq/a:b' 2>&1 | grep -c "'rlq/a:b'")"
 
+# --- 1.9.5: a result longer than 16 KiB ---
+_long=$(printf '%0200d/' 0 $(seq 1 199) | tr -d '\n')
+same_rl "readlink -m of 40,000 bytes" -m "$_long"
+same_rl "...without a newline"        -nm "$_long"
+
+# --- 1.9.5: what --help says of -n and -z ---
+# ⛔ It said -n leaves out the newline "of final output", and with two operands every one is printed;
+# the comment beside it said -z overrides -n.
+ln -s a h1; ln -s b h2
+expect_eq "-n is for one FILE" "a b" "$(echo $("$BIN" readlink -n h1 h2))"
+expect_eq "...and beats -z"    "a" "$("$BIN" readlink -zn h1 | od -An -c | tr -d ' ')"
+expect_eq "--help says so"     "1" "$("$BIN" readlink --help | grep -c 'no-newline .*one FILE only')"
+
 # --- summary ---
 TOTAL=$((PASS + FAIL))
 if [ "$SKIP" -gt 0 ]; then

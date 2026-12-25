@@ -2,9 +2,9 @@
 # smoke-seq.sh — behavioural test for `kriya seq`.
 #
 # Compares output cell-by-cell against GNU `seq` for every shipped
-# combination of shape (1 / 2 / 3 operands), flag (-s, -w), sign,
+# combination of shape (1 / 2 / 3 operands), flag (-s, -w, -f), sign,
 # direction, and edge cases (zero increment, descending direction,
-# negative bounds, double-dash). Asserts the deferred -f path errors.
+# negative bounds, double-dash).
 
 set -e
 
@@ -184,6 +184,58 @@ done
 expect_eq "seq -f %f 1e-4950 1" "$(printf '0.000000\n1.000000')" "$("$BIN" seq -f %f 1e-4950 1)"
 expect_eq "seq -s, 0.5 0.5 2" "$(seq -s, 0.5 0.5 2)" "$("$BIN" seq -s, 0.5 0.5 2)"
 expect_eq "seq -s '' 0 0.5 1" "$(seq -s '' 0 0.5 1)" "$("$BIN" seq -s '' 0 0.5 1)"
+
+# --- 1.9.5: which arguments are numbers ---
+# ⛔ `-.5` was an unknown option, and `-inf` was one wherever it stood.
+for _a in "-.5 1" "-.5 .5 .5" "1 -.5 -1" "-w -.5 .5 1" "-- -.5 1" "-w -- -3 3" "-s : -3 -1" "-s: -5 -4" \
+          "+1 3" "-1.5e0 .5 0" "1 0x1p1 9" "0x1p-2 -.25e1 -5"; do
+    # shellcheck disable=SC2086
+    expect_eq "seq $_a" "$(seq $_a)" "$(timeout 10 "$BIN" seq $_a 2>&1)"
+done
+for _a in "1 -1 -inf" "1 -1 -INFINITY" "0 -.5 -inf"; do
+    # shellcheck disable=SC2086
+    expect_eq "seq $_a" "$(seq $_a 2>/dev/null | head -5)" "$(timeout 10 "$BIN" seq $_a 2>/dev/null | head -5)"
+done
+expect_exit "seq -inf 1: options come first, as in GNU" 2 "$BIN" seq -inf 1
+expect_exit "seq 1 -nan 3"             2 "$BIN" seq 1 -nan 3
+expect_exit "seq -s with no value"     2 "$BIN" seq -s
+expect_exit "seq with four operands"   2 "$BIN" seq 1 2 3 4
+expect_exit "seq with none"            2 "$BIN" seq
+# ⚠ kriya's own (ADR 0002): an option may follow the operands.
+expect_eq "seq 8 10 -w" "$(seq -w 8 10)" "$("$BIN" seq 8 10 -w)"
+expect_eq "seq -s: --help is the help" "NAME" "$("$BIN" seq -s: --help | head -1)"
+
+# --- 1.9.5: a width or a precision no int holds ---
+# ⛔ `-f %2147483648f` printed two gigabytes of blanks.
+for _f in %2147483648f %.2147483648f %99999999999999999999g %.99999999999999999999e; do
+    rc=0; timeout 20 "$BIN" seq -f "$_f" 1 2>/dev/null | head -c 10 > n || true
+    timeout 20 "$BIN" seq -f "$_f" 1 > /dev/null 2>&1 || rc=$?
+    expect_eq "seq -f $_f" "2, 0 bytes" "$rc, $(wc -c < n | tr -d ' ') bytes"
+done
+# ⛔ And the largest that is one, under a memory limit: its zeros were held in a string.
+rc=0; (ulimit -v 400000; timeout 30 "$BIN" seq -f %.300000000f 1 2>/dev/null | head -c 4) > n || rc=$?
+expect_eq "seq -f %.300000000f 1 under a limit" "1.00" "$(cat n)"
+rc=0; (ulimit -v 400000; timeout 30 "$BIN" seq -f %.300000000f 1 > /dev/null 2>&1) || rc=$?
+expect_eq "...and it ends well" "0" "$rc"
+
+# --- 1.9.5: a -w pad wider than any fixed buffer ---
+# ⛔ The zeros went past the end of 8 KiB. The operands' text sets the width.
+for _w in 8180 8192 9000 100000; do
+    _o=$(printf '%0*d' "$_w" 3)
+    expect_eq "seq -w to $_w digits" "$(seq -w 1 "$_o" | cksum)" "$("$BIN" seq -w 1 "$_o" | cksum)"
+    expect_eq "seq -w -- -1 to $_w digits" "$(seq -w -- -1 "$_o" | cksum)" "$("$BIN" seq -w -- -1 "$_o" | cksum)"
+    expect_eq "seq -s of $_w bytes" "$(seq -s "$_o" -1 3 | cksum)" "$("$BIN" seq -s "$_o" -1 3 | cksum)"
+done
+# Past INT_MAX GNU prints with %g; kriya wrote zeros until the disk was full.
+expect_eq "seq -w 0e9999999999 1" "$(seq -w 0e9999999999 1)" "$(timeout 10 "$BIN" seq -w 0e9999999999 1 | head -c 100)"
+
+# --- 1.9.5: numbers long enough to leave the block they are collected in ---
+for _a in "1 70000" "0 7 1000000" "-70000 70000" "70000 -3 -70000" "-w 1 70000" "0 1000 90000000" \
+          "99999999999999999990 100000000000000000200" "9223372036854775800 9223372036854775807" \
+          "-9223372036854775800 -1 -9223372036854775808" "-s , 1 40000" "-s abc 1 40000"; do
+    # shellcheck disable=SC2086
+    expect_eq "seq $_a" "$(seq $_a | cksum)" "$(timeout 20 "$BIN" seq $_a | cksum)"
+done
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

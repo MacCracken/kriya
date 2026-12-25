@@ -418,6 +418,7 @@ xsame "-d '\\n' keeps blanks"         'a b\n\nc\n'    -d '\n' printf '[%s]'
 xsame "-d: quotes are bytes"         "'a' \"b\""     -d ' ' printf '[%s]'
 xsame "-d '\\t'"                      'a\tb'          -d '\t' printf '[%s]'
 xsame "-d '\\x41' (hex)"              'aAbAc'         -d '\x41' printf '[%s]'
+xsame "-d '\\x4F' (a capital digit)"   'aObOc'         -d '\x4F' printf '[%s]'
 xsame "-d '\\101' (octal)"            'aAbAc'         -d '\101' printf '[%s]'
 xsame "-d '\\0' is -0"                'a\000b'        -d '\0' printf '[%s]'
 xsame "-d '\\\\' (backslash)"          'a\\b'          -d '\\' printf '[%s]'
@@ -500,20 +501,27 @@ xp_sorted() {
     expect_eq "$_n (exit|sorted stdout)" "$_g|$_go" "$_k|$_ko"
 }
 xp_sorted "-P: exit 3 everywhere is 123"      'a\nb\nc\n'   -P 3 -n1 sh -c 'exit 3' sh
-# ⚠ 255 stops new starts, but the command already running finishes first. The 255 exits at
-# once and the others sleep, so which one is reaped first is not a race: exactly one `ran 0`.
-# shellcheck disable=SC2016
-xp_sorted "-P: a 255 lets the running one finish, 124" '255\n0\n0\n0\n' -P 2 -n1 sh -c '[ "$1" = 255 ] && exit 255; sleep 0.5; echo ran $1' sh
-# shellcheck disable=SC2016
-# ...and xargs EXITS only once that command has finished. (Captured output cannot show it: a
-# command left running keeps the pipe open, so the output arrives either way.)
-for _x in xargs "$BIN"; do
-    rm -f xp255.out
-    # shellcheck disable=SC2016
-    ( printf '255\n0\n0\n0\n' | if [ "$_x" = xargs ]; then xargs -P 2 -n1 sh -c '[ "$1" = 255 ] && exit 255; sleep 0.5; : > xp255.out' sh; else "$_x" xargs -P 2 -n1 sh -c '[ "$1" = 255 ] && exit 255; sleep 0.5; : > xp255.out' sh; fi >/dev/null 2>&1 ) || true
-    if [ "$_x" = xargs ]; then _gw=$( [ -e xp255.out ] && echo waited || echo did-not-wait ); else _kw=$( [ -e xp255.out ] && echo waited || echo did-not-wait ); fi
-done
-expect_eq "-P: after a 255, xargs exits once the running command is done (GNU too)" "waited|waited" "$_gw|$_kw"
+# ⚠ 255 stops new starts, but the command already running finishes first. The one that exits 255
+# waits for the other to have started: a command that ends before the next begins is all there is
+# to wait for, and nothing else runs (GNU too).
+cat > xp255.sh <<'X'
+if [ "$1" = 255 ]; then
+    _w=0; while [ ! -e xp255.on ] && [ $_w -lt 100 ]; do sleep 0.05; _w=$((_w + 1)); done
+    exit 255
+fi
+: > xp255.on; sleep 0.5; echo "ran $1"; : > xp255.out
+X
+xp_255() {
+    rm -f xp255.on xp255.out
+    _r=0; _o=$(printf '255\n0\n0\n0\n' | timeout 60 "$@" -P 2 -n1 sh xp255.sh 2>/dev/null) || _r=$?
+    # ...and xargs EXITS only once that command has finished. Captured output cannot show it (a
+    # command left running keeps the pipe open), so a second run writes to none.
+    rm -f xp255.on xp255.out
+    printf '255\n0\n0\n0\n' | timeout 60 "$@" -P 2 -n1 sh xp255.sh >/dev/null 2>&1 || true
+    printf '%s|%s|%s' "$_r" "$_o" "$( [ -e xp255.out ] && echo waited || echo did-not-wait )"
+}
+expect_eq "-P: after a 255 the running command finishes, and nothing else starts (GNU)" "124|ran 0|waited" "$(xp_255 xargs)"
+expect_eq "-P: after a 255 the running command finishes, and nothing else starts" "124|ran 0|waited" "$(xp_255 "$BIN" xargs)"
 xp_sorted "-P: a signal is 125"               'a\nb\n'      -P 2 -n1 sh -c 'kill -9 $$' sh
 xp_sorted "-P: a missing command is 127"      'a\nb\nc\nd\n' -P 2 -n1 nosuch-cmd-1-8-2
 xp_sorted "-P with -I"                        'a\nb\nc\n'   -P 3 -I{} echo x{}
@@ -531,32 +539,189 @@ _k=0; _ke=$(printf 'a\n' | setsid "$BIN" xargs -p echo 2>&1) || _k=$?
 expect_eq "-p with no terminal: exit 1, nothing asked or run" "1|kriya xargs: /dev/tty: no such device or address" "$_k|$_ke"
 _k=0; (printf '' | setsid "$BIN" xargs -p -r echo >/dev/null 2>&1) || _k=$?
 expect_eq "-p with -r and no input never needs the terminal" "0" "$_k"
-if script -qec true /dev/null >/dev/null 2>&1; then
-    xp_tty() {
-        _ans=$1; shift
-        printf "$_ans" | script -qec "printf 'a\\nb\\nc\\n' | $*" /dev/null 2>&1 | tr -d '\r' | grep -v '^y$\|^n$\|^yes$\|^$'
-    }
-    expect_eq "-p on a terminal: GNU's prompt and answers, byte for byte" \
-        "$(xp_tty 'y\nn\nyes\n' xargs -p -n1 echo RAN)" "$(xp_tty 'y\nn\nyes\n' "'$BIN'" xargs -p -n1 echo RAN)"
+if command -v python3 >/dev/null 2>&1; then
+    # xp_tty 'ANSWER|ANSWER…' COMMAND...: what COMMAND, given the items a, b and c, writes to a terminal
+    # whose user types each answer once its prompt is there, and the end of input after the last.
+    # ⚠ Not script(1): it types them all at once, and the terminal echoes them before or after a prompt
+    # as the scheduler has it, so that GNU's xargs did not always equal itself.
+    cat > xp_tty.py <<'X'
+import os, pty, signal, sys, termios
+signal.alarm(30)
+answers = sys.argv[1].encode().split(b'|') if sys.argv[1] else []
+pid, fd = pty.fork()
+if pid == 0:
+    t = termios.tcgetattr(0)
+    t[1] &= ~termios.OPOST
+    t[3] &= ~termios.ECHO
+    termios.tcsetattr(0, termios.TCSANOW, t)
+    os.execvp('sh', ['sh', '-c', sys.argv[2]])
+out = b''
+while True:
+    try: b = os.read(fd, 65536)
+    except OSError: break
+    if not b: break
+    out += b
+    if out.endswith(b'?...'):
+        os.write(fd, answers.pop(0) + b'\n' if answers else b'\x04')
+os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+X
+    xp_tty() { _ans=$1; shift; python3 -I xp_tty.py "$_ans" "printf 'a\\nb\\nc\\n' | $*"; }
+    expect_eq "-p: a yes, a no and another yes" "$(printf 'echo RAN a?...RAN a\necho RAN b?...echo RAN c?...RAN c')" \
+        "$(xp_tty 'y|n|yes' "'$BIN'" xargs -p -n1 echo RAN)"
+    # ⚠ In `nyyy` every byte past the first would be a yes to the next prompt. When every command is
+    # declined, GNU asks once more, for the bare one.
+    for _a in "y|n|yes" "Y|N|n" "nyyy|n|n|n" "n|n|n|n" " y|y|"; do
+        expect_eq "-p on a terminal answered [$_a]: GNU's prompts, byte for byte" \
+            "$(xp_tty "$_a" xargs -p -n1 echo RAN)" "$(xp_tty "$_a" "'$BIN'" xargs -p -n1 echo RAN)"
+    done
+    # The end of the terminal's input is no. ⚠ GNU stops there with "Failed to read from standard input".
+    expect_eq "-p: a yes, then the end of the terminal's input" "$(printf 'echo RAN a?...RAN a\necho RAN b?...echo RAN c?...')" \
+        "$(xp_tty 'y' "'$BIN'" xargs -p -n1 echo RAN)"
     expect_eq "-p: declining the only command asks nothing more, as GNU" \
-        "$(xp_tty 'n\nn\n' xargs -p echo RAN)" "$(xp_tty 'n\nn\n' "'$BIN'" xargs -p echo RAN)"
+        "$(xp_tty 'n' xargs -p echo RAN)" "$(xp_tty 'n' "'$BIN'" xargs -p echo RAN)"
     expect_eq "-p with -t prints the line once, as the prompt" \
-        "$(xp_tty 'y\n' xargs -p -t echo)" "$(xp_tty 'y\n' "'$BIN'" xargs -p -t echo)"
-    expect_eq "-p: when every command is declined, GNU asks once more for the bare one" \
-        "$(xp_tty 'n\nn\nn\nn\n' xargs -p -n1 echo RAN)" "$(xp_tty 'n\nn\nn\nn\n' "'$BIN'" xargs -p -n1 echo RAN)"
+        "$(xp_tty 'y' xargs -p -t echo)" "$(xp_tty 'y' "'$BIN'" xargs -p -t echo)"
     # ⚠ Under -P a child can write INTO a prompt (both GNU's and kriya's go out in pieces), so
     # the children write to a file and the terminal holds the prompts alone.
     printf 'echo "RAN $1" >> xp_par.out\n' > xp_par.sh
     xp_par() {
         rm -f xp_par.out
-        _t=$(xp_tty 'y\ny\ny\n' "$@" xargs -p -P 2 -n1 sh xp_par.sh)
+        _t=$(xp_tty 'y|y|y' "$@" xargs -p -P 2 -n1 sh xp_par.sh)
         printf '%s|%s' "$(printf '%s' "$_t" | grep -o 'sh xp_par.sh [abc]?\.\.\.' | wc -l | tr -d ' ')" \
             "$(sort xp_par.out 2>/dev/null | tr '\n' ' ')"
     }
     expect_eq "-p with -P 2: asks in turn, runs them all" "$(xp_par)" "$(xp_par "'$BIN'")"
 else
-    echo "skip: no usable script(1) -- the -p terminal cases are not exercised"
+    echo "skip: no python3 -- the -p terminal cases are not exercised"
 fi
+
+# --- 1.9.5: what a command's end means, and who is waited for ---------------
+
+# `xall NAME INPUT ARGS...`: stdout and the exit status against GNU's, as xsame, and the number of
+# lines on stderr.
+xall() {
+    _n=$1; _i=$2; shift 2
+    _k=0; _ko=$(printf "$_i" | timeout 60 "$BIN" xargs "$@" 2>xa_k.err) || _k=$?
+    _g=0; _go=$(printf "$_i" | xargs "$@" 2>xa_g.err) || _g=$?
+    expect_eq "$_n (exit|stdout|lines on stderr)" "$_g|$_go|$(wc -l < xa_g.err | tr -d ' ')" \
+        "$_k|$_ko|$(wc -l < xa_k.err | tr -d ' ')"
+}
+# ⚠ The kernel throws a command's status away when SIGCHLD is ignored, as under `trap '' CHLD` and
+# some service managers. ⛔ Every command then counted as failed: 123 whatever it returned.
+# ⚠ `env --ignore-signal`, not `trap '' CHLD` in a shell: dash keeps SIGCHLD for itself, and a program
+# it starts then gets the default. The first case is that the signal really is ignored.
+_chld() { env --ignore-signal=CHLD "$@"; }
+expect_eq "SIGCHLD ignored: it is" "yes" \
+    "$(case $(_chld grep SigIgn /proc/self/status) in *[13579bdf]????) echo yes ;; esac)"
+for _c in true false; do for _p in 1 3; do
+    _g=0; printf 'a\nb\nc\n' | _chld xargs -n1 -P "$_p" "$_c" || _g=$?
+    _k=0; printf 'a\nb\nc\n' | _chld "$BIN" xargs -n1 -P "$_p" "$_c" 2>/dev/null || _k=$?
+    expect_eq "SIGCHLD ignored: $_c under -P $_p" "$_g" "$_k"
+done; done
+# xargs can have a child it did not start: the shell that execs it leaves its background job behind,
+# as `xargs -P4 cmd < <(producer)` does. ⛔ That child's status was taken for a command's, and its
+# end for a free slot, so xargs returned with a command still running.
+rm -f fc.out
+_k=0; printf 'a\nb\n' > fc.in
+sh -c '(sleep 0.2; exit 7) & exec "$@" < fc.in' sh "$BIN" xargs -P 2 -n1 sh -c 'sleep 0.6; echo "$1" >> fc.out' sh || _k=$?
+expect_eq "-P with a child that is not a command's (exit|commands done)" "0|2" "$_k|$(wc -l < fc.out | tr -d ' ')"
+# A command that ended is taken in before the next one starts. ⛔ With slots to spare it was not, and
+# the commands after a 255 still ran.
+for _p in 0 4; do
+    _k=0; _ko=$( { echo 255; sleep 0.5; echo 1; echo 2; } | "$BIN" xargs -P $_p -n1 sh -c '[ "$1" = 255 ] && exit 255; echo "ran $1"' sh 2>/dev/null) || _k=$?
+    expect_eq "-P $_p: nothing starts after a 255, slots to spare or not" "124|" "$_k|$_ko"
+done
+if [ -r /proc/self/stat ]; then
+    # ⚠ `last` starts once the others have ended, and the input ends only once it has counted: at the
+    # end of its input xargs waits for all it started, and no version leaves a zombie then.
+    xz_wait() { _w=0; while [ "$(ls xz | grep -c "$1")" -lt "$2" ] && [ $_w -lt 200 ]; do sleep 0.05; _w=$((_w + 1)); done; }
+    mkdir xz
+    # shellcheck disable=SC2016
+    _o=$( { seq 1 20; xz_wait '[0-9]' 20; sleep 0.3; echo last; xz_wait last 1; } | "$BIN" xargs -P 0 -n1 sh -c '
+        if [ "$1" = last ]; then
+            cat /proc/[0-9]*/stat 2>/dev/null | sed "s/^.*) //" | awk -v p=$PPID "\$1 == \"Z\" && \$2 == p" | wc -l
+        fi
+        : > "xz/$1"' sh | tr -d ' ')
+    expect_eq "-P 0: no finished command is left a zombie" "0" "$_o"
+fi
+# The last command counts like the rest, with nothing to start after it.
+xall "-P: a 255 from the only command"  '255\n'                 -P 2 -n1 sh -c 'exit $1' sh
+xall "-P: a failure from the last one"  '0\n0\n7\n'            -P 2 -n1 sh -c 'exit $1' sh
+# ⛔ A command does not read xargs's own input: one that reads its stdin would eat the arguments of
+# those after it. ⚠ The input must be longer than what xargs reads ahead.
+expect_eq "a command that reads its stdin takes no arguments away" "60000" \
+    "$(seq 1 60000 > si.in; "$BIN" xargs -n 5000 sh -c 'cat > /dev/null; echo $#' sh < si.in | awk '{ s += $1 } END { print s }')"
+# A failure before the end is not lost behind the reason xargs stopped. ⛔ These exited 1, and under -P
+# with a command still running.
+xall "a quote after a failed command"      "a\nb\n'c\n"              -n1 false
+xall "a quote after a good command"        "a\nb\n'c\n"              -n1 true
+xall "an item too long after a failure"    'aa\nbb\ncccccccccccccccccc\n' -s 14 -n1 false
+xall "a line too long under -I, after one" 'a\nbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' -s 20 -I{} false {}
+xall "a quote, and the last command fails" "a b 'c\n"                sh -c 'echo "$@"; exit 4' sh
+# ⛔ The last command's 255 ended xargs before it had said the input was cut short.
+xall "a quote, and the last command is 255" "a b 'c\n"               sh -c 'echo "$@"; exit 255' sh
+xall "a quote, and the last is killed"     "a b 'c\n"                sh -c 'echo "$@"; kill -9 $$' sh
+xall "-P: a quote waits for what runs"     "a\n'b\n"                 -P 2 -n1 sh -c 'sleep 0.3; echo "done $1"; exit 3' sh
+printf '#!/bin/sh\nmv xgone.sh xgone.old\nexit 1\n' > xgone.sh; chmod +x xgone.sh
+_g=0; printf 'a\nb\n' | xargs -n1 ./xgone.sh 2>/dev/null || _g=$?
+mv xgone.old xgone.sh
+_k=0; printf 'a\nb\n' | "$BIN" xargs -n1 ./xgone.sh 2>/dev/null || _k=$?
+expect_eq "a failure, then a command that is not there" "$_g|123" "$_k|$_k"
+# 125 wins over 124, whichever came first, and both are said. ⚠ Not asked of the GNU at hand: findutils
+# 4.9 (Ubuntu 24.04) stops at the first of the two, 4.10 and 4.11 answer this.
+for _c in '[ "$1" = 1 ] && { sleep 0.2; exit 255; }; sleep 0.6; kill -9 $$' \
+          '[ "$1" = 1 ] && { sleep 0.2; kill -9 $$; }; sleep 0.6; exit 255'; do
+    _k=0; _ke=$(printf '1\n2\n' | "$BIN" xargs -P 2 -n1 sh -c "$_c" sh 2>&1) || _k=$?
+    expect_eq "-P: a 255 and a kill, $_c" \
+        "125|kriya xargs: sh: exited with status 255; aborting kriya xargs: sh: terminated by signal 9 " \
+        "$_k|$(printf '%s\n' "$_ke" | sort | tr '\n' ' ')"
+done
+
+# ⛔ A command line under -I runs whole or not at all. The kernel refuses one argument past 128 KiB,
+# and the retry with fewer ran commands nobody wrote, the last of them named by an argument.
+mkdir -p xbig; printf '#!/bin/sh\necho "RAN $#"\n' > xbig/show; chmod +x xbig/show
+_k=0; _ko=$( { head -c 140000 /dev/zero | tr '\0' a; echo; } | "$BIN" xargs -s 200000 -I{} xbig/show 1 2 3 4 5 6 {} 2>xbig/err) || _k=$?
+expect_eq "-I with an argument the kernel refuses" \
+    "1||kriya xargs: can't call exec() due to argument size restrictions" "$_k|$_ko|$(cat xbig/err)"
+
+# No descriptor for the pipe a fork needs: said once, with the reason, and nothing more is tried.
+_k=0; _ke=$(printf 'a\nb\n' | sh -c 'ulimit -n 3; exec "$@"' sh "$BIN" xargs -n1 echo ran 2>&1) || _k=$?
+expect_eq "no room to start a command" "1|kriya xargs: cannot fork: too many open files" "$_k|$_ke"
+
+# The environment needs no /proc and no descriptor.
+_k=0; _ko=$(printf 'a\n' | sh -c 'ulimit -n 5; XV=1 exec "$@"' sh "$BIN" xargs sh -c 'echo "$XV $0"' 2>&1) || _k=$?
+expect_eq "the command's environment" "0|1 a" "$_k|$_ko"
+
+# -E: the item is compared as the command would get it, so up to a NUL.
+xsame "-E with a NUL after the string"     'a\nSTOP\0x\nb\n'        -E STOP echo
+xsame "-E with a NUL before its end"       'a\nST\0OP\nb\n'         -E STOP echo
+# The values of options are not options.
+xsame "-E --version"                       'a\n--version\nb\n'      -E --version echo
+xsame "-I --help"                          'a\n'                     -I --help echo x--helpx
+printf 'f1\nf2\n' > ./-n
+xsame "--arg-file -n"                      ''                        --arg-file -n echo hi
+xsame "--eof -- -n 1"                      'a b\n'                   --eof -- printf '[%s]'
+_k=0; _ko=$(printf 'a b\nc\n' | "$BIN" xargs --eof -d 2>&1) || _k=$?
+expect_eq "--eof -d: the next word is the value (ADR 0002), not read again as an option" "0|a b c" "$_k|$_ko"
+
+# A read error names the file it was reading.
+_k=0; _ke=$("$BIN" xargs -a xbig echo ran 2>&1 >/dev/null) || _k=$?
+expect_eq "a read error names -a's FILE" "1|kriya xargs: xbig: is a directory" "$_k|$_ke"
+_k=0; _ke=$("$BIN" xargs echo ran 2>&1 >/dev/null < xbig) || _k=$?
+expect_eq "...and stdin as (stdin)" "1|kriya xargs: '(stdin)': is a directory" "$_k|$_ke"
+_k=0; _ke=$("$BIN" xargs false 2>&1 >/dev/null < xbig) || _k=$?
+expect_eq "...and a failed command wins" "123|kriya xargs: '(stdin)': is a directory" "$_k|$_ke"
+
+# 126 for a file that is there and cannot be run, whatever the reason. A script without a `#!`
+# line runs, by /bin/sh, as execvp runs it for GNU (POSIX), and so does anything else the kernel
+# does not know, which the shell then refuses.
+: > noex; printf 'echo "script $*"\nexit 0\n' > nohash; chmod +x nohash
+printf '\177ELFjunk\n' > badelf; chmod +x badelf
+for _c in ./noex ./noex/x ./xbig ./badelf ./nohash; do
+    xsame "xargs $_c" 'a b\n' "$_c"
+done
+expect_eq "xargs with a script with no #! line" "script a b" "$(echo a b | "$BIN" xargs ./nohash 2>&1 || true)"
 
 # --- summary ---------------------------------------------------------
 

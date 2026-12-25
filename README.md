@@ -28,7 +28,7 @@ the rest that an operating system expects to find — sharing one library of pri
   ([ADR 0002](docs/adr/0002-option-parsing-humans-and-agents.md)).
 - **Destructive utilities are conservative.** `rm` refuses `/` with no escape hatch
   ([ADR 0004](docs/adr/0004-rm-refuses-root.md)), `cp` will not replace a file unless told how,
-  and symlinks are not followed on destructive paths unless asked
+  and symlinks are not followed on destructive paths, with no option to change that
   ([ADR 0003](docs/adr/0003-symlink-follow-policy.md)).
 
 ## Utilities

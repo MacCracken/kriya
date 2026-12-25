@@ -36,8 +36,12 @@ fn _vc_suffix_ch(c): i64 {
 
 # The length of the part of `s` (`n` bytes) before its file suffix — gnulib's `file_prefixlen`.
 fn _vc_prefixlen(s, n): i64 {
+    # A suffix starts at a dot, and never at the first byte.
+    var i: i64 = 1;
+    while (i < n && load8(s + i) != 46) { i = i + 1; }
+    if (i >= n) { return n; }
+    i = i - 1;
     var prefixlen: i64 = 0;
-    var i: i64 = 0;
     while (i < n) {
         i = i + 1;
         prefixlen = i;
@@ -76,10 +80,14 @@ fn _vc_order(s, pos, len): i64 {
     return c + 256;
 }
 
-# dpkg's `verrevcmp`, as gnulib modified it.
+# dpkg's `verrevcmp`, as gnulib modified it, after the bytes that are the same in both: a number that
+# they end in the middle of is compared from its start (1.9.5).
 fn _vc_verrevcmp(s1, l1, s2, l2): i64 {
     var p1: i64 = 0;
-    var p2: i64 = 0;
+    while (p1 < l1 && p1 < l2 && load8(s1 + p1) == load8(s2 + p1)) { p1 = p1 + 1; }
+    if (p1 == l1 && p1 == l2) { return 0; }
+    while (p1 > 0 && _vc_isdigit(load8(s1 + p1 - 1)) == 1) { p1 = p1 - 1; }
+    var p2 = p1;
     while (p1 < l1 || p2 < l2) {
         var first_diff: i64 = 0;
         var nd: i64 = 1;

@@ -246,8 +246,8 @@ chmod 755 priv
 # ⚠ THE STRICT MODES ARE UNCHANGED, which is the other half of the fix: only
 # ALLOW_MISSING tolerates a failure, and a loop is still an error without -m.
 expect_exit "plain realpath still refuses a loop"  1 "$BIN" realpath loopa
-expect_eq "...with GNU's exit"                     "$(realpath loopa >/dev/null 2>&1; echo $?)" \
-                                                   "$("$BIN" realpath loopa >/dev/null 2>&1; echo $?)"
+expect_eq "...with GNU's exit"                     "$(realpath loopa >/dev/null 2>&1 && echo 0 || echo $?)" \
+                                                   "$("$BIN" realpath loopa >/dev/null 2>&1 && echo 0 || echo $?)"
 expect_exit "realpath -e still refuses a missing"  1 "$BIN" realpath -e nonexistent
 cd ..
 
@@ -656,6 +656,105 @@ same_rp "a real cluster is still a cluster"     -Ps dlink
 same_rp "...in the other order"                 -sP dlink
 same_rp "a real value is still a value"         --relative-to . -Ps dlink
 cd ..
+
+# --- 1.9.5: a `.` inside a path says nothing about what is before it ---
+# ⛔ Only a final `.` does, in GNU. `realpath -s nope/./x` said *no such file* where `-s nope/x` answered.
+mkdir -p dots/dir; : > dots/file; ln -s dir dots/dlink; ln -s nowhere dots/dang; cd dots
+for _m in -s "-s -e" "-s -m" -L "-L -e" "-L -m" -P -e; do
+    for _o in nope/./x nope//./y/./z nope/. nope/./ nope/./.. nope/./../x file/./x file/. file/./.. dir/./x \
+              dir/. dir/././nope dlink/./nope dlink/. dang/./x dang/. ./nope/./x; do
+        same_rp "realpath $_m $_o" $_m "$_o"
+    done
+done
+cd ..
+
+# --- 1.9.5: a result longer than 16 KiB ---
+# ⛔ The operand could be any length and the answer could not: it had a buffer of 16,384 bytes, and past
+# it `realpath -m` said *file name too long*. The older long-operand cases fold up to a short answer.
+_long=$(printf '%0200d/' 0 $(seq 1 199) | tr -d '\n')
+expect_eq "the operand is past 40,000 bytes" "yes" "$([ ${#_long} -gt 40000 ] && echo yes)"
+for _m in -m "-s -m" "-L -m" -s "-m --relative-to=." "-m --relative-base=/"; do
+    same_rp "realpath $_m of 40,000 bytes" $_m "$_long"
+done
+same_rp "...and its .. come off again" -m "$_long/$(printf '../%.0s' $(seq 1 199))x"
+
+# --- 1.9.5: where the working directory has no name, or one longer than PATH_MAX ---
+# ⛔ The kernel says `(unreachable)/...` for a directory outside the root, and kriya took that for a
+# path: `realpath .` answered `/(unreachable)/...` at exit 0.
+cat > unreach.sh <<'NSEOF'
+cd "$2"; mkdir gone; mount -t tmpfs none gone; cd gone; mkdir in; cd in; umount -l "$2/gone"
+for a in "realpath ." "realpath x" "realpath -s x" "realpath -L x" "realpath -m x" "readlink -f x" "readlink -m x"; do
+    r=0; o=$("$1" $a 2>/dev/null) || r=$?; echo "$a: $r $o"
+done
+NSEOF
+if unshare -m -r true 2>/dev/null; then
+    expect_eq "no name for the working directory" "realpath .: 1 
+realpath x: 1 
+realpath -s x: 1 
+realpath -L x: 1 
+realpath -m x: 1 
+readlink -f x: 1 
+readlink -m x: 1 " "$(unshare -m -r sh unreach.sh "$BIN" "$WORK" 2>&1)"
+else
+    SKIP=$((SKIP + 1))
+fi
+cat > deepcwd.py <<'PYEOF'
+import os, subprocess, sys
+os.mkdir('deepcwd'); os.chdir('deepcwd')
+for _ in range(20):
+    os.mkdir('0' * 250); os.chdir('0' * 250)
+for a in ('realpath .', 'realpath -s -m x', 'realpath x', 'realpath -L x', 'realpath -s x', 'readlink -m x/y',
+          'readlink -f x'):
+    u, *a = a.split()
+    g, k = [subprocess.run(c + a, capture_output=True) for c in ([sys.argv[2] + '/' + u], [sys.argv[1], u])]
+    same = (g.returncode, g.stdout) == (k.returncode, k.stdout)
+    print('same' if same else 'differ', u, *a, k.returncode)
+PYEOF
+if command -v python3 >/dev/null 2>&1; then
+    # A path that names nothing need not be one the kernel would take; looking one up needs that.
+    expect_eq "a working directory past 4,096 bytes, against GNU" "same realpath . 0
+same realpath -s -m x 0
+same realpath x 1
+same realpath -L x 1
+same realpath -s x 1
+same readlink -m x/y 0
+same readlink -f x 1" "$(python3 -I deepcwd.py "$BIN" "$(dirname "$(command -v realpath)")" 2>&1)"
+else
+    SKIP=$((SKIP + 1))
+fi
+
+# --- 1.9.5: memory does not grow with the operands ---
+# ⛔ 32 KiB each, and 64 more for every symlink on the way: 20,000 operands took 644 MB.
+mkdir many; (cd many && seq 1 20000 | sed 's/^/f/' | xargs touch && ln -s f1 l)
+for _m in -E -m -s -L "-s -m" "--relative-to=/usr/lib"; do
+    _rc=0; (ulimit -v 65536 2>/dev/null; cd many && "$BIN" realpath $_m l f*) > k.many 2>&1 || _rc=$?
+    expect_eq "20,000 operands in 64 MB: realpath $_m" "0 20001" "$_rc $(wc -l < k.many)"
+done
+for _m in -f -m; do
+    _rc=0; (ulimit -v 65536 2>/dev/null; cd many && "$BIN" readlink $_m l f*) > k.many 2>&1 || _rc=$?
+    expect_eq "20,000 operands in 64 MB: readlink $_m" "0 20001" "$_rc $(wc -l < k.many)"
+done
+rm -r many
+
+# --- two letters, and only one of them a dot ---
+mkdir -p dot/.a/a. dot/.b
+for _p in dot/.a/a. dot/.a/../.b dot/a./.a dot/.a/. dot/.b/..; do
+    for _o in -s -m -P -L; do same_rp "a name with one dot: $_o $_p" $_o "$_p"; done
+done
+
+# --- 1.9.5: a working directory deeper than a path may be long ---
+( mkdir far && cd far && _i=0
+  while [ $_i -lt 25 ]; do _d=$(printf '%0200d' $_i); mkdir "$_d"; cd -P "./$_d" 2>/dev/null || exit 1; _i=$((_i + 1)); done
+  : > f; mkdir s
+  for _a in . ./ '-s .' '-s ./' '-L .' '-e .' '-s -e .' '-s f' '-s s/.' '-s .f' '-m -s .'; do
+      # shellcheck disable=SC2086
+      _g=0; _go=$(realpath $_a 2>/dev/null | cksum) || _g=$?
+      # shellcheck disable=SC2086
+      _k=0; _ko=$("$BIN" realpath $_a 2>/dev/null | cksum) || _k=$?
+      [ "$_g $_go" = "$_k $_ko" ] || echo "realpath $_a: $_g $_go, kriya $_k $_ko"
+  done
+) > far.out 2>&1
+expect_eq "in a directory 5,000 bytes deep" "" "$(cat far.out)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

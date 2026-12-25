@@ -76,9 +76,33 @@ expect_eq "basename -s" "$expected" "$out"
 out=$("$BIN" basename -z /usr/bin/cp | tr '\0' '@')
 expect_eq "basename -z NUL-terminated" "cp@" "$out"
 
+# --- an EMPTY -s still implies -a (1.9.5) ---
+# ⛔ `basename -s "$ext" "$@"` with no $ext took the second file for a suffix, and dropped it.
+for o in "-s" "--suffix"; do
+    expect_eq "basename $o '' x.txt .txt" "x.txt
+.txt" "$(run_capture "$BIN" basename "$o" "" x.txt .txt)"
+done
+expect_eq "basename -as '' with three operands" "b
+d
+e" "$(run_capture "$BIN" basename -as "" a/b c/d e)"
+expect_eq "basename --suffix= with three operands" "b
+d
+e" "$(run_capture "$BIN" basename --suffix= a/b c/d e)"
+
+# --- options end at the first operand, so a suffix may start with a dash ---
+expect_eq "basename foo-bar -bar"    "foo"    "$(run_capture "$BIN" basename foo-bar -bar)"
+expect_eq "basename foo-z -z"        "foo"    "$(run_capture "$BIN" basename foo-z -z)"
+expect_eq "basename foo-a -a"        "foo"    "$(run_capture "$BIN" basename foo-a -a)"
+expect_eq "basename x--help --help"  "x"      "$(run_capture "$BIN" basename x--help --help)"
+expect_eq "basename -- -a/-b"        "-b"     "$(run_capture "$BIN" basename -- -a/-b)"
+expect_eq "basename -z foo-z -z"     "foo@"   "$("$BIN" basename -z foo-z -z | tr '\0' '@')"
+
 # --- basename errors ---
 expect_exit "basename no args"       2 "$BIN" basename
 expect_exit "basename too many"      2 "$BIN" basename a b c
+expect_eq "basename names the operand too many" \
+    "kriya basename: error: extra operand 'c'" "$("$BIN" basename a b c 2>&1 || true)"
+expect_eq "basename without operands" "kriya basename: error: missing operand" "$("$BIN" basename 2>&1 || true)"
 
 # --- dirname POSIX ---
 expect_eq "dirname /a/b/c"           "/a/b" "$(run_capture "$BIN" dirname /a/b/c)"
@@ -88,6 +112,36 @@ expect_eq "dirname /a"               "/"    "$(run_capture "$BIN" dirname /a)"
 expect_eq "dirname /"                "/"    "$(run_capture "$BIN" dirname /)"
 expect_eq "dirname empty"            "."    "$(run_capture "$BIN" dirname "")"
 expect_eq "dirname /a/b/"            "/a"   "$(run_capture "$BIN" dirname /a/b/)"
+
+# ⛔ The slashes before the last component go as well as the ones after it (1.9.5): `$(dirname
+# "$dir/$file")` with a $dir that ends in a slash gave `$dir/`, which compares unequal to `$dir`.
+expect_eq "dirname a//b"             "a"    "$(run_capture "$BIN" dirname a//b)"
+expect_eq "dirname /tmp//foo"        "/tmp" "$(run_capture "$BIN" dirname /tmp//foo)"
+expect_eq "dirname a///b//"          "a"    "$(run_capture "$BIN" dirname a///b//)"
+expect_eq "dirname //a//b"           "//a"  "$(run_capture "$BIN" dirname //a//b)"
+expect_eq "dirname ///a"             "/"    "$(run_capture "$BIN" dirname ///a)"
+expect_eq "dirname //"               "/"    "$(run_capture "$BIN" dirname //)"
+expect_eq "dirname a//"              "."    "$(run_capture "$BIN" dirname a//)"
+
+# --- every short path of these five bytes, against the local GNU ---
+if command -v python3 >/dev/null && [ -x /usr/bin/basename ] && [ -x /usr/bin/dirname ]; then
+    out=$(BIN="$BIN" python3 - <<'PY'
+import itertools, os, subprocess
+paths = ["".join(p) for n in range(6) for p in itertools.product("/a.b", repeat=n)]
+paths = [p for p in paths if "aa" not in p and "bb" not in p and "ab" not in p and "ba" not in p]
+bad = 0
+for u, o in (("dirname", ["-z"]), ("basename", ["-az"]), ("basename", ["-z", "-s", "b"]),
+             ("basename", ["-z", "-s", ".a"])):
+    for i in range(0, len(paths), 200):
+        part = paths[i:i + 200]
+        g = subprocess.run(["/usr/bin/" + u] + o + ["--"] + part, capture_output=True).stdout.split(b"\0")
+        k = subprocess.run([os.environ["BIN"], u] + o + ["--"] + part, capture_output=True).stdout.split(b"\0")
+        bad += sum(1 for a, b in zip(g, k) if a != b) + abs(len(g) - len(k))
+print("%d paths, %d differences" % (len(paths) * 4, bad) if len(paths) > 500 else "too few paths")
+PY
+)
+    expect_eq "short paths against GNU" "0 differences" "${out#*, }"
+fi
 
 # --- dirname multiple operands (GNU) ---
 out=$(run_capture "$BIN" dirname /usr/bin /var/log /home/x)

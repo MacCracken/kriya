@@ -56,7 +56,7 @@ expect_full() {
 
 # expect_full_rc NAME RC UTIL [ARGS...] — the same, for a utility whose error
 # status is not 1: `sort` exits 2 for every error, as POSIX and GNU have it
-# (ADR 0008, amended at 1.9.1).
+# (ADR 0008, amended at 1.9.1), and so does `grep`, whose 1 is an answer.
 expect_full_rc() {
     name=$1
     want=$2
@@ -102,7 +102,20 @@ else
     expect_full "nl"      nl "$WORK/f"
     expect_full "cut"     cut -c 1-3 "$WORK/f"
     expect_full "tr"      tr a-z A-Z
-    expect_full "grep"    grep alpha "$WORK/f"
+    expect_full_rc "grep" 2 grep alpha "$WORK/f"      # 1 is an answer of grep's
+    expect_full_rc "grep -c, 0 lines" 2 grep -c zzz "$WORK/f"
+
+    # ⛔ AN ENDLESS OUTPUT ENDS WHERE IT CANNOT BE WRITTEN (1.9.5). seq and yes wrote on, and with
+    # nothing to stop them never exited. One case for each way seq has of counting.
+    expect_full "seq inf"                    seq inf
+    expect_full "seq, integers to the end"   seq 1 999999999999999
+    expect_full "seq, a longer separator"    seq -s ', ' 1 999999999999999
+    expect_full "seq, floats"                seq 0 0.1 99999999999
+    expect_full "seq -f"                     seq -f %g inf
+    expect_full "yes"                        yes
+    expect_full "yes, a long line"           yes "$(printf '%0100000d' 1)"
+    expect_full "seq, two gigabytes in one"  seq -f %.2147483647f 1
+    expect_full "printf, the same"           printf %.2147483647f 1
 
     # Matches GNU: same exit status, same message shape.
     gnu_rc=0; timeout 10 seq 1 5 >/dev/full 2>/dev/null || gnu_rc=$?
@@ -121,6 +134,21 @@ else
     rc=0; timeout 10 "$BIN" echo ok >/dev/null 2>&1 || rc=$?
     expect_eq "healthy write still exits 0" "0" "$rc"
 fi
+
+# --- whole lines ---
+# Several processes that append to one file, as `xargs -P` children or two cron jobs do. ⛔ Until 1.9.5
+# a line went out in two or more writes, and 7,644 of 18,000 lines of `uniq -c` came out mixed.
+seq 100 > "$WORK/n100"
+for u in 'uniq -c' 'nl' 'grep -Hn .'; do
+    : > "$WORK/log"
+    for w in 1 2 3; do
+        ( j=0; while [ $j -lt 40 ]; do "$BIN" $u "$WORK/n100" >> "$WORK/log"; j=$((j + 1)); done ) &
+    done
+    wait
+    "$BIN" $u "$WORK/n100" | sort -u > "$WORK/whole"
+    torn=$(grep -vcxFf "$WORK/whole" "$WORK/log") || true
+    expect_eq "$u, three writers: torn lines of $(wc -l < "$WORK/log")" 0 "$torn"
+done
 
 # --- SIGPIPE regression guard -----------------------------------------
 # The producer must do whatever GNU does. ⚠ At the DEFAULT SIGPIPE disposition
@@ -217,6 +245,14 @@ else
     if [ -e "$WORK/argv/keep" ]; then PASS=$((PASS + 1)); else
         FAIL=$((FAIL + 1)); printf "FAIL no descriptor: rm took a file it was not given\n" >&2; fi
 fi
+
+# --- SIGPIPE ignored: the write fails instead (1.9.5) -------------------
+# ⛔ The parent's choice, which the utility inherits, and how agnos always is. seq never returned.
+for _a in "seq inf" "seq 1 999999999999999" "seq 0 0.1 99999999999" "yes"; do
+    # shellcheck disable=SC2086
+    (trap '' PIPE; rc=0; timeout 10 "$BIN" $_a 2>/dev/null || rc=$?; echo "$rc" > "$WORK/rc") | head -1 > /dev/null
+    expect_eq "$_a into a closed pipe, SIGPIPE ignored" "1" "$(cat "$WORK/rc")"
+done
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

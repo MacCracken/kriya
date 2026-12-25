@@ -1,9 +1,9 @@
 #!/bin/sh
 # smoke-df.sh — behavioural test for `kriya df`.
 #
-# Column widths differ from GNU (kriya uses fixed 10-wide columns;
-# GNU uses dynamic max-width). Cell-by-cell byte-equality isn't the
-# right target. Instead we check structural equivalence:
+# ⭐ Since 1.9.5 the table is GNU's byte for byte, which the last section compares, in a mount
+# namespace of its own where one can be had. The structural checks before it need none, and hold
+# whatever this GNU's version decides about the pseudo file systems:
 #   - kriya never OMITS a filesystem GNU shows, and any extra is a known
 #     pseudo-FS type (GNU's dummy list is version-dependent — see below)
 #   - Numeric values match GNU's for a specific filesystem
@@ -99,11 +99,21 @@ fstype_of() {
     awk -v mp="$1" '$2 == mp { print $3; exit }' /proc/self/mounts
 }
 
+# The mount points kriya and GNU list, into $WORK/k.set and $WORK/g.set.
+# ⚠ Measured again where they differ (1.9.5): a container that starts or ends on the machine between
+# the two runs is a mount only one of them saw.
+measure_sets() {
+    for _i in 1 2 3 4 5; do
+        "$BIN" df "$@" 2>/dev/null | tail -n +2 | awk '{print $NF}' | sort -u > "$WORK/k.set"
+        gnu_df    "$@" 2>/dev/null | tail -n +2 | awk '{print $NF}' | sort -u > "$WORK/g.set"
+        if cmp -s "$WORK/k.set" "$WORK/g.set"; then return 0; fi
+    done
+}
+
 mount_set_check() {
     name=$1
     shift
-    "$BIN" df "$@" | tail -n +2 | awk '{print $NF}' | sort -u > "$WORK/k.set"
-    gnu_df          "$@" | tail -n +2 | awk '{print $NF}' | sort -u > "$WORK/g.set"
+    measure_sets "$@"
 
     # `comm` needs both inputs sorted; they are. Process substitution is a
     # bashism and this runs under dash on CI, hence the temp files.
@@ -380,11 +390,10 @@ strict_set_check() {
     _sel=$2
     _xcl=$3
     shift 3
-    "$BIN" df "$@" 2>/dev/null | tail -n +2 | awk '{print $NF}' | sort -u > "$WORK/ks.set"
-    gnu_df    "$@" 2>/dev/null | tail -n +2 | awk '{print $NF}' | sort -u > "$WORK/gs.set"
-    _miss=$(comm -23 "$WORK/gs.set" "$WORK/ks.set" | tr '\n' ' ')
+    measure_sets "$@"
+    _miss=$(comm -23 "$WORK/g.set" "$WORK/k.set" | tr '\n' ' ')
     _bad=""
-    for mp in $(comm -13 "$WORK/gs.set" "$WORK/ks.set"); do
+    for mp in $(comm -13 "$WORK/g.set" "$WORK/k.set"); do
         ft=$(fstype_of "$mp")
         if grep -qxF "$mp" "$WORK/tol.default" && type_passes "$ft" "$_sel" "$_xcl"; then
             printf "note: %s: kriya additionally shows %s (%s), as in the default listing\n" "$name" "$mp" "$ft"
@@ -397,7 +406,7 @@ strict_set_check() {
     else
         FAIL=$((FAIL + 1))
         printf "FAIL %s (the exact mount set):\nGNU:   '%s'\nkriya: '%s'\nmissing: '%s'  unexpected:'%s'\n" \
-            "$name" "$(tr '\n' ' ' < "$WORK/gs.set")" "$(tr '\n' ' ' < "$WORK/ks.set")" "$_miss" "$_bad" >&2
+            "$name" "$(tr '\n' ' ' < "$WORK/g.set")" "$(tr '\n' ' ' < "$WORK/k.set")" "$_miss" "$_bad" >&2
     fi
 }
 # GNU's -t TYPE, not XSI's argument-less -t. Measured against coreutils 9.4 and 9.7. The types
@@ -434,10 +443,220 @@ expect_eq "-t is case-sensitive (GNU)" "1" "$_k"
 expect_exit "-t X -x X: refused (GNU too; usage exit 2)" 2 "$BIN" df -t "$_rt" -x "$_rt"
 expect_eq "...in GNU's words" "kriya df: file system type '$_rt' both selected and excluded" \
     "$("$BIN" df -t "$_rt" -x "$_rt" 2>&1 >/dev/null)"
+expect_eq "...the type quoted" "kriya df: file system type 'a'\$'\\n''b' both selected and excluded" \
+    "$("$BIN" df -t "$(printf 'a\nb')" -x "$(printf 'a\nb')" 2>&1 >/dev/null)"
+expect_eq "...and an operand too" "kriya df: 'no such'\$'\\n''file': no such file or directory" \
+    "$("$BIN" df "$(printf 'no such\nfile')" 2>&1 >/dev/null)"
 expect_exit "-t with no TYPE: usage error" 2 "$BIN" df -t
 # ⚠ The pseudo-FS filter still applies, as GNU's: proc is listed under -t proc only with -a.
 mount_set_check "-t proc (still hidden without -a)" -t proc
 mount_set_check "-a -t proc"                 -a -t proc
+
+# --- 1.9.5: the table itself, against GNU ---
+# Used and Available move under the comparison, so their digits are masked and a line that still
+# differs is measured again; the sizes, names, widths, order and rows have to agree.
+same_table() {   # same_table NAME ARG...
+    _n=$1; shift; _i=0
+    while :; do
+        LC_ALL=C gnu_df "$@" > "$WORK/g.tab" 2>/dev/null || true
+        "$BIN" df "$@" > "$WORK/k.tab" 2>/dev/null || true
+        _g=$(sed 's/[0-9]/0/g' "$WORK/g.tab"); _k=$(sed 's/[0-9]/0/g' "$WORK/k.tab")
+        _i=$((_i + 1))
+        if [ "$_g" = "$_k" ] || [ "$_i" -ge 5 ]; then break; fi
+    done
+    expect_eq "the table: df $_n" "$_g" "$_k"
+}
+# ⚠ Over operands: which mounts a bare `df` lists is this GNU's own (see the set checks above).
+for _f in -k -h -i -P -T -a -hi -Pi -TP -hk -kh -hP -Ph; do
+    same_table "$_f, five operands" "$_f" / "$WORK" / /proc /dev/null
+done
+# ⛔ POSIX's header for -P, which was the default one until 1.9.5.
+expect_eq "df -P's header is POSIX's" "Filesystem 1024-blocks Used Available Capacity Mounted on" \
+    "$("$BIN" df -P / | head -1 | tr -s ' ')"
+# ⛔ ONE ROW FOR EACH OPERAND: two on one file system were one row until 1.9.5.
+expect_eq "df / / is two rows" "2" "$("$BIN" df / / | tail -n +2 | wc -l)"
+# ⛔ THE OPERANDS WENT INTO A 64-ENTRY ARRAY WITH NO BOUND: 200 printed nothing, 600 crashed.
+expect_eq "700 operands are 700 rows" "700" "$("$BIN" df $(yes / | head -700) | tail -n +2 | wc -l)"
+# ⛔ `--` DID NOT END THE OPTIONS.
+expect_exit "df -- -h names a file" 1 "$BIN" df -- -h
+expect_eq "the last of -h and -k: -hk" "1K-blocks" "$("$BIN" df -hk / | awk 'NR == 1 { print $2 }')"
+
+# ⛔ THE MOUNT TABLE HOLDS NAMES OTHER USERS CHOSE (`fusermount` lets anyone mount and name a
+# FUSE file system). A newline in one made a line of its own in the table, which read like any
+# other row; a mount point over 1023 bytes was decoded past the end of its buffer.
+cat > "$WORK/names.sh" <<'NSEOF'
+set -e
+cd "$2"
+export LC_ALL=C
+mkdir a b c d e "sp ace"
+mount -t tmpfs -o size=1m,nr_inodes=77 one a || exit 3
+mkdir a/sub; mount --bind a/sub b                              # one device twice
+mount -t tmpfs -o size=3m two c; mount -t tmpfs -o size=5m three/x c      # one mount over another
+mount -t tmpfs "$(printf 'x\nfake 1 1 1 1%% /etc')" d
+mount -t tmpfs "$(printf 'hi\351')" e
+mount -t tmpfs 'sp ace\b' "sp ace"
+: > a/f; ln -s ../c/. a/l
+# A device that is mounted, and one whose name in the table is a relative one.
+mkdir z r; ln -s /dev/zero dz; ln -s /dev/full rel
+mount -t tmpfs -o size=7m /dev/zero z; mount -t tmpfs -o size=9m rel r
+p=$(printf '%200s' '' | tr ' ' p); p=$p/$p/$p/$p/$p/$p
+mkdir -p "$p"; mount -t tmpfs deep "$p"
+# ⚠ A name that is no text has no width, and no padding, only since about GNU 9.7: 9.4 pads it.
+case $(df --version | head -1) in *" "9.[0-6]*) e= ;; *) e=e ;; esac
+for f in -k -h -i -P -T -a -aT; do
+    df $f a b c d $e "sp ace" a/f a/f a/l dz ./dz "$PWD/dz" /dev/zero rel "$p" > g.out 2>&1 || true
+    "$1" df $f a b c d $e "sp ace" a/f a/f a/l dz ./dz "$PWD/dz" /dev/zero rel "$p" > k.out 2>&1 || true
+    if cmp -s g.out k.out; then echo "same $f"; else echo "differ $f"; diff g.out k.out | cut -c1-200; fi
+done
+echo "rows for the newline name: $("$1" df d | wc -l)"
+echo "deep: $("$1" df | grep -c '^deep ')"
+(cd /dev; echo "in /dev: $("$1" df zero | awk 'NR == 2 { print $1 }')")
+# ⛔ No table at all, as in a chroot without /proc: an operand can be measured all the same, and GNU
+# only warns. A bare `df`, and what picks from the table, fail.
+mkdir a/sub/x; mount -t tmpfs none /proc
+i=0
+for f in -k -T -i -hP -a "-t tmpfs" "-x ext4"; do
+    for x in "a/sub/x a/f" "a/sub nosuch /dev/zero" nosuch ""; do
+        gr=0; df $f $x > g.out 2>/dev/null || gr=$?
+        kr=0; "$1" df $f $x > k.out 2>/dev/null || kr=$?
+        i=$((i + 1))
+        cmp -s g.out k.out && [ $gr = $kr ] || { echo "without a table: df $f $x: $gr $kr"; diff g.out k.out || true; }
+    done
+done
+echo "without a table: $i"
+# ⚠ GNU answers for the directory a symlink is in here, not for the file.
+"$1" df dz 2>&1 | sed -n '1p; $s/.* //p'
+"$1" df 2>&1 || echo "a bare df: $?"
+NSEOF
+mkdir "$WORK/ns"
+_ns=
+if unshare -m -r true 2>/dev/null; then
+    # ⚠ Exit 3 is "may not mount here"; any other failure is one, and not a skip.
+    _r=0; _ns=$(unshare -m -r sh "$WORK/names.sh" "$BIN" "$WORK/ns" 2>/dev/null) || _r=$?
+    case $_r in 0) ;; 3) _ns= ;; *) _ns="$_ns
+ended early: $_r" ;; esac
+fi
+if [ -z "$_ns" ]; then
+    echo "skip: no unprivileged mount namespace — mount names compared nowhere"
+else
+    expect_eq "names, binds and covered mounts, under seven flags" "same -k
+same -h
+same -i
+same -P
+same -T
+same -a
+same -aT
+rows for the newline name: 2
+deep: 1
+in /dev: /dev/zero
+without a table: 28
+kriya df: warning: cannot read '/proc/self/mountinfo': no such file or directory
+/dev
+kriya df: /proc/self/mountinfo: no such file or directory
+a bare df: 1" "$_ns"
+fi
+
+# What needs a file system made for it (1.9.5): sizes, a server that is gone, covered mounts, binds.
+# Nothing writes to these, so the rows are compared exactly; of the whole listing only the rows below
+# this directory are, squeezed, for the rest is the machine's.
+cat > "$WORK/mounts.sh" <<'NSEOF'
+K=$1; F=$2; cd "$3"
+export LC_ALL=C
+run() {   # run OUT PROGRAM... : rows, exit status, messages in lower case without the program's name
+    _o=$1; shift; _r=0
+    "$@" > out 2> err || _r=$?
+    { if [ -n "$_list" ]; then grep " $PWD/" out | tr -s ' '; grep "$PWD/" err; else cat out err; fi; echo "$_r"; } |
+        sed 's/^kriya df: //; s/^df: //' | tr A-Z a-z > "$_o"
+}
+same() {
+    run g.out df "$@"; run k.out "$K" df "$@"
+    cmp -s g.out k.out || { echo "differ: df $* $_list"; diff g.out k.out | cut -c1-200; }
+}
+_list=
+mkdir neg huge over dead big small cover m deep far
+for x in neg huge over dead; do python3 -I "$F" $x $x || exit 3; done
+mount -t tmpfs -o size=20T,nr_inodes=99999999999 big big || exit 3
+mount -t tmpfs -o size=1k tiny small
+for f in -k -h -i -hi -P -T -a; do
+    for x in neg huge over dead big small; do same $f $x; done
+    same $f neg huge big nosuch small dead over
+done
+# One directory mounted over twice; a file system whose copy has the shorter path; 560 of one device.
+mount -t tmpfs lower cover; mount -t tmpfs upper cover
+mkdir -p long/er/path near; mount -t tmpfs srcfs long/er/path; mkdir long/er/path/sub
+mount --bind long/er/path/sub near
+mount -t tmpfs one m; mkdir m/a; i=0
+while [ $i -lt 560 ]; do mkdir m/$i; mount --bind m/a m/$i; i=$((i + 1)); done
+for x in cover near long/er/path m/500 m; do same $x; same -a $x; done
+_list=listing
+for f in -k -h -i -a "-t tmpfs" "-x tmpfs" "-a -t tmpfs" "-t fuse.fz" "-x fuse.fz"; do same $f; done
+echo "rows of the 560: $("$K" df | grep -c "^one ")"
+echo "the covered one: $("$K" df | grep -c "^lower ")"
+_list=
+# A source of 3,000 bytes, and a working directory outside the root.
+python3 -I -c '
+import ctypes
+ctypes.CDLL(None).mount(b"/" + b"n" * 3000, b"far", b"tmpfs", 0, None)'
+same far; same -h far small
+mount -t tmpfs gone deep; mkdir deep/in; : > deep/in/f; cd deep/in; umount -l "$3/deep"
+for x in . f; do
+    "$K" df $x > "$3/k.out" 2>&1; echo "no name for the directory, $x: $? $(grep -c unreachable "$3/k.out")"
+done
+cd "$3"; umount neg huge over dead
+echo done
+NSEOF
+mkdir "$WORK/mnt"
+_ns=
+if command -v python3 >/dev/null 2>&1 && unshare -m -r true 2>/dev/null; then
+    _ns=$(unshare -m -r sh "$WORK/mounts.sh" "$BIN" "$ROOT/scripts/fusefs.py" "$WORK/mnt" 2>/dev/null) || _ns=
+fi
+if [ -z "$_ns" ]; then
+    echo "skip: no unprivileged FUSE mount — sizes, dead servers and covered mounts compared nowhere"
+else
+    expect_eq "made-up file systems against GNU" "rows of the 560: 1
+the covered one: 0
+no name for the directory, .: 1 0
+no name for the directory, f: 1 0
+done" "$_ns"
+fi
+
+# --- 1.9.5: a device stands for the file system on it ---
+# ⛔ `df /dev/sda1` answered for /dev, at exit 0.
+_dev=$(awk '$1 ~ /^\/dev\// { print $1 }' /proc/self/mounts | while read -r _d; do
+    if [ -b "$_d" ]; then echo "$_d"; break; fi; done)
+if [ -n "$_dev" ]; then
+    same_table "a mounted device" "$_dev"
+    ln -s "$_dev" "$WORK/devlink"
+    same_table "...through a symlink" "$WORK/devlink"
+    expect_eq "...is not /dev's row" "$_dev" "$("$BIN" df "$WORK/devlink" | awk 'NR == 2 { print $1 }')"
+    # ⛔ A relative name was looked for in the table as it stood, and never found.
+    _was=$PWD
+    cd "$WORK"; same_table "...through a symlink with a relative name" devlink
+    cd /dev; same_table "...by its name in /dev" "${_dev#/dev/}"
+    cd "$_was"
+else
+    echo "skip: no mounted block device to name"
+fi
+same_table "a device that is not mounted" /dev/null
+
+# --- 1.9.5: a working directory whose name is longer than the kernel takes ---
+if command -v python3 >/dev/null 2>&1; then
+    mkdir "$WORK/deepcwd"
+    expect_eq "df . and df FILE past 4,096 bytes" "0 2
+0 2" "$(cd "$WORK/deepcwd" && python3 -I -c '
+import os, subprocess, sys
+for _ in range(20):
+    os.mkdir("n" * 250); os.chdir("n" * 250)
+open("f", "w").close()
+for a in (".", "f"):
+    r = subprocess.run([sys.argv[1], "df", a], capture_output=True)
+    print(r.returncode, r.stdout.count(b"\n"))' "$BIN" 2>&1)"
+fi
+
+# --- 1.9.5: --help and --version anywhere among the options ---
+# ⛔ They counted only as the first word: `df -h --help` was an unknown option.
+expect_eq "df -h --help" "$("$BIN" df --help)" "$("$BIN" df -h --help 2>&1)"
+expect_eq "df -h --version" "$("$BIN" df --version)" "$("$BIN" df -h --version 2>&1)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

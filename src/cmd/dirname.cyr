@@ -6,10 +6,11 @@
 # Flags:
 #   -z / --zero               NUL-terminate each output instead of \n
 #
-# Pure text — no filesystem access. Reuses `path_dirname` from
-# `src/lib/path.cyr`:
+# Pure text — no filesystem access. `path_dirname_len` in
+# `src/lib/path.cyr` decides:
 #   /a/b/c → /a/b
 #   a/b    → a
+#   a//b   → a
 #   a      → .
 #   /a     → /
 #   /      → /
@@ -35,7 +36,7 @@ fn _dn_init_spec(): i64 {
 # `--help=json` and `--list` alike.
 fn dirname_help_declare(): i64 {
     help_begin("dirname", "Strip the last component from a path.",
-      "dirname NAME...");
+      "dirname [OPTIONS] NAME...");
     help_positional(1, HELP_POS_UNBOUNDED, "NAME");
     help_example("dirname /usr/bin/cp");
     help_example("dirname -z a/b/c");
@@ -43,11 +44,14 @@ fn dirname_help_declare(): i64 {
 }
 
 fn _dn_emit(path, term_byte): i64 {
-    var d = path_dirname(path);
+    # The directory is the start of `path` itself, or `.`: nothing is allocated for each operand.
+    var d = path;
+    var n = path_dirname_len(path);
+    if (n == 0) { d = "."; n = 1; }
     # ⭐ Quoted on a terminal (GNU 9.12), never under -z.
     var d_raw: i64 = 0;
     if (term_byte == 0) { d_raw = 1; }
-    quote_tty_write(d, strlen(d), d_raw);
+    quote_tty_write(d, n, d_raw);
     var term_buf[2];
     store8(&term_buf, term_byte);
     k_write( 1, &term_buf, 1);
@@ -57,7 +61,6 @@ fn _dn_emit(path, term_byte): i64 {
 fn cmd_dirname(start: i64): i64 {
     _dn_init_spec();
     if (kriya_args_parse(_dn_spec, start) != 0) {
-        k_write( 2, "kriya dirname: error: bad option (see ADR 0002 for accepted syntax)\n", 68);
         return EXIT_USAGE;
     }
 
@@ -68,14 +71,12 @@ fn cmd_dirname(start: i64): i64 {
 
     var npos = flags_positional_count(_dn_spec);
     if (npos < 1) {
-        k_write( 2, "kriya dirname: error: missing operand\n", 38);
-        return EXIT_USAGE;
+        return report_usage("dirname", "missing operand", 0);
     }
 
     var i: i64 = 0;
     while (i < npos) {
-        var p = flags_positional(_dn_spec, i);
-        _dn_emit(p, term_byte);
+        _dn_emit(flags_positional(_dn_spec, i), term_byte);
         i = i + 1;
     }
     return EXIT_SUCCESS;

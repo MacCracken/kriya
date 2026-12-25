@@ -252,6 +252,16 @@ expect_eq "combined format with %y" \
     "$(TZ=UTC stat -c '%n %s %y' timespec_ref)" "$("$BIN" stat -c '%n %s %y' timespec_ref)"
 # Epoch zero, where the nanosecond padding is most likely to be wrong.
 "$BIN" touch -t 197001010000 epoch_zero
+# ⛔ THE YEAR WAS CUT TO FOUR DIGITS until 1.9.5: 10000-01-01 was printed as 0000-01-01. Only a
+# tmpfs keeps such times; elsewhere the file system clamps them and this compares less.
+if [ -w /dev/shm ]; then
+    _far=$(mktemp /dev/shm/kriya-stat.XXXXXX)
+    for _t in 253402300800 -99999999999.5 -62167219201 67768036191676799 67768036191676800 -67768040609740801.25; do
+        touch -d "@$_t" "$_far"
+        expect_eq "stat %x %y at @$_t" "$(TZ=UTC stat -c '%x|%y|%-50y|' "$_far")" "$("$BIN" stat -c '%x|%y|%-50y|' "$_far")"
+    done
+    rm "$_far"
+fi
 expect_eq "stat %y at epoch zero" \
     "$(TZ=UTC stat -c %y epoch_zero)" "$("$BIN" stat -c %y epoch_zero)"
 
@@ -429,6 +439,140 @@ for _f in '%100000000n|' '%-100000000n|' '%.100000000i|' '%100000000Y|' \
         "$(cd d612 && stat -c "$_f" f | cksum)" \
         "$(cd d612 && timeout 10 "$BIN" stat -c "$_f" f | cksum)"
 done
+
+# --- 1.9.5: the mount point, from a directory deeper than a path may be long ---
+( mkdir far && cd far && _i=0
+  while [ $_i -lt 25 ]; do _d=$(printf '%0200d' $_i); mkdir "$_d"; cd -P "./$_d" 2>/dev/null || exit 1; _i=$((_i + 1)); done
+  : > f; mkdir s
+  for _a in . ./; do                                       # GNU has no answer for a name in it
+      [ "$(stat -c %m $_a)" = "$("$BIN" stat -c %m $_a)" ] || echo "stat -c %m $_a"
+  done
+) > far.out 2>&1
+expect_eq "stat -c %m, 5,000 bytes deep" "" "$(cat far.out)"
+
+# --- 1.9.5: a format given is a format used, and the last one counts ---------
+# ⛔ `--printf` won over a later `-c`, and an empty format counted as none, so `stat -c "$FMT"` with
+# FMT unset printed the eight-line report.
+st195() {   # st195 <label> <stat args...> — bytes, status and lines on stderr, against GNU
+    _l=$1; shift
+    _grc=0; (cd d612 && env TZ=UTC LC_ALL=C $ST_GNU_ENV stat "$@") > s195_g.out 2>s195_g.err || _grc=$?
+    _krc=0; (cd d612 && TZ=UTC LC_ALL=C "$BIN" stat "$@") > s195_k.out 2>s195_k.err || _krc=$?
+    expect_eq "$_l" "rc=$_grc stderr=$(wc -l < s195_g.err) $(od -c s195_g.out)" \
+        "rc=$_krc stderr=$(wc -l < s195_k.err) $(od -c s195_k.out)"
+}
+st195 "--printf then -c"      --printf='%s\n' -c '%n' f
+st195 "-c then --printf"      -c '%n' --printf='%s\n' f
+st195 "-c twice"              -c '%n' -c '%s' f
+st195 "--printf then --format" --printf='%s\n' --format='%n\n' f
+st195 "-c ''"                 -c '' f f
+st195 "--printf ''"           --printf= f f
+st195 "-c '' -t"              -c '' -t f
+st195 "-t --printf ''"        -t --printf= f
+st195 "--printf %s, -c ''"    --printf=%s -c '' f
+st195 "-t -c %n"              -t -c %n f
+
+# --- 1.9.5: --printf's escapes ---
+# ⛔ stat decoded six by itself and wrote the others out as text: `\012` was a NUL and `12`, `\x41`
+# itself. ⚠ An unknown one loses its backslash, with a warning, at exit 0.
+for _e in '\n' '\t' '\r' '\a' '\b' '\e' '\f' '\v' '\"' '\\' "\\'" '\0' '\7' '\12' '\012' '\0101' '\101' '\1012' \
+          '\377' '\777' '\8' '\x4' '\x41' '\x412' '\xg' '\x' '\c' '\q' '\%s' '\'; do
+    st195 "--printf '$_e'"        --printf="$_e" f
+    st195 "--printf 'a%s${_e}b'"  --printf="a%s${_e}b" f
+done
+expect_eq "an unknown escape is named" "kriya stat: warning: unrecognized escape '\q'" \
+    "$("$BIN" stat --printf='\q' d612/f 2>&1 >/dev/null)"
+expect_eq "a backslash at the end" "kriya stat: warning: backslash at end of format" \
+    "$("$BIN" stat --printf='\' d612/f 2>&1 >/dev/null)"
+st195 "-c leaves escapes alone" -c '\n\101%n\' f
+
+# --- 1.9.5: seconds with a fraction before 1970 ---
+# ⛔ A file time is its second rounded down and a fraction, and `%.3Y` put the two side by side: half a
+# second before 1970 was `-1.500`, another instant. It is `-0.500`, minus zero included.
+for _t in '1969-12-31 23:59:59' '1969-12-31 23:59:59.000000001' '1969-12-31 23:59:59.5' \
+          '1969-12-31 23:59:59.999999999' '1969-12-31 23:59:58.25' '1960-06-01 00:00:00.123456789' \
+          '1970-01-01 00:00:00' '1970-01-01 00:00:00.5'; do
+    touch -d "$_t UTC" d612/old
+    for _f in '%Y|%.Y|%.0Y' '%.1Y|%.3Y|%.6Y|%.9Y|%.12Y' '%15.2Y|%-15.2Y|%015.2Y' '%+.2Y|% .2Y|%5Y|%05Y'; do
+        st195 "%Y of $_t: $_f" -c "$_f" old
+    done
+done
+
+# --- 1.9.5: a symlink that cannot be read ---
+# ⛔ The target was left out in silence, at exit 0, as if the file were no link.
+_SE="python3 -I $ROOT/scripts/fault-run.py readlink=13 --"
+if $_SE readlink d612/ln > /dev/null 2>&1 || [ $? != 125 ]; then
+    for _f in '%N|%s' '[%-9N]' '%n'; do
+        expect_eq "stat -c '$_f' of an unreadable link" \
+            "$(cd d612; r=0; o=$(env $GNU_QS_N $_SE stat -c "$_f" ln 2>/dev/null) || r=$?; echo "$r $o")" \
+            "$(cd d612; r=0; o=$($_SE "$BIN" stat -c "$_f" ln 2>/dev/null) || r=$?; echo "$r $o")"
+    done
+    expect_eq "...with the reason" "kriya stat: cannot read symbolic link 'd612/ln': permission denied" \
+        "$($_SE "$BIN" stat d612/ln 2>&1 >/dev/null || true)"
+    expect_eq "...and the rest of the report" "1 8" \
+        "$(r=0; $_SE "$BIN" stat d612/ln >s195_k.out 2>/dev/null || r=$?; echo "$r $(wc -l < s195_k.out)")"
+else
+    echo "skip: nothing can be traced here -- an unreadable symlink is not exercised"
+fi
+
+# --- 1.9.5: `-` is standard input ---
+# ⛔ It was looked up as a file called `-`, which `./-` names.
+_qn='%N|%n'; if [ "$GNU_STQ" = 1 ]; then _qn='%N|%n|%Qn'; fi
+for _f in '%F %s %i' "$_qn" '%a %U %h' '%y %w %.3W'; do
+    expect_eq "stat -c '$_f' -, a file" "$(env TZ=UTC LC_ALL=C $GNU_QS_N stat -c "$_f" - < d612/f)" \
+        "$("$BIN" stat -c "$_f" - < d612/f)"
+    expect_eq "stat -L -c '$_f' - f"    "$(env TZ=UTC LC_ALL=C $GNU_QS_N stat -L -c "$_f" - d612/f < d612/f)" \
+        "$("$BIN" stat -L -c "$_f" - d612/f < d612/f)"
+done
+expect_eq "stat -, the report"  "$(TZ=UTC LC_ALL=C $ST_GNU_ENV stat - < d612/f)" "$("$BIN" stat - < d612/f)"
+expect_eq "stat -t -"           "$(LC_ALL=C stat -t - < d612/f)" "$("$BIN" stat -t - < d612/f)"
+expect_eq "stat -, a pipe"      "fifo" "$(: | "$BIN" stat -c %F -)"
+expect_eq "stat -, a directory" "directory" "$("$BIN" stat -c %F - < d612)"
+expect_exit "stat ./- names a file" 1 "$BIN" stat ./-
+_rc=0; _k=$("$BIN" stat -c '[%m]%F' - < d612/f 2>/dev/null) || _rc=$?
+expect_eq "%m of standard input: ? and exit 1, as GNU" "1 [?]regular file" "$_rc $_k"
+
+# --- 1.9.5: %m starts from the directory's own device ---
+# ⛔ It compared with the FILE's, so for a link followed to another file system, or a file mounted over
+# another, the first comparison failed and the directory itself was printed, a mount point or not.
+ln -sf /dev/null d612/tonull; ln -sf /proc d612/toproc; mkdir -p d612/sub/deep; : > d612/sub/deep/f
+st195 "-L %m of a link to /dev/null"  -L -c '%m' tonull
+st195 "%m of a link to /dev/null"     -c '%m' tonull
+st195 "-L %m of a link to /proc"      -L -c '%m' toproc
+st195 "%m of nested files"            -c '%m' sub/deep/f sub/deep sub/deep/ . .. / /dev /dev/null //proc/1
+cat > ns195.sh <<'NSEOF'
+set -e
+cd "$2"; mount -t tmpfs none /mnt 2>/dev/null || exit 3
+: > /mnt/src; : > target; mount --bind /mnt/src target; mkdir -p /mnt/a/b /mnt/a/back/in
+# ⚠ The first change of device going up is the end: above it `/` is the same device again.
+mount --bind "$2" /mnt/a/back
+for f in target /mnt/src /mnt/a/b "$2/target" /mnt/a/back /mnt/a/back/target; do
+    [ "$(stat -c %m "$f")" = "$("$1" stat -c %m "$f")" ] && echo same || echo "differ $f: $("$1" stat -c %m "$f")"
+done
+NSEOF
+if unshare -m -r true 2>/dev/null; then
+    expect_eq "%m of a file mounted over another" "same same same same same same" \
+        "$(echo $(unshare -m -r sh ns195.sh "$BIN" "$WORK/d612" 2>&1))"
+else
+    echo "skip: no unprivileged mount namespace -- %m of a mounted file is not exercised"
+fi
+
+# --- 1.9.5: a long format ---
+# ⛔ Every escape measured the rest of the format, so the time grew with the square of its length: these
+# took 25 s. ⚠ `timeout` is the check; 128 KiB is the most one argument can be.
+_nl=$(awk 'BEGIN { while (i++ < 60000) printf "\\n" }')
+expect_eq "--printf of 60,000 escapes, 20 operands" "1200000" \
+    "$(timeout 10 "$BIN" stat --printf="$_nl" . . . . . . . . . . . . . . . . . . . . | wc -l)"
+
+# --- 1.9.5: memory does not grow with the operands ---
+# ⛔ `%N` took 32 KiB for each file and gave none of it back: 20,000 operands were 650 MB.
+rm -rf m195; mkdir m195; (cd m195 && seq 1 20000 | sed 's/^/f/' | xargs touch && ln -s f1 l)
+for _f in '%N' '%m' '%n %y %A %X' ''; do
+    _rc=0
+    (ulimit -v 65536 2>/dev/null; cd m195 && "$BIN" stat ${_f:+-c "$_f"} l f*) > s195_k.out 2>&1 || _rc=$?
+    _want=20001; if [ -z "$_f" ]; then _want=160008; fi
+    expect_eq "20,000 operands in 64 MB: stat -c '$_f'" "0 $_want" "$_rc $(wc -l < s195_k.out)"
+done
+rm -r m195
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

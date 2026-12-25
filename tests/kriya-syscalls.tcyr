@@ -27,9 +27,15 @@ include "src/lib/errmsg.cyr"
 include "src/lib/sys.cyr"
 include "src/lib/path.cyr"
 include "src/lib/str.cyr"
+include "src/lib/quote.cyr"
+include "src/lib/report.cyr"
 include "src/lib/fs.cyr"
+include "src/lib/args.cyr"
+include "src/lib/help.cyr"
 include "src/lib/argbatch.cyr"
+include "src/lib/walk.cyr"
 include "src/lib/spawn.cyr"
+include "src/lib/userdb.cyr"
 
 # Build "/tmp/kriya-sc-<pid>" into `p` (at least 40 bytes).
 fn _ks_mkdir_name(p): i64 {
@@ -52,6 +58,27 @@ fn _ks_mode(path): i64 {
     return load32(&st + STAT_MODE) & 4095;
 }
 
+# How `k_spawn` of the file `path` in the directory `dirfd` (or -1) ends.
+fn _ks_spawn(path, dirfd): i64 {
+    var argv[16];
+    store64(&argv, path);
+    store64(&argv + 8, 0);
+    return k_spawn(&argv, ab_envp(), "/bin:/usr/bin", 0, dirfd, 0 - 1);
+}
+
+# The file "db" holding the `len` bytes at `text`, loaded as a passwd or group file: its entry `i`
+# in `_ks_ents`, their number returned.
+var _ks_ents = 0;
+fn _ks_udb(text, len, min_fields): i64 {
+    var fd = k_open("db", 577, 420);
+    k_write_fd(fd, text, len);
+    k_close(fd);
+    var n: i64 = 0;
+    _ks_ents = _udb_load("db", min_fields, &n);
+    k_unlink("db");
+    return n;
+}
+
 fn main(): i64 {
     var dir[64];
     _ks_mkdir_name(&dir);
@@ -68,14 +95,23 @@ fn main(): i64 {
     assert_eq(_ks_mode("f"), 384, "mode reads back 0600");
     assert_eq(k_fchmod(fd, 416), 0, "k_fchmod(fd, 0640) == 0 (was capset)");
     assert_eq(_ks_mode("f"), 416, "mode reads back 0640");
-    assert_eq(fs_fchmodat(k_at_fdcwd(), "f", 388, 0), 0, "fs_fchmodat(f, 0604) == 0 (was setns)");
-    assert_eq(_ks_mode("f"), 388, "mode reads back 0604");
 
     test_group("ownership / identity / seek");
     assert_eq(k_geteuid(), sys_geteuid(), "k_geteuid() is the euid (was timer_create)");
     assert_eq(k_fchown(fd, 0 - 1, 0 - 1), 0, "k_fchown(fd, -1, -1) == 0 (x86 93 is EXIT on aarch64)");
     assert_eq(k_fchownat(k_at_fdcwd(), "f", 0 - 1, 0 - 1, 0), 0, "k_fchownat == 0 (was wait4)");
     assert_eq(k_lseek(fd, 0, 2), 5, "k_lseek(fd, 0, SEEK_END) == 5 (was getxattr)");
+
+    test_group("umask / write permission (1.9.5)");
+    var um = k_umask(0o077);
+    assert_eq(fs_mkdirat(k_at_fdcwd(), "um", 0o777), 0, "a directory under umask 077");
+    assert_eq(_ks_mode("um"), 0o700, "...is 0700: k_umask set the mask");
+    assert_eq(k_umask(um), 0o077, "k_umask gives back the mask it replaces");
+    assert_eq(fs_may_write_at(k_at_fdcwd(), "f"), 1, "fs_may_write_at(f, 0640) == 1");
+    assert_eq(k_chmod("f", 0o400), 0, "chmod f 0400");
+    if (k_geteuid() != 0) { assert_eq(fs_may_write_at(k_at_fdcwd(), "f"), 0, "...and 0 once it is read-only"); }
+    assert_eq(k_chmod("f", 0o640), 0, "chmod f 0640");
+    assert_eq(fs_may_write_at(k_at_fdcwd(), "missing"), 1, "...what is not there is for the next call to say");
 
     test_group("links / rename / dirs");
     assert_eq(k_link("f", "g"), 0, "k_link(f, g) == 0 (was timerfd_settime)");
@@ -85,7 +121,7 @@ fn main(): i64 {
     var lb[64];
     assert_eq(fs_readlinkat(k_at_fdcwd(), "s", &lb, 64), 1, "fs_readlinkat(s) == 1 byte (was syncfs)");
     assert_eq(load8(&lb), 102, "the link text is 'f'");
-    assert_eq(fs_renameat(k_at_fdcwd(), "g", k_at_fdcwd(), "g2"), 0, "fs_renameat(g, g2) == 0");
+    assert_eq(k_rename("g", "g2"), 0, "k_rename(g, g2) == 0");
     assert_eq(k_access("g", 0), 0 - 2, "g is gone");
     assert_eq(k_access("g2", 0), 0, "g2 exists");
     assert_eq(fs_mkdirat(k_at_fdcwd(), "d", 493), 0, "fs_mkdirat(d) == 0 (was -ENOSYS)");
@@ -104,7 +140,7 @@ fn main(): i64 {
     assert_eq(fs_is_dir(&st), 1, "k_stat(/) reads back a directory");
     assert_eq(k_stat("f", &st), 0, "k_stat(f) == 0");
     assert_eq(fs_is_reg(&st), 1, "k_stat(f) reads back a regular file");
-    assert_eq(fs_perms(&st), 388, "k_stat(f) mode bits read back 0604");
+    assert_eq(fs_perms(&st), 416, "k_stat(f) mode bits read back 0640");
     assert_eq(fs_nlink(&st), 3, "k_stat(f) nlink == 3 (f, h, g2)");
     assert_eq(load64(&st + FS_STAT_SIZE), 5, "k_stat(f) size == 5");
     assert_eq(load64(&st + FS_STAT_UID) & 4294967295, k_geteuid(), "k_stat(f) uid is the creator's");
@@ -119,14 +155,14 @@ fn main(): i64 {
     assert_eq(fs_dev_major(fs_rdev(&st)), 1, "/dev/null rdev major == 1");
     assert_eq(fs_dev_minor(fs_rdev(&st)), 3, "/dev/null rdev minor == 3");
     assert_eq(fs_symlinkat("d", k_at_fdcwd(), "sd"), 0, "symlink sd -> d");
-    var od = fs_opendir_nofollow(k_at_fdcwd(), "d");
-    assert(od >= 0, "fs_opendir_nofollow(d) opens the directory");
+    var od = fs_openat(k_at_fdcwd(), "d", FS_O_DIRECTORY | FS_O_NOFOLLOW, 0);
+    assert(od >= 0, "a no-follow directory open (d) opens the directory");
     k_close(od);
-    var osd = fs_opendir_nofollow(k_at_fdcwd(), "sd");
-    assert(osd == 0 - 40 || osd == 0 - 20, "fs_opendir_nofollow(symlink-to-dir) refuses ELOOP/ENOTDIR");
+    var osd = fs_openat(k_at_fdcwd(), "sd", FS_O_DIRECTORY | FS_O_NOFOLLOW, 0);
+    assert(osd == 0 - 40 || osd == 0 - 20, "a no-follow directory open (symlink-to-dir) refuses ELOOP/ENOTDIR");
     if (osd >= 0) { k_close(osd); }
-    var ofl = fs_opendir_nofollow(k_at_fdcwd(), "f");
-    assert_eq(ofl, 0 - 20, "fs_opendir_nofollow(regular file) refuses ENOTDIR");
+    var ofl = fs_openat(k_at_fdcwd(), "f", FS_O_DIRECTORY | FS_O_NOFOLLOW, 0);
+    assert_eq(ofl, 0 - 20, "a no-follow directory open (regular file) refuses ENOTDIR");
     if (ofl >= 0) { k_close(ofl); }
     var ofs = fs_openat(k_at_fdcwd(), "s", FS_O_NOFOLLOW, 0);
     assert_eq(ofs, 0 - 40, "fs_openat(symlink, FS_O_NOFOLLOW) refuses ELOOP");
@@ -168,12 +204,30 @@ fn main(): i64 {
     var c2 = k_fchmodat2(k_at_fdcwd(), "f", 420, 0);
     assert(c2 == 0 || c2 == 0 - 38, "k_fchmodat2(f, 0644) == 0, or ENOSYS before Linux 6.6");
     if (c2 == 0) { assert_eq(_ks_mode("f"), 420, "...and the mode reads back 0644"); }
-    var dd = fs_opendir_nofollow(k_at_fdcwd(), "d");
+    var dd = fs_openat(k_at_fdcwd(), "d", FS_O_DIRECTORY | FS_O_NOFOLLOW, 0);
     assert(dd >= 0, "open d");
     assert_eq(_k_fchdir(dd), 0, "_k_fchdir(d) == 0");
     assert_eq(k_getcwd(&cw, 256), strlen(&dir) + 3, "...and the cwd is now <dir>/d");
     sys_chdir(&dir);
     k_close(dd);
+
+    # 1.9.5: no stdlib wrapper has umask(2), 95 on x86-64 and 166 on aarch64, where 95 is waitid. And
+    # `cp -R` of a FIFO makes one, and `cp` finds the holes of a file by the two lseek questions.
+    test_group("umask / mknodat / SEEK_DATA / one directory entry");
+    var um2 = k_umask(63);                                 # 0077
+    assert(um2 >= 0 && um2 < 512, "k_umask answers the old mask");
+    assert_eq(fs_mknodat(k_at_fdcwd(), "p", 4096 | 438, 0), 0, "fs_mknodat of a FIFO, 0666");
+    assert_eq(_ks_mode("p"), 384, "...is 0600 under that mask");
+    assert_eq(k_umask(um2), 63, "...which k_umask then answers");
+    assert_eq(k_lstat("p", &st), 0, "k_lstat(p) == 0");
+    assert_eq(load64(&st + FS_STAT_MODE) & FS_S_IFMT, 4096, "...and it is a FIFO");
+    assert_eq(k_lseek(fd, 0, 3), 0, "SEEK_DATA finds the data at 0");
+    assert_eq(k_lseek(fd, 0, 4), 5, "SEEK_HOLE finds the end");
+    assert_eq(k_lseek(fd, 5, 3), 0 - 6, "SEEK_DATA from the end is ENXIO");
+    assert_eq(fs_same_entry(k_at_fdcwd(), "f", k_at_fdcwd(), "d/../f"), 1, "f and d/../f are one entry");
+    assert_eq(fs_same_entry(k_at_fdcwd(), "f", k_at_fdcwd(), "h"), 0, "f and its hard link are two");
+    assert_eq(fs_same_entry(k_at_fdcwd(), "f", k_at_fdcwd(), "d/f"), 0, "...and so are f and d/f");
+    k_unlink("p");
 
     # ⛔ 1.7.4: `k_isatty` handed TCGETS a 16-byte buffer for a 36-byte `struct termios`. A pty
     # master is a terminal to TCGETS, so the probe below writes the whole struct; on aarch64 the
@@ -188,6 +242,53 @@ fn main(): i64 {
         k_write(1, "  skip: /dev/ptmx did not open -- the TCGETS write is unexercised\n", 66);
     }
     k_close(fd);
+
+    # 1.9.5: why a command did not run is told apart, and carries its errno.
+    test_group("k_spawn's outcomes");
+    assert_eq(_ks_spawn("true", 0 - 1), 0, "true exits 0");
+    assert_eq(_ks_spawn("false", 0 - 1), 1, "false exits 1");
+    var sr = _ks_spawn("./missing", 0 - 1);
+    assert_eq(k_spawn_execfailed(sr), 1, "a file that is not there is an exec failure");
+    assert_eq(k_spawn_errno(sr), 2, "...ENOENT");
+    sr = _ks_spawn("./f", 0 - 1);
+    assert_eq(k_spawn_execfailed(sr), 1, "a file that is not executable is an exec failure");
+    assert_eq(k_spawn_errno(sr), 13, "...EACCES");
+    var ff = k_open("f", 0, 0);
+    sr = _ks_spawn("true", ff);
+    assert_eq(k_spawn_dirfailed(sr), 1, "a directory that cannot be entered is not the command's failure");
+    assert_eq(k_spawn_execfailed(sr), 0, "...so not an exec failure");
+    assert_eq(k_spawn_errno(sr), 20, "...ENOTDIR");
+    k_close(ff);
+    assert_eq(k_spawn_execfailed(4011) + k_spawn_dirfailed(4011), 0, "no process: neither of those");
+    assert_eq(k_spawn_forkfailed(4011), 1, "...but a fork failure");
+    assert_eq(k_spawn_errno(4011), 11, "...EAGAIN");
+    assert_eq(k_spawn_signal(1009), 9, "a signal carries its number");
+
+    # 1.9.5: a directory removed under its reader has ended.
+    test_group("k_getdents on a directory that is gone");
+    assert_eq(k_mkdir("gone", 448), 0, "mkdir gone");
+    var gd = fs_openat(k_at_fdcwd(), "gone", FS_O_DIRECTORY, 0);
+    k_rmdir("gone");
+    var gb[256];
+    assert_eq(fs_getdents64(gd, &gb, 256), 0, "nothing to read, not ENOENT");
+    k_close(gd);
+
+    # 1.9.5: a passwd or group file is read to its end, and a `\r` is part of the last field.
+    test_group("userdb -- the file");
+    assert_eq(_ks_udb("g3:x:7001\r\n", 11, UDB_GR_FIELDS), 0, "a CR after the id: no entry, as in glibc");
+    assert_eq(_ks_udb("p4:x:7001:7002\r\n", 16, UDB_PW_FIELDS), 0, "...nor in passwd");
+    assert_eq(_ks_udb("g4:x:7001:\r\n", 12, UDB_GR_FIELDS), 1, "a CR in a later field is that field's");
+    assert_eq(_ks_udb("p7:x:7001:7002::/h:/s\r\n", 23, UDB_PW_FIELDS), 1, "...in passwd too");
+    assert_eq(_ks_udb("a:x:1\nb:x:2", 11, UDB_GR_FIELDS), 2, "the last line needs no newline");
+    assert_eq(_ks_udb("", 0, UDB_GR_FIELDS), 0, "an empty file has no entries");
+    # ⛔ The line that lies across 4 MiB was cut there, and its id with it.
+    var big = alloc(4194400);
+    memset(big, 35, 4194400);                             # one comment line
+    store8(big + 4194280, 10);
+    memcpy(big + 4194281, "straddler:x:00000001234:\nlast:x:55:\n", 37);
+    assert_eq(_ks_udb(big, 4194318, UDB_GR_FIELDS), 2, "a file of more than 4 MiB is read to its end");
+    assert_eq(_udb_id_for(_ks_ents, 2, "straddler"), 1234, "...with no line cut");
+    assert_eq(_udb_id_for(_ks_ents, 2, "last"), 55, "...and the last one there");
 
     # clean up
     k_unlink("f"); k_unlink("h"); k_unlink("s"); k_unlink("sd"); k_unlink("g2"); k_rmdir("d");

@@ -1,14 +1,16 @@
 # pwd — POSIX `pwd(1)`: print the working directory.
 #
 # Flags:
-#   -L / --logical   (default) if $PWD is set and absolute, print it;
-#                    else fall through to getcwd.
-#   -P / --physical  always print getcwd (resolves symlinks).
+#   -L / --logical   print $PWD, when it is an absolute path without `.` or `..` components
+#                    that names the current directory; otherwise as -P.
+#   -P / --physical  (default) the path with every symlink resolved.
 #
-# Default behavior is -L per POSIX and GNU. The strict POSIX rule
-# also requires that $PWD name the same directory as `.`; we don't
-# do the inode-equality check yet (lands when fs.cyr exposes a
-# stat-compare helper). Until then, -L trusts an absolute $PWD.
+# Given both, the last one applies, as POSIX has it.
+#
+# ⚠ THE DEFAULT IS -P, NOT POSIX'S -L, because GNU's binary decided so: `/usr/bin/pwd` inside a
+# symlinked directory prints the RESOLVED path, and only `POSIXLY_CORRECT=1` flips it. kriya does
+# not honour that variable, for the reason ADR 0011 gives for `echo`: a variable set for some
+# other tool should not change what this one prints. (kriya defaulted to -L before 1.5.3.)
 
 var _pwd_spec  = 0;
 var _pwd_L_idx = 0;
@@ -17,8 +19,8 @@ var _pwd_P_idx = 0;
 fn _pwd_init_spec(): i64 {
     if (_pwd_spec != 0) { return 0; }
     var s = flags_new();
-    _pwd_L_idx = flags_add_bool(s, 76, "logical",  0, "use $PWD if absolute (default)");
-    _pwd_P_idx = flags_add_bool(s, 80, "physical", 0, "always resolve via getcwd");
+    _pwd_L_idx = flags_add_bool(s, 76, "logical",  0, "print $PWD, if it is a plain path of this directory");
+    _pwd_P_idx = flags_add_bool(s, 80, "physical", 0, "resolve every symlink (default)");
     _pwd_spec = s;
     pwd_help_declare();
     return 0;
@@ -32,7 +34,7 @@ fn pwd_help_declare(): i64 {
       "pwd [OPTIONS]");
     help_positional(0, 0, 0);
     help_example("pwd");
-    help_example("pwd -P");
+    help_example("pwd -L");
     return 0;
 }
 
@@ -46,25 +48,14 @@ fn pwd_help_declare(): i64 {
 # acceptable while a same-length impostor is not.
 fn _pwd_env_usable(p): i64 {
     if (load8(p) != 47) { return 0; }          # must be absolute
-    # Reject any `.` or `..` component.
+    # Reject any `.` or `..` component: one of the two between a slash and a slash or the end.
     var i: i64 = 0;
-    var at_start: i64 = 1;
     while (load8(p + i) != 0) {
-        var c = load8(p + i);
-        if (at_start == 1) {
-            if (c == 46) {
-                var n1 = load8(p + i + 1);
-                if (n1 == 0) { return 0; }             # trailing `.`
-                if (n1 == 47) { return 0; }            # `./`
-                if (n1 == 46) {
-                    var n2 = load8(p + i + 2);
-                    if (n2 == 0) { return 0; }         # trailing `..`
-                    if (n2 == 47) { return 0; }        # `../`
-                }
-            }
-            at_start = 0;
+        if (load8(p + i) == 47 && load8(p + i + 1) == 46) {
+            var e = i + 2;
+            if (load8(p + e) == 46) { e = e + 1; }
+            if (load8(p + e) == 0 || load8(p + e) == 47) { return 0; }
         }
-        if (c == 47) { at_start = 1; }
         i = i + 1;
     }
     # ...and it must actually name THIS directory.
@@ -72,36 +63,20 @@ fn _pwd_env_usable(p): i64 {
     var b[FS_STAT_BUFSZ];
     if (k_stat(p, &a) != 0) { return 0; }
     if (k_stat(".", &b) != 0) { return 0; }
-    if (load64(&a + FS_STAT_DEV) != load64(&b + FS_STAT_DEV)) { return 0; }
-    if (load64(&a + FS_STAT_INO) != load64(&b + FS_STAT_INO)) { return 0; }
-    return 1;
+    return fs_same_file(&a, &b);
 }
 
 fn cmd_pwd(start: i64): i64 {
     _pwd_init_spec();
     if (kriya_args_parse(_pwd_spec, start) != 0) {
-        k_write( 2, "kriya pwd: error: bad option (see ADR 0002 for accepted syntax)\n", 64);
         return EXIT_USAGE;
     }
     if (flags_positional_count(_pwd_spec) > 0) {
-        k_write( 2, "kriya pwd: error: takes no positional arguments\n", 48);
-        return EXIT_USAGE;
+        return report_usage("pwd", "extra operand", flags_positional(_pwd_spec, 0));
     }
 
-    # ⛔ THE DEFAULT IS PHYSICAL, not logical. POSIX says `pwd` defaults to `-L`
-    # and GNU deliberately does not: measured, `/usr/bin/pwd` from inside a
-    # symlinked directory prints the RESOLVED path, and only
-    # `POSIXLY_CORRECT=1` flips it to the `$PWD` form. kriya matches GNU's
-    # default and does NOT honour `POSIXLY_CORRECT`, for the same reason
-    # ADR 0011 declined it for `echo`: an environment variable set for some
-    # unrelated tool should not silently change what this one prints.
-    # ⚠ kriya defaulted to LOGICAL before 1.5.3, which was wrong twice over —
-    # see the validation below.
-    var use_pwd_env: i64 = 0;
-    if (flags_get_bool(_pwd_spec, _pwd_L_idx) == 1) { use_pwd_env = 1; }
-    if (flags_get_bool(_pwd_spec, _pwd_P_idx) == 1) { use_pwd_env = 0; }
-
-    if (use_pwd_env == 1) {
+    # ⛔ By ORDER (1.9.5): -P won wherever it stood, so `pwd -P -L` answered -P.
+    if (kriya_opt_seq(_pwd_spec, _pwd_L_idx) > kriya_opt_seq(_pwd_spec, _pwd_P_idx)) {
         var pwd_env = getenv("PWD");
         if (pwd_env != 0) {
             if (_pwd_env_usable(pwd_env) == 1) {
@@ -112,13 +87,12 @@ fn cmd_pwd(start: i64): i64 {
         }
     }
 
-    var buf[4096];
-    var len = k_getcwd(&buf, 4096);
-    if (len < 0) {
-        k_write( 2, "kriya pwd: error: getcwd failed\n", 32);
+    var cwd = fs_getcwd();
+    if (cwd < 0) {
+        errmsg_report("pwd", ".", 0 - cwd);
         return EXIT_FAILURE;
     }
-    k_write( 1, &buf, len - 1);
+    k_write( 1, cwd, strlen(cwd));
     k_write( 1, "\n", 1);
     return EXIT_SUCCESS;
 }

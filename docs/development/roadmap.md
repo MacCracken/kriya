@@ -36,8 +36,8 @@ Two rules hold across the arcs:
 
 | Arc | Theme | Open enabler | Next up |
 |---|---|---|---|
-| **1.9.x** | Parsers & numerics | none (both shipped) | **1.9.5** — `date` output flags |
-| **1.10.x** | Performance | none | **1.10.0** — `wc -c` fast path |
+| **1.9.x** | Parsers & numerics | none (both shipped) | **1.9.7** — local time |
+| **1.10.x** | Performance | none | **1.10.2** — regex constant factors |
 
 **1.8.x closed at 1.8.11**, when the 9.12 review's two decisions shipped. No arc depends on
 another; they can be resequenced by consumer demand, and the M10 boot-burn
@@ -56,7 +56,7 @@ kriya *does*, so expect an ADR and GNU-comparison work per item.
 >
 > **And after 1.9.3, for the 1.9.x arc only.** Version 1.9.4 shipped out of plan: the cyrius 6.7.24 pin
 > move, which cleared every upstream gate filed at 1.8.1. `date` output **1.9.4 is 1.9.5** and symbolic
-> modes **1.9.5 is 1.9.6**. Two slots are new, for what the pin unblocked: **1.9.7** (local time) and
+> modes **1.9.5 is 1.9.6** (it shipped early, in 1.9.5's hardening pass). Two slots are new, for what the pin unblocked: **1.9.7** (local time) and
 > **1.9.8** (the last raw syscalls).
 
 ---
@@ -70,54 +70,10 @@ byte-suffix parser at 1.9.2, as `kriya_xstrtou` in `src/lib/args.cyr`. `sort`'s 
 temporary runs and `tail`'s follow modes at 1.9.2
 ([ADR 0034](../adr/0034-tail-follows-by-polling-as-gnus-disable-inotify-loop.md)). Date input
 shipped at 1.9.3, as GNU's whole `parse_datetime` grammar in UTC, not the subset this slot proposed
-([ADR 0035](../adr/0035-date-strings-are-gnus-parse-datetime-ported-in-utc.md)). The rest of the
-arc is utility work.
+([ADR 0035](../adr/0035-date-strings-are-gnus-parse-datetime-ported-in-utc.md)), and date output at 1.9.5, as
+GNU's `strftime` ([ADR 0036](../adr/0036-one-formatter-is-gnus-strftime-in-utc.md)). The rest of the arc is utility work.
 
 
-- **1.9.5 — `date` output flags and specifiers.** ⚠ Distinct from 1.9.3's date *input*, which
-  shipped.
-  - ⭐ **The refusals are in place (1.8.5); rendering is this slot's.** Until 1.8.5 a decorated
-    directive was echoed at exit 0: `date +%-d` printed `%-d`. Now every flag, width, `E`/`O` and
-    `:` on a GNU conversion is refused by name, the field left out, exit 1. So are `%C %k %l %U %W`,
-    which were echoed bare. `%_d` is the one decorated form rendered.
-    - Render GNU's flags (`_ - 0 ^ # +`), field widths, the `E`/`O` modifiers and `%:z`/`%::z`/
-      `%:::z`, plus `%C %k %l %U %W`. Each is arithmetic, with no locale.
-    - ⚠ Two refusals stand where GNU prints the echo instead. One is an `E`/`O` on a conversion
-      GNU does not take it on (`%Ea`; that set moved between 9.7 and 9.12, `%Oq` and `%OY`). The
-      other is a width no wider than an invalid directive's echo (`%_1|`). Rendering `E`/`O`
-      needs that set measured per version first.
-    - ⛔ The sweep in `smoke-date.sh` (610 directives against the local GNU) is the acceptance
-      test. Every refusal this slot replaces with rendering must start comparing bytes there.
-    - ⚠ GNU 9.12 changed one: `%_D` no longer pads the year. On 2001-02-03, 9.4–9.11 print
-      `02/03/ 1` and 9.12 prints `02/03/01`. Assert kriya's answer directly
-      ([audit § 7c](../audit/2026-11-03-gnu-9.12-parity.md)).
-  `-r FILE` (format FILE's mtime rather than now — `touch -r` already ships the reference-stat
-  pattern to copy; `kdt_civil` in `src/lib/datetime.cyr` breaks down any epoch, since 1.9.3),
-  `-R` (RFC 5322), `-I[=FMT]` (ISO 8601) and `-f FILE` / `--file` (one `-d` string per line,
-  through 1.9.3's parser; GNU reports a bad line and goes on, exit 1), plus the strftime
-  specifiers `date` refuses by name today: `%V` / `%G` / `%g` (ISO week-date) and the rest of `_date_is_deferred_spec`.
-  ⚠ Most want no locale data and no tzfile — they are arithmetic on a broken-down time — so they do
-  **not** wait for local time (1.9.7).
-  - **`ls --time-style=+FORMAT` and the `TIME_STYLE` variable ride on the same renderer.** GNU
-    formats `-l` dates with an arbitrary strftime string (`+%F`, and `+OLD<newline>NEW` for the two
-    ages); kriya exits 2 naming this slot, and does not read `TIME_STYLE`, so that a half-working
-    variable never silently drops a `+FORMAT` ([ADR 0020](../adr/0020-ls-long-format-dates-are-posix.md)).
-    ⭐ `TIME_STYLE` passes [ADR 0017](../adr/0017-environment-variables-configure-features-the-caller-turned-on.md)'s
-    test — it changes nothing without `-l` — so it lands with `+FORMAT`, not after it.
-- **1.9.6 — Symbolic file modes.** `mkdir -m` takes only an octal mode
-  (`kriya_parse_octal_mode`) and refuses every symbolic one, exit 2, where GNU takes all of them.
-  Measured at 1.6.16 with umask 022: `u=rwx,go=` is 700, `a+w` 777, `o-rx` 772, `g+s` 2777, `=` 0,
-  and `+t` **1755**; at 1.7.1, `+w` 777 and `=rwx` 755.
-  - ⭐ **The parser exists**: `src/lib/mode.cyr`, gnulib's `mode_compile` / `mode_adjust` ported for
-    `find -perm` at 1.7.1 and fuzzed against GNU `find` over every mode. What is left is the caller.
-  - ⚠ **`mode_adjust` is only half of GNU's answer.** From 0777 under umask 022 it gives `+t`
-    01777, yet GNU's directory ends 1755; `+w` and `=rwx` start from the same 0777 and end 777 and
-    755. mkdir(2) applies the umask again, and gnulib's `dirchownmod` then chmods back only some of
-    what it cleared. ⛔ Read coreutils' `mkdir.c` and gnulib's `mkdir-p.c` / `dirchownmod.c` and
-    port them; the eight answers above are the test, and no single "the umask filters X" rule
-    produces all of them.
-  - ⚠ One parser, then its callers: `mkdir -m` first, and `install -m` / `chmod` if either is ever
-    added.
 - **1.9.7 — Local time.** ⭐ **Unblocked at 1.9.4**: cyrius 6.7.23 answered the 2026-11-03 filing
   ([resolved](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/archived/2026-11-03-chrono-has-no-local-time.md))
   with `lib/chrono_tz.cyr`: `tz_load`, `tz_offset_at`, `tz_date_at` and `tz_epoch_from_local`, over
@@ -136,11 +92,46 @@ arc is utility work.
 - **1.9.8 — The last raw syscalls.** ⭐ **Unblocked at 1.9.4**: `sys_fchdir` came at cyrius 6.7.20
   and `symlinkat`, `readlinkat` and `fchmodat2` at 6.7.22
   ([filing](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/archived/2026-11-03-stdlib-has-no-symlinkat-readlinkat-getcwd-fchmodat2.md)).
-  They replace `_k_fchdir`, `fs_symlinkat`, `fs_readlinkat` and `k_fchmodat2`, kriya's last four numeric
-  `syscall(N, …)` literals and the last per-arch `#ifdef` in its Linux syscall layer. `Statfs` names
-  the inode and fragment fields since 6.7.20, so df's `DfStatfs` goes with them.
+  They replace `_k_fchdir`, `fs_symlinkat`, `fs_readlinkat` and `k_fchmodat2`, four of the six numeric
+  `syscall(N, …)` literals left. The others are `renameat2`, which 1.9.5 added for renames that must not replace,
+  and `umask`; their wrappers are filed ([2026-12-24](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-12-24-kriya-env-block-is-empty-on-agnos-and-linux-has-no-renameat2.md)),
+  with `env_block`'s missing agnos arm, which would retire kriya's own walk of the entry stack. (`df` moved to the
+  `Statfs` names at 1.9.5.)
   - ⚠ `tests/kriya-syscalls.tcyr` pins each of the four on x86-64 and aarch64, and has to pass
     unchanged on both. No behaviour should move.
+- **1.9.9 — `--dry-run` for the utilities that change files.** [ADR 0002](../adr/0002-option-parsing-humans-and-agents.md)
+  promised it to agents for every one of them and none has it: `rm`, `cp`, `mv`, `ln`, `mkdir`, `rmdir`, `touch`,
+  `tee`, `sort -o`, `uniq IN OUT` and `find -delete` all refuse the word.
+  - ⚠ A preview that differs from the run is worse than none. Each utility has to take the same path up to the
+    system call that would change something, prompts and refusals included, and stop there. `src/lib/walk.cyr` is
+    where `rm -r`, `cp -R` and `find -delete` make most of those calls.
+  - ⚠ It cannot know what only the kernel does (a full disk, a permission found at `unlinkat`), and has to say so
+    in `--help`. Otherwise withdraw it from the ADR, in an amendment.
+- **1.9.10 — Options scripts use and kriya refuses.** Found by the 1.9.5 audit; none was on record. All of them exit
+  2 today, so nothing goes wrong in silence.
+  - ⭐ **POSIX asks for these**: `find -path`, `-xdev`, `-links`, `-atime`, `-ctime`. Small on what is there:
+    `glob_match` on the path, `st_dev` against the start's, `_f_cmp_num` on `st_nlink`, and `-mtime`'s code on the
+    other two times. Then `-iname`, `-ipath`, `-wholename` and GNU's `-type f,d`.
+  - GNU's, by how often scripts use them: `grep -m`, `--color`, `-b`, `--line-buffered`, `--label`,
+    `--exclude-from`, `--silent`, `--no-ignore-case`, `-T`, `-U`, `-d` and `-D` and the separator options, and a `-R`
+    that follows symlinks (it is `-r`'s alias, and says so); `ls -U`, `-v`, `-X`, `-B`, `-I`, `-G`, `-Q`, `-N`,
+    `--sort=`, `--time=`, `--group-directories-first`; `cp` and `mv` `-t`, `-T`, `-u`; `cp -l`, `-s`, `-x`, `--parents`, `--sparse=`,
+    `--remove-destination`, `--attributes-only`, `--reflink`; `rm -I`, `--one-file-system`; `ln -i`;
+    `head -z`, `tail -z`; `cut -w`, `-F` and `-O`, new in 9.12, and a delimiter of several bytes; `env -v`, `--argv0` and its signal options; `wc --files0-from`, `--total`;
+    `sort --files0-from`, `--compress-program`, `--debug`.
+  - ⚠ `grep -m` on a pipe must leave the input after the last selected line to the next reader
+    ([`lessons.md`](lessons.md)).
+  - `find -regex` still hands its pattern to niyama as it is. `src/lib/regex.cyr` (1.9.5) reads POSIX's two
+    languages for `grep`; with `find` on it, three gaps of M11 close and `icase.cyr`'s rewriting can go.
+  - The reporting utilities': `df --output[=LIST]`, `--total`, `-l`, `-B SIZE`, `-H`, `--sync` (the rows are cells
+    already; `-B` needs `human_size` with a unit that is no power of two); `stat -f` with its own directives, and
+    `--cached` (it reads the stdlib's `Statfs` names); `du -t SIZE`, `-B SIZE`, `-m`, `--si`, `--time`,
+    `--files0-from`; `ls --block-size=`, `--si`, `--hide=`, `--author`, `--hyperlink`, `-Z`, with the `.` GNU puts
+    after the mode of a file that has a security context.
+  - ⚠ POSIX ACLs under `cp --preserve=mode` and `-p`: the copy gives the owning group the mask's permissions
+    ([ADR 0013](../adr/0013-ownership-and-extended-attributes.md)). Wants an ADR of its own.
+  - `date -s` and the XSI `MMDDhhmm` operand (they set the clock, and are refused saying so), `--debug`,
+    `--resolution`.
 
 ---
 
@@ -149,83 +140,33 @@ arc is utility work.
 Gaps measured against GNU. The first three were re-measured at 1.6.11 on the release box; the
 v0.8.0 table in [`docs/benchmarks.md`](../benchmarks.md) is older.
 
-- **1.10.0 — `wc -c` fast path.** Detect a regular file and return `st_size` from `fstat` without
-  reading it. Measured on a 141 MB file: **537 ms against GNU's 0.9 ms** — and the gap grows with
-  the file, since kriya reads every byte.
-- **1.10.1 — `tail` on large input.** ⛔ **Past 16 MiB, every 64 KiB read shifts the whole 16 MiB
-  buffer left ONE BYTE AT A TIME** (`_tail_slurp`'s head-discard loop) — about 256 byte-moves per
-  input byte. Measured: `tail -n 1` of a 141 MB file takes **68 s against GNU's 0.7 ms**. Two
-  fixes, and both are needed: seek from the end for seekable input (which also lifts the 16 MiB cap
-  for regular files), and a ring buffer for pipes, which cannot seek. (`src/cmd/tail.cyr` points
-  here.)
-  - **`head -n -N` wants the same backward scan.** It holds the last N lines in memory for every
-    input, which is right for a pipe and unnecessary for a regular file, whose last N
-    lines can be found from the end the way GNU's `elide_tail_lines_seekable` does. `head -c -N`
-    already uses the file size and holds nothing. (`src/cmd/head.cyr` points here.)
-  - **And the pipe's ring buffer should serve `head` too.** `_head_elide`'s hold grows by doubling
-    and the bump allocator never frees the buffer it outgrew, so a pipe under
-    `head -c -30000000` peaks at **64 MB against GNU's 33 MB** (measured at 1.6.15) — about twice
-    the held bytes. A ring sized to what is held is the fix, and it is the structure `tail` needs.
 - **1.10.2 — Regex and literal constant factors.** ⭐ **The quadratic search is gone** (niyama 1.2.0,
   in at 1.9.4; [filing](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/archive/2026-11-03-niyama-search-quadratic-in-line-length.md)):
   `line.*005` over 100,000 lines went from 2,262 ms to 74, and `a.*b` over one line of 4,000 `a`s from
   2,529 ms to 1. What is left is a factor, measured at 1.9.4 against GNU grep 3.12:
   - **Regex**: 6 to 7 times GNU when lines are only selected, 9 to 33 times under `-o` and `-w`.
     ⚠ Upstream, and in niyama's own roadmap: a lazily built DFA for patterns without captures. `-w`
-    compiles a capture, so it needs kriya's half looked at as well (`_gr_word_find`).
-  - **Literals**: 44 ms against 7. That one is kriya's: the byte scanner tests every offset, and a
-    Boyer-Moore skip would close most of it.
+    compiles a capture. What it costs shows where no literal is required: `-cE '(ab|cd)e'` 1.7 s over 11 MB.
+  - The literal half is done (1.9.5): a pattern with no operator, or a required literal in one that has some,
+    is found by its rarest byte. `grep -c foo` over 11 MB takes 24 ms against GNU's 16.
 - **1.10.3 — `cp` `copy_file_range(2)`** — accelerated copy with reflink where the filesystem
   supports it. Speculative; check AGNOS kernel availability before committing.
-- **1.10.4 — `find` predicate JIT** — compile the predicate AST to a flat eval loop. ⚠ Not committed;
-  revisit only if benchmark pressure rises after the consumer burn.
-- **1.10.5 — Buffered output for the line utilities.** `nl` writes each line in five system calls
-  (number, padding, separator, text, newline): **776 ms against GNU's 42 ms** on 500,000 lines,
-  measured at 1.7.0. `printf` writes each literal byte of its FORMAT in its own call, and `stat`
-  each literal character of its format; only their padding is buffered (`k_write_fill` in
-  `src/lib/sys.cyr`). One shared stdout buffer, flushed at exit and on a write error, serves all
-  three.
-  - ⛔ **And it is where a stdout write error gets its name.** `kriya head -1 in.txt >/dev/full`
-    says *in.txt: no space left on device*, blaming the INPUT; so do `tail`, and `tr` names
-    `'(stdin)'`, and `sort` says `'(write)'`. GNU says *write error: No space left on device*
-    (`sort`: *fflush failed: 'standard output'*). Measured at 1.7.1, and older than it; `cut`,
-    `wc` and every utility the dispatcher's write net reports already say *write error*.
-- **1.10.6 — `find` stats only what a test needs.**
-  - **The stat.** GNU asks fts for no stat (`FTS_NOSTAT`) and takes an entry's type from
-    `d_type`, so a name-only walk stats nothing but directories. kriya stats every entry — the
-    4.8× in `docs/benchmarks.md` is partly this — and it is visible as a DIFFERENT ANSWER in a
-    readable directory that cannot be searched (chmod 600): GNU lists its entries, runs `-type f`
-    on them from `d_type`, and reports only the subdirectory; kriya lists them too since 1.7.1, but
-    reports every entry and cannot answer `-type` (`smoke-find.sh` pins the listing). Measured at
-    1.7.1 by review.
-  - ⚠ **And it is why `find` fails where GNU's does not when entries vanish** (measured at 1.8.7). In
-    200 listings of a directory another process was churning, GNU `find d` exited non-zero 0 times
-    and kriya's 14, because kriya stats every entry it reads and GNU stats none. That is not GNU
-    9.12's vanish rule, which findutils does not have (its `-ignore_readdir_race` is off by default),
-    and it goes with this slot.
-  - **The memory half shipped at 1.8.9**, with the loop that needed the same path buffer:
-    `find /usr -name none` peaks at 5.2 MB against GNU's 8.2 (202,664 entries), where it was 99.0 MB
-    at 1.8.3 and 42.6 at 1.8.8. The time is this slot's: 0.47 s against GNU's 0.26.
+  ⚠ Sparse files keep their holes since 1.9.5, so it may be asked between holes only, and the check of `close` stays.
 - **1.10.7 — Extended-precision arithmetic.** `src/lib/xfloat.cyr` is exact and slow where it does
   arithmetic, measured at 1.9.0:
   - `seq 0 0.001 1000`, a million values, takes **1.15 s against GNU's 0.19 s**. The time is the
     add and the multiply of `first + i * step` in big integers; `seq -f %a`, which formats almost
     nothing, takes as long. Two 64-bit significands fit a 128-bit product and sum in four i64
     halves, rounded in place, with the big-integer path kept for the exponent edges.
-  - `printf '%.2f\n'` over 100,000 arguments takes **302 ms against GNU's 125 ms**. Most of that
-    is 1.10.5's per-call writes (kriya's plain `%s` takes 187 ms); the reading of each argument is
-    about 1.1 µs.
+  - Any `%e` or `%g` builds the value's whole expansion: about 5 ms near 1e-4900 against GNU's 0.02, and
+    0.04 at 1e-300. A short precision could scale by a power of ten and keep the full expansion for ties.
+  - `xf_parse` is quadratic in the number of digits: 0.13 s for one `sort -g` key of 20,000. ⚠ Not by cutting
+    digits off, since a halfway case can need thousands; take 9 or 18 of them a multiplication.
   - ⚠ The differential fuzz, `scripts/difffuzz-float.py`, is the acceptance test: every fast path
     must leave it at 0 differences.
-- **1.10.8 — `sort` reads each line's first key once.** At 1.9.1 `-g` and `-R` keep the first key's
-  value or digest per line, and are faster than GNU's; `-n`, `-h` and `-V` read the key again in
-  every comparison, as GNU does, and cost more in Cyrius. Measured at 1.9.1 over 100,000 lines:
-  `sort -n` **256 ms against GNU's 37**, `-h` **288 against 56**, `-V` **618 against 86**. The same
-  cache serves them: the `-n`/`-h` digit-string record (and unit), and for `-V` the prefix length.
-  - ⭐ **And sort in cache-sized runs in memory too.** Measured at 1.9.2 on 4,000,000 lines (44 MB):
-    the in-memory sort takes 8.79 s, and the same input through temporary runs at `-S 1M` takes
-    5.00 s, because each 1 MiB buffer's merge sort stays in cache and the merge of the runs is
-    linear. Sorting runs of that size in memory and merging them, with no files, should beat both.
+- **1.10.8 — the later keys of `sort`.** The first key's value is kept with each line since 1.9.5, and memory is
+  sorted in cache-sized pieces. Left: a value for each LATER `-g` key, which is parsed again in every comparison
+  (300,000 lines under `-k1,1 -k3,3g`: 17.4 s of CPU against GNU's 3.2).
   ⚠ `scripts/difffuzz-sort.py` is the acceptance test, at 0 differences on 9.4, 9.7 and 9.12.
 
 ---
@@ -245,17 +186,23 @@ decision, which needs an ADR rather than a roadmap line.
 - **UTF-8-locale quoting.** kriya is byte-oriented and escapes every high byte, matching GNU under
   `LC_ALL=C`; GNU under a UTF-8 locale renders valid multi-byte bare. More verbose, never wrong —
   the escaped form round-trips identically. Changing it means decoding UTF-8 in the quoter (the
-  `cut` / `wc` precedent exists) and wants an ADR. (`src/lib/quote.cyr` points here.)
+  `cut` / `wc` precedent exists) and wants an ADR. (`src/lib/quote.cyr` points here.) The same goes for `ls -l`,
+  which pads an owner's name of non-ASCII letters by bytes.
 - **`QUOTING_STYLE`, and `POSIXLY_CORRECT` as a switch.**
   [ADR 0017](../adr/0017-environment-variables-configure-features-the-caller-turned-on.md): an
   environment variable may configure a feature the caller turned on and may never turn one on. GNU
   lets `QUOTING_STYLE` override the tty/pipe default and `POSIXLY_CORRECT` change behaviour with no
   flag — `echo`'s escapes, `du`'s 512-byte blocks — and kriya declines both. Revisit only with an
   ADR.
-- **GNU `stat`'s stray `s` after a flagged `%N` on a symlink.** With a `0`, `#`, `+`, space or `'`
-  flag, GNU prints `%0N` of a link as `ln -> fs` — its own conversion character, appended to a
+- **GNU `stat`'s stray `s` after a flagged `%N` on a symlink.** With a `0`, `#`, `+`, space, `'`
+  or `I` flag, GNU prints `%0N` of a link as `ln -> fs` — its own conversion character, appended to a
   format it assembled. kriya prints `ln -> f`. Measured on 9.4 and 9.11; `scripts/difffuzz-stat-format.py`
   tolerates exactly that byte and nothing else. ⛔ Do not "fix" this toward GNU.
+- **GNU's backslash inside double quotes under `ls -F`.** With `--quoting-style=shell-always` or
+  `shell-escape-always`, GNU 9.12 writes the file `a'@b` as `"a'\@b"`, and a shell reads that back as another
+  name, `a'\@b`. kriya writes `"a'@b"`, which names the file. The same for `=`, `>` and `|`. The other seven styles
+  agree byte for byte. `scripts/difffuzz-quote.py` drops exactly that backslash from GNU's answer.
+  (`src/lib/quote.cyr` points here.) ⛔ Do not "fix" this toward GNU.
 - **Base-0 and saturating parses of `COLUMNS` and `TABSIZE`.** GNU reads both as C integers, so
   `TABSIZE=010` is 8 and `COLUMNS=0x50` is 80; kriya reads decimal, as
   [ADR 0019](../adr/0019-the-line-width-is-a-number-not-a-format.md) decided for `-w`, and warns on
@@ -298,23 +245,43 @@ hold up in practice, whether cold start matters in aggregate over a real init se
 features to promote** based on real script usage — which may resequence every arc above. CI builds
 the agnos target on every push; what is gated is the consumer.
 
+### agnos kernel gaps (upstream)
+
+Found by the 1.9.5 audit and filed at agnos 2026-12-24. Each has a safe answer in kriya today.
+
+- **`stat` names no filesystem, and fails on FAT and exFAT**
+  ([filing](https://github.com/MacCracken/agnos/blob/main/docs/development/issues/2026-12-24-kriya-stat-names-no-filesystem-and-fails-on-fat.md)).
+  Two files on two mounts whose inode numbers agree are "the same file" to `cp`, `mv` and `ln`, which then refuse.
+- **A failed call does not say why**
+  ([filing](https://github.com/MacCracken/agnos/blob/main/docs/development/issues/2026-12-24-kriya-every-failure-is-minus-one.md)).
+  kriya looks for the likely reason with a second question (`_k_why` in `src/lib/sys.cyr`). Where it finds none the message is
+  "operation not permitted", whatever happened.
+- **A directory open follows a link on ext2**
+  ([filing](https://github.com/MacCracken/agnos/blob/main/docs/development/issues/2026-12-24-kriya-a-directory-open-follows-a-link.md)).
+  AO_NOFOLLOW is not looked at with AO_DIRECTORY, so a directory swapped for a link between the walk's look and its
+  open is entered. kriya looks first, which leaves that moment.
+
 ### M11 — niyama regex gaps (upstream)
 
 Regex-surface gaps whose fix belongs to niyama rather than kriya. niyama is a fold, fixed and tagged in its
 own repo and re-vendored by cyrius from the tag. The five gaps this entry used to carry (the GNU BRE
 operators, leftmost-longest, the POSIX-literal `*`, `\(^`, and backreferences) were fixed in niyama 1.2.0
-and shipped here at 1.9.4. Four are left, all measured at 1.9.4:
+and shipped here at 1.9.4. Five are left:
 
-- ⛔ **`\<` and `\>` under `-E` are read as the characters `<` and `>`** — filed 2026-12-24:
+⭐ **`grep` is out of this since 1.9.5**: it translates its pattern itself (`src/lib/regex.cyr`, ADR 0005), so
+only the last two items below still concern it. The first three are `find -regex`'s, and moving `find` to that
+translator closes them here (1.9.10).
+
+- ⛔ **`\<` and `\>` in niyama's RE2 are the characters `<` and `>`** — filed 2026-12-24:
   [`2026-12-24-niyama-re2-word-anchors-read-as-literals.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-re2-word-anchors-read-as-literals.md).
-  `grep -E '\<foo\>'` and `find -regextype posix-extended` give a WRONG ANSWER, not an error, and always
-  have. Without `-E` both work. The fix is a flag beside `RE2_FLAG_LONGEST`. Backreferences under `-E`
-  (`(a)\1`), another GNU extension, are refused loudly.
-- **`[[=a=]]` and `[[.a.]]`** are refused by kriya (`src/lib/icase.cyr`) because niyama does not have
-  them. In niyama's 1.3.0 plan, item 3.
+  `find -regextype posix-extended` gives a WRONG ANSWER, not an error, and always has.
+- **`[[=a=]]` and `[[.a.]]`** are refused by `find -regex`, because niyama does not have them. In niyama's 1.3.0
+  plan, item 3.
 - **A backslash inside a bracket is an escape in niyama and a literal in POSIX.** `[\]` is refused, and
-  `[\.]` does not match a backslash. In niyama's 1.3.0 plan, item 2. (`src/lib/icase.cyr` rewrites it
-  under `-i`, and only there.)
+  `[\.]` does not match a backslash. In niyama's 1.3.0 plan, item 2.
+- **`grep`'s: ten groups that count, a repeat above 1,000 and `x\{0\}*` in a BRE are refused** — filed 2026-12-24:
+  [`2026-12-24-niyama-bre-group-and-repeat-limits.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-bre-group-and-repeat-limits.md).
+  Ten groups work through RE2 unless the pattern also needs `\1`, `\<` or a byte that is not ASCII.
 - **A backreference search can run out of steps** — filed 2026-12-24:
   [`2026-12-24-niyama-bre-budget-charges-compares-not-made.md`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-bre-budget-charges-compares-not-made.md).
   kriya says so and exits non-zero; the filing is about how soon. `\(.\{20,\}\)\1` over one 3,000-byte
@@ -419,7 +386,7 @@ styles, the full colour table) makes it half again the next utility, and most of
 ⛔ **Not a candidate today.** This is recorded so nobody has to re-derive it. It is demand-gated, not a forced
 sweep, and has no slot on the arc sequence. cmdit's roadmap lists kriya as its `argv[0]` multiplexer case
 (`cmdit_basename` + `cmdit_raw_argv`). This note was read against cmdit 1.2.6 source on 2026-10-14. Nothing was
-built or run.
+built or run. ⚠ The lines it cites are 1.9.4's: 1.9.5 rewrote the expander and the option walk of `src/lib/args.cyr`.
 
 **The multiplexer half already has cmdit's caller-side shape.**
 
@@ -442,8 +409,8 @@ across 38 utilities. 26 of them call `kriya_args_parse*` by grep, although the n
   `uniq --group`/`--all-repeated` (`args.cyr:24-30`, `:82-89`, `:800-817`). Also on the v2 backlog.
 - **`--bool=VALUE` refused:** `args.cyr:17-22` records that `sort --reverse=nonsense` used to exit 0. cmdit's
   `_cmdit_apply` sets the bool and drops the value, which is the same defect.
-- **Option recognition stops at the first operand**, which `xargs`/`env` command lines need (`kriya_argv_option_end`,
-  `args.cyr:685-705`). cmdit keeps recognising options after an operand until `--`, and `cmdit_verb_trailing_after`
+- **Option recognition stops at the first operand**, which `xargs`/`env` command lines need (`kriya_args_parse_lead`
+  in `args.cyr`). cmdit keeps recognising options after an operand until `--`, and `cmdit_verb_trailing_after`
   only applies to a verb.
 - **No positional cap:** `args.cyr:953-957` records that `kriya rm *` over 200 files deleted 128 and exited 0, until
   stdlib 6.6.5 grew the table. cmdit still drops anything past `CMDIT_POS_MAX` (128) silently.
@@ -452,7 +419,7 @@ across 38 utilities. 26 of them call `kriya_args_parse*` by grep, although the n
   `rm -f` over 20,000 names from 1,451 ms to 67 ms. `cmdit_argv` calls stdlib `argv(i)` once per argument, which is
   the quadratic form.
 - **Flag-table introspection:** two parts of kriya read the stdlib `flags` entry layout directly:
-  - the spec-driven expander (`kriya_short_type`/`kriya_long_type`, `args.cyr:248`, `:656`);
+  - the spec-driven expander (`kriya_short_type` and `_kriya_flag_type` in `args.cyr`);
   - the help and `--help=json` renderer (`src/lib/help.cyr:197-232`, `:466-484`).
   cmdit's layout is not API, and cmdit exposes verb accessors only (1.2.0), with no flag accessors.
 - **Kept in kriya's own code whatever the parser:** grep `-NUM` (`args.cyr:45-54`), head/tail obsolescent counts
@@ -507,8 +474,7 @@ flag-table introspection are still missing, so kriya is not a candidate yet.
   `cmdit_flag_is_repeat`. They cover what `src/lib/help.cyr:197-232` and `:466-484` read from the stdlib entry
   layout. `cmdit_flag_find_short(h, ch)` and `cmdit_flag_find_long(h, name, len)` return the parser's own `-x` /
   `--name` lookup as an index or -1, span-based, so the `--name=value` bytes up to the `=` need no copy. With
-  `cmdit_flag_type_at` they answer the expander's question (`kriya_short_type` / `kriya_long_type`,
-  `args.cyr:248`, `:656`) without reading cmdit's layout.
+  `cmdit_flag_type_at` they answer the expander's question (`_kriya_flag_type` in `args.cyr`) without reading cmdit's layout.
 
 Also since the 1.3.1 update: `cmdit_err_token` / `cmdit_err_value` (1.3.3) give the offending token and value
 for GNU-shaped diagnostics, and `cmdit_help_fd(h, 1)` (1.3.5) prints help on stdout. 1.4.0 changes no API or

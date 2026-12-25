@@ -10,9 +10,10 @@ The current version and per-utility status are in [`../development/state.md`](..
 cyrius deps                                    # resolve the pinned stdlib into lib/
 cyrius build src/main.cyr build/kriya          # the dispatcher, for Linux x86-64
 cyrius build --agnos src/main.cyr build/kriya_agnos
-cyrius test                                    # tests/kriya.tcyr and tests/kriya-posix.tcyr
+cyrius test                                    # tests/kriya.tcyr, kriya-posix.tcyr and kriya-syscalls.tcyr
 cyrius bench tests/kriya.bcyr                  # in-process micro-benchmarks
 for s in scripts/smoke-*.sh; do sh "$s"; done  # behaviour, compared with the local GNU tools
+python3 scripts/difffuzz-options.py            # random command lines against GNU; one difffuzz-*.py per engine
 sh scripts/fuzz.sh                             # the *.fcyr harnesses under a poisoned allocator
 ```
 
@@ -50,18 +51,27 @@ Each utility is one file in `src/cmd/`, and what they have in common lives in `s
 
 | Module | What it holds |
 |---|---|
-| `args.cyr` | the option parser around the stdlib's flags, and number parsers that never wrap |
+| `args.cyr` | the option parser and its iterator, on the stdlib's flags, and number parsers that never wrap ([ADR 0002](../adr/0002-option-parsing-humans-and-agents.md)) |
 | `help.cyr` | `--help`, `--help=json` and `--version`, from each utility's declaration |
 | `exit.cyr` | `EXIT_SUCCESS` / `EXIT_FAILURE` / `EXIT_USAGE` ([ADR 0008](../adr/0008-posix-exit-code-policy.md)) |
 | `errmsg.cyr` | errno → message |
 | `report.cyr` | the one diagnostic line, `kriya <util>: <operand>: <message>` ([architecture 001](../architecture/001-errno-message-policy.md)) |
 | `quote.cyr` | GNU's shell-escape quoting, for `ls`, `stat %N` and every diagnostic |
 | `str.cyr` | backslash escapes, and unsigned digits |
-| `sys.cyr` | the syscall layer, both targets, and the write-failure net |
-| `fs.cyr` | `*at()` traversal, stat helpers, `fs_realpath` |
+| `lines.cyr` | a line reader of any length, over one descriptor |
+| `human.cyr` | sizes as `ls`, `du` and `df` print them, blocks and `-h` |
+| `sys.cyr` | the syscall layer, both targets, and output, held back until it has to go ([architecture 004](../architecture/004-output-is-held-back-until-it-has-to-go.md)) |
+| `fs.cyr` | `*at()` calls, stat helpers, `fs_realpath`, sets of (device, inode) |
+| `walk.cyr` | the one directory walk of `find`, `du`, `rm -r`, `cp -R` and `grep -r` ([ADR 0029](../adr/0029-walks-keep-32-directories-open-and-stop-when-the-way-back-moved.md)) |
 | `path.cyr` | path primitives |
 | `glob.cyr` | fnmatch-style matching |
-| `icase.cyr` | ASCII case folding for BRE patterns |
+| `regex.cyr`, `icase.cyr`, `bre.cyr` | a POSIX pattern read and written out for niyama, ASCII case folding, and a search that says when it gave up |
+| `litset.cyr` | many fixed strings, looked for all at once |
+| `mode.cyr` | octal and symbolic file modes, for `find -perm` and `mkdir -m` |
+| `datetime.cyr` | GNU's date strings ([ADR 0035](../adr/0035-date-strings-are-gnus-parse-datetime-ported-in-utc.md)) |
+| `strftime.cyr` | GNU's date formats ([ADR 0036](../adr/0036-one-formatter-is-gnus-strftime-in-utc.md)) |
+| `xfloat.cyr` | the x86 extended float, in integers ([ADR 0032](../adr/0032-floats-are-the-x86-extended-format-computed-in-integers.md)) |
+| `vercmp.cyr`, `md5.cyr` | `sort -V`'s order, and `sort -R`'s digest |
 | `protected.cyr` | the `/` refusal ([ADR 0004](../adr/0004-rm-refuses-root.md)) |
 | `backup.cyr` | `-b` / `--backup=CONTROL` / `-S`, for `cp`, `mv` and `ln` |
 | `userdb.cyr` | `/etc/passwd` and `/etc/group`, parsed directly |
@@ -86,7 +96,7 @@ The loop CLAUDE.md § *Process* describes, in the shape the code takes:
 5. **Tests.** `tests/kriya.tcyr` for pure helpers, and `scripts/smoke-<util>.sh` comparing stdout
    bytes and the exit status with GNU. ⚠ Run the new assertions against the previous release's
    binary as well: an assertion that passes on both has proved nothing.
-6. **The gate.** Build both targets; `cyrius test`; `cyrius lint` on each touched file;
+6. **The gate.** Build all three targets (`--agnos`, `--aarch64`); `cyrius test`; `cyrius lint` on each touched file;
    `cyrius vet src/main.cyr`; `sh scripts/lint-deferrals.sh`; `sh scripts/lint-help-schema.sh`; every
    smoke script; `sh scripts/fuzz.sh`; `python3 scripts/watchlist-scan.py`.
 7. **Documentation.** An ADR for an option-set decision or a deviation from POSIX or GNU. At
@@ -104,8 +114,8 @@ The loop CLAUDE.md § *Process* describes, in the shape the code takes:
 - **`cp` will not replace an existing file** unless `-f`, `-i`, `-n` or a backup says how
   ([ADR 0024](../adr/0024-cp-and-mv-resolve-force-interactive-and-no-clobber-as-gnu-does.md)); `mv`
   replaces, as POSIX says.
-- **Symlinks are not followed on destructive paths** unless `-L` asks
-  ([ADR 0003](../adr/0003-symlink-follow-policy.md)).
+- **Symlinks are not followed on destructive paths** and no flag asks
+  for it ([ADR 0003](../adr/0003-symlink-follow-policy.md)).
 - **`-i` needs a terminal.** With no tty on stdin it is a usage error rather than a hang
   ([ADR 0002](../adr/0002-option-parsing-humans-and-agents.md)).
 

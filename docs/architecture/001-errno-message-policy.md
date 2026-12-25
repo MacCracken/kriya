@@ -6,7 +6,7 @@ Every kriya utility that surfaces a kernel error to the user does so via the sam
 
 1. **One source of truth for the table.** Errno → message mapping lives in `src/lib/errmsg.cyr` (`errmsg_for(errno) -> cstring`, static, no alloc). No utility opens its own table.
 
-2. **Coverage is errnos 1..40** — the POSIX core. The Linux ABI fixes these numbers across all syscalls; a libc-free caller can compare numerically without translation. Higher errnos (network, capability) land when a utility actually needs them. Unmapped errnos do NOT fall back to a wildcard message: they print as `errno N` so the user can grep them and we can grow the table later without losing fidelity.
+2. **Coverage is errnos 1..40, the POSIX core, and the higher ones a utility can meet**: 61, 71, 75, 95, 107, 110 to 113, 116, 117 and 122 (since 1.9.5). The Linux ABI fixes these numbers across all syscalls; a libc-free caller can compare numerically without translation. Others land when a utility actually needs them. Unmapped errnos do NOT fall back to a wildcard message: they print as `errno N` so the user can grep them and we can grow the table later without losing fidelity.
 
 3. **The framing is fixed.** Every kriya error line, written to **stderr**, follows:
 
@@ -27,13 +27,13 @@ Every kriya utility that surfaces a kernel error to the user does so via the sam
 
    The leading `kriya ` is literal — not the utility's argv[0] — so symlink-form invocation (`./cp`) and dispatcher-form invocation (`kriya cp`) produce identical output. Agents pattern-match on this prefix.
 
-4. **Trailing newline is mandatory.** One write per error line; no buffering, no batching. Utility code may write multiple error lines per invocation when iterating (`cp` over many sources, `rm -r` walking a tree); each ends with `\n`.
+4. **Trailing newline is mandatory.** One write per error line: `k_write` holds descriptor 2 back until the newline and writes the line whole ([note 004](004-output-is-held-back-until-it-has-to-go.md), 1.9.5). Until then a line was up to seven writes, so two processes on one log could mix theirs. Utility code may write multiple error lines per invocation when iterating (`cp` over many sources, `rm -r` walking a tree); each ends with `\n`.
 
    ⛔ **AND THE OPERAND IS SHELL-QUOTED WHEN IT NEEDS IT, which is what makes rule 4 true rather than aspirational.** Writing the operand raw let a filename containing a newline split one diagnostic across two lines — measured at 1.6.5, `kriya realpath: a` / `b: no such file or directory`. ⚠ It also made `kriya rm: a b: no such file or directory` unreadable: one operand, or two?
 
    The style is `QUOTE_DIAGNOSTIC` in `src/lib/quote.cyr`, which is GNU's `quotearg_style_colon` and differs from `ls`'s shell-escape in exactly two bytes: `:` is quoted (the message itself is colon-delimited, so `a:b` would be unparseable) and `/` is bare (every path has one; `ls` names never do, which is why `/` was never in the measured set). Measured against GNU across ten shapes — plain, spaces, quotes, tabs, newlines, `=`, `:`, paths and the empty string — all ten match.
 
-5. **One implementation, not one per utility.** `errmsg_report(util, operand, errno)` in `src/lib/report.cyr` is the only place the shape above is written. ⛔ There were **twenty-four byte-identical copies** of it in `src/cmd/`, differing solely in the utility name — so the shape could not be changed without twenty-four edits, and therefore never was. Collapsing them removed 401 lines and is what let the quoting rule land in one place.
+5. **One implementation, not one per utility.** `errmsg_report(util, operand, errno)` in `src/lib/report.cyr` is the only place the shape above is written. ⛔ There were **twenty-four byte-identical copies** of it in `src/cmd/`, differing solely in the utility name — so the shape could not be changed without twenty-four edits, and therefore never was. Collapsing them removed 401 lines and is what let the quoting rule land in one place. Beside it, `report_what(util, what, operand, errno)` writes the longer frame, `kriya ls: cannot read directory 'X': permission denied`, for a message that has to say which step failed (1.9.5).
 
 6. **No localisation.** Messages are ASCII, lowercase except for proper nouns, no terminating period. This matches GNU coreutils style and keeps grep patterns short.
 
@@ -58,8 +58,7 @@ Every kriya utility that surfaces a kernel error to the user does so via the sam
 ## Where this binds
 
 - `src/lib/errmsg.cyr` — the table, plus `errmsg_is_known(errno)` for the "named vs `errno N`" pick.
-- Per-utility code emits the prefix and operand directly via `write(2)` (`syscall(1, 2, ...)`). No `fmt` involvement — fmt is for stdout payloads, not error framing.
-- M2 destructive utilities (`cp`, `mv`, `rm`) are the first heavy consumers. Errors from `unlinkat`, `renameat`, `openat` route through this policy.
+- Utilities call `errmsg_report`, `report_note` or `report_usage` (`src/lib/report.cyr`), which write the prefix. ⚠ About thirty messages made of several parts, or with nothing to name, write it themselves, in the same shape.
 
 ## Out of scope
 

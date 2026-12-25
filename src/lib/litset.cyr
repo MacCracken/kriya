@@ -1,0 +1,207 @@
+# litset.cyr — many byte strings, looked for all at once (1.9.5).
+#
+# ⛔ `grep -F -f LIST` TRIED EVERY STRING AT EVERY BYTE OF EVERY LINE: 2,000 words took over 200 times
+# as long as GNU's. This is a trie: from each byte of the text it follows the strings that go on that
+# way, and stops at the first byte that none of them has. The time does not depend on how many
+# strings there are. One string alone is `_mem_find`'s, which looks at a word at a time.
+#
+# A node is a number, and the root is 0. ⭐ MOST NODES LEAD TO ONE OTHER, made right after them, so a
+# node says itself which byte leads to the next number. Only where strings part is there an edge in
+# the hash table, found by the node and the byte: one at most for each string. The root's edges have
+# a table of their own, because every byte of the text looks there first.
+#
+# ⚠ Every byte of the text starts at the root again, so a text that goes on like a long string from
+# each of its bytes (a string of 4,000 `a` and a `b`, a line of `a`) costs the product of the lengths.
+
+enum LitSetF {
+    LS_ROOT  = 0;      # the node each byte leads to from the root, 0 for none
+    LS_TAB   = 8;      # the hashed edges: 16 bytes each, the node and the byte, then the node it leads to
+    LS_CAP   = 16;     # how many slots, a power of two
+    LS_EDGES = 24;     # ...and how many are taken
+    LS_NODE  = 32;     # two bytes for each node, an LT_ word
+    LS_NCAP  = 40;     # how many there is room for
+    LS_NODES = 48;     # the last node
+    LS_COUNT = 56;     # strings added; the empty one counts once
+    LS_EMPTY = 64;     # 1: the empty string is one of them
+    LS_ONE   = 72;     # the first string and its length
+    LS_ONE_N = 80;
+    LS_SIZE  = 88;
+}
+
+enum LitNode {
+    LT_STEP = 256;     # the low byte leads to the next node
+    LT_END  = 512;     # a string ends here
+    LT_MORE = 1024;    # it has hashed edges
+}
+
+fn litset_new(): i64 {
+    var s = alloc(LS_SIZE);
+    memset(s, 0, LS_SIZE);
+    store64(s + LS_ROOT, alloc(2048));
+    memset(load64(s + LS_ROOT), 0, 2048);
+    store64(s + LS_CAP, 64);
+    store64(s + LS_TAB, alloc(1024));
+    memset(load64(s + LS_TAB), 0, 1024);
+    store64(s + LS_NCAP, 512);
+    store64(s + LS_NODE, alloc(1024));
+    memset(load64(s + LS_NODE), 0, 1024);
+    return s;
+}
+
+fn litset_count(s): i64 { return load64(s + LS_COUNT); }
+fn litset_has_empty(s): i64 { return load64(s + LS_EMPTY); }
+
+# The slot of edge `key`: its own, or the free one where it goes.
+fn _ls_slot(tab, cap, key): i64 {
+    var i = (key * 0x9e3779b97f4a7c15) >> 24;
+    while (1 == 1) {
+        var e = tab + (i & (cap - 1)) * 16;
+        var k = load64(e);
+        if (k == key || k == 0) { return e; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _ls_grow(s): i64 {
+    var cap = load64(s + LS_CAP);
+    var old = load64(s + LS_TAB);
+    var tab = alloc(cap * 32);
+    memset(tab, 0, cap * 32);
+    var i: i64 = 0;
+    while (i < cap) {
+        var k = load64(old + i * 16);
+        if (k != 0) {
+            var e = _ls_slot(tab, cap * 2, k);
+            store64(e, k);
+            store64(e + 8, load64(old + i * 16 + 8));
+        }
+        i = i + 1;
+    }
+    store64(s + LS_TAB, tab);
+    store64(s + LS_CAP, cap * 2);
+    return 0;
+}
+
+# The node that byte `c` leads to from `node`, made if there is none.
+fn _ls_child(s, node, c): i64 {
+    var made = load64(s + LS_NODES) + 1;
+    var ncap = load64(s + LS_NCAP);
+    if (made == ncap) {
+        var bigger = alloc(ncap * 4);
+        memcpy(bigger, load64(s + LS_NODE), ncap * 2);
+        memset(bigger + ncap * 2, 0, ncap * 2);
+        store64(s + LS_NODE, bigger);
+        store64(s + LS_NCAP, ncap * 2);
+    }
+    var at = load64(s + LS_NODE) + node * 2;
+    var w = load16(at);
+    if ((w & 511) == (c | LT_STEP)) { return node + 1; }
+    if (node == 0) {
+        at = load64(s + LS_ROOT) + c * 8;
+        if (load64(at) != 0) { return load64(at); }
+        store64(at, made);
+    } elif (made == node + 1) {
+        store16(at, w | c | LT_STEP);
+    } else {
+        if (load64(s + LS_EDGES) * 2 >= load64(s + LS_CAP)) { _ls_grow(s); }
+        var key = (node << 8) | c;
+        var e = _ls_slot(load64(s + LS_TAB), load64(s + LS_CAP), key);
+        if (load64(e) != 0) { return load64(e + 8); }
+        store64(e, key);
+        store64(e + 8, made);
+        store64(s + LS_EDGES, load64(s + LS_EDGES) + 1);
+        store16(at, w | LT_MORE);
+    }
+    store64(s + LS_NODES, made);
+    return made;
+}
+
+# Add the `n` bytes at `p`, which need not stay there.
+fn litset_add(s, p, n): i64 {
+    var count = load64(s + LS_COUNT);
+    if (n == 0) {
+        store64(s + LS_COUNT, count + 1 - load64(s + LS_EMPTY));
+        store64(s + LS_EMPTY, 1);
+        return 0;
+    }
+    store64(s + LS_COUNT, count + 1);
+    if (count == 0) {
+        var one = alloc(n);
+        memcpy(one, p, n);
+        store64(s + LS_ONE, one);
+        store64(s + LS_ONE_N, n);
+    }
+    var node: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) {
+        node = _ls_child(s, node, load8(p + i));
+        i = i + 1;
+    }
+    var at = load64(s + LS_NODE) + node * 2;
+    store16(at, load16(at) | LT_END);
+    return 0;
+}
+
+# The first place at or after `from` in the `len` bytes at `t` where one of the strings is and
+# satisfies `flags` (RX_LINE, RX_WORD), and the longest that does there: 1 with its start and end in
+# the out-pointers, or 0.
+fn litset_find(s, t, len, from, flags, ms_p, me_p): i64 {
+    var empty = load64(s + LS_EMPTY);
+    if (load64(s + LS_COUNT) == 1 && empty == 0) {
+        var one = load64(s + LS_ONE);
+        var n = load64(s + LS_ONE_N);
+        while (from + n <= len) {
+            var at = _mem_find(t + from, len - from, one, n);
+            if (at < 0) { return 0; }
+            from = from + at + 1;
+            if (flags == 0 || rx_fits(flags, t, len, from - 1, from - 1 + n) == 1) {
+                store64(ms_p, from - 1);
+                store64(me_p, from - 1 + n);
+                return 1;
+            }
+            if ((flags & RX_LINE) != 0) { return 0; }
+        }
+        return 0;
+    }
+    var root = load64(s + LS_ROOT);
+    var tab = load64(s + LS_TAB);
+    var cap = load64(s + LS_CAP);
+    var nodes = load64(s + LS_NODE);
+    while (from <= len) {
+        if (empty == 0) {
+            while (from < len && load64(root + load8(t + from) * 8) == 0) { from = from + 1; }
+        }
+        var best: i64 = 0 - 1;
+        if (empty == 1) { if (rx_fits(flags, t, len, from, from) == 1) { best = from; } }
+        var p = from + 1;                                  # past the byte that led to `node`
+        var node: i64 = 0;
+        if (from < len) { node = load64(root + load8(t + from) * 8); }
+        while (node != 0) {
+            var w = load16(nodes + node * 2);
+            while (p < len && w == (load8(t + p) | LT_STEP)) {
+                p = p + 1;
+                node = node + 1;
+                w = load16(nodes + node * 2);
+            }
+            if ((w & LT_END) != 0) {
+                if (flags == 0 || rx_fits(flags, t, len, from, p) == 1) { best = p; }
+            }
+            var c: i64 = 0;
+            if (p < len) { c = load8(t + p); }
+            else { w = 0; }
+            p = p + 1;
+            if ((w & 511) == (c | LT_STEP)) { node = node + 1; }
+            elif ((w & LT_MORE) != 0) { node = load64(_ls_slot(tab, cap, (node << 8) | c) + 8); }
+            else { node = 0; }
+        }
+        if (best >= 0) {
+            store64(ms_p, from);
+            store64(me_p, best);
+            return 1;
+        }
+        if ((flags & RX_LINE) != 0) { return 0; }
+        from = from + 1;
+    }
+    return 0;
+}

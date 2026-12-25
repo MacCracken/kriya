@@ -23,17 +23,19 @@
 # There is no other way to separate an exec failure from a child that chose to
 # exit with the same status.
 #
-# ⚠ agnos has no fork. It offers `execwait(path, len)` — a blocking load-and-run
-# of a static ELF with no argv, no envp and no fd control — so that arm delegates
-# to stdlib `exec_vec` and can only report an exit status. It also never had the
-# `/dev/null` redirect, so the stderr bug was Linux-only to begin with.
+# ⚠ agnos has no fork: its spawn#43 loads a program and starts it, with an argv and
+# an environment since 1.57.6 (`_k_spawn_agnos` below). ⛔ Until 1.9.5 this file still
+# said it took no arguments, and ran the bare program: `xargs rm` and `find -exec rm {} ;`
+# on agnos ran `rm` with nothing to remove.
 
-# Encoded `k_spawn` result. Kept as small positive tags rather than a raw wait
-# status because agnos cannot produce one, and a shared decoder beats two.
+# Encoded `k_spawn` result: small positive tags, not a raw wait status, since a command that never
+# started has none.
 enum KSpawnR {
     K_SPAWN_SIGNAL_BASE = 1000;   # + signal number
     K_SPAWN_EXECFAIL    = 2000;   # + errno; the command never started
-    K_SPAWN_FORKFAIL    = 3000;
+    K_SPAWN_DIRFAIL     = 3000;   # + errno; ...because the child could not enter `dirfd`
+    K_SPAWN_FORKFAIL    = 4000;   # + errno; no process to run it in...
+    K_SPAWN_LOST        = 5000;   # ...or it had one, and how it ended could not be learned
 }
 
 fn k_spawn_exited(r): i64 {
@@ -41,7 +43,6 @@ fn k_spawn_exited(r): i64 {
     if (r >= 256) { return 0; }
     return 1;
 }
-fn k_spawn_exit_status(r): i64 { return r; }
 
 fn k_spawn_signalled(r): i64 {
     if (r < K_SPAWN_SIGNAL_BASE) { return 0; }
@@ -52,155 +53,254 @@ fn k_spawn_signal(r): i64 { return r - K_SPAWN_SIGNAL_BASE; }
 
 fn k_spawn_execfailed(r): i64 {
     if (r < K_SPAWN_EXECFAIL)  { return 0; }
+    if (r >= K_SPAWN_DIRFAIL)  { return 0; }
+    return 1;
+}
+fn k_spawn_dirfailed(r): i64 {
+    if (r < K_SPAWN_DIRFAIL)   { return 0; }
     if (r >= K_SPAWN_FORKFAIL) { return 0; }
     return 1;
 }
-fn k_spawn_exec_errno(r): i64 { return r - K_SPAWN_EXECFAIL; }
+fn k_spawn_forkfailed(r): i64 {
+    if (r >= K_SPAWN_FORKFAIL) { return 1; }
+    return 0;
+}
+# The errno an exec, directory or fork failure carries.
+fn k_spawn_errno(r): i64 { return r % 1000; }
 
-# Run `args` (vec of cstr; args[0] is the path to exec) with `env` (vec of cstr),
-# INHERITING fds 0, 1 and 2 untouched. Blocks until the child is reaped.
-# Spawn `args` with `env`, executing `exec_path` rather than `args[0]`.
-#
-# ⛔ THE EXEC TARGET AND argv[0] ARE NOT THE SAME THING. `execvp` resolves the
-# command name against PATH to decide WHAT to run, but hands the child argv[0]
-# EXACTLY as written. kriya resolves for a real reason — a bare name must not be
-# left for the kernel to resolve against the current directory, which in the
-# `find /shared -exec` shape is attacker-writable — but overwriting args[0] with
-# the resolved path made every -exec'd program report itself by absolute path:
-#
-#     /usr/bin/rm: cannot remove 'x': Permission denied     (kriya)
-#     rm: cannot remove 'x': Permission denied              (GNU)
-#
-# ⚠ That divergence was invisible on the dev box for two releases: coreutils
-# 9.11 basenames argv[0] before printing, so it printed `rm:` either way. The
-# runner's 9.4 does not, which is what finally showed it. A passing GNU-parity
-# test can be passing because of the local GNU's version, not because kriya is
-# right.
-fn k_spawn_as(exec_path, args, env): i64 {
-    var argc = vec_len(args);
-    if (argc < 1) { return K_SPAWN_FORKFAIL; }
-
-    #ifdef CYRIUS_TARGET_AGNOS
-    # ⚠ agnos divergence, and it is the stdlib's shape, not a choice here:
-    # `exec_vec` takes only the vector and uses element 0 as BOTH the exec
-    # target and argv[0], so the two cannot be separated. The resolved path
-    # wins (running the right binary matters more than the error prefix); the
-    # caller's vector is restored so a looping caller like `xargs` is unaffected.
-    var saved = vec_get(args, 0);
-    vec_set(args, 0, exec_path);
-    var ar = exec_vec(args);
-    vec_set(args, 0, saved);
-    if (ar < 0) { return K_SPAWN_FORKFAIL; }
-    if (ar > 255) { return 255; }
-    return ar;
-    #endif
-
-    #ifndef CYRIUS_TARGET_AGNOS
-    return _k_spawn_linux(exec_path, args, env, 0 - 1, 0);
-    #endif
+# Say why `cmd` did not end by itself, or did not start: the words `find` and `xargs` share.
+fn k_spawn_report(util, cmd, r): i64 {
+    if (k_spawn_signalled(r) == 1) {
+        var m[48];
+        memcpy(&m, "terminated by signal ", 21);
+        var n = str_u64_digits(k_spawn_signal(r), 10, 0, &m + 21);
+        store8(&m + 21 + n, 0);
+        report_note(util, cmd, &m);
+        return 0;
+    }
+    if (k_spawn_forkfailed(r) == 1) {
+        if (r >= K_SPAWN_LOST) {
+            report_what(util, "no exit status from", cmd, k_spawn_errno(r));
+            return 0;
+        }
+        _report_prefix(util);
+        k_write( 2, "cannot fork: ", 13);
+        report_errno(k_spawn_errno(r));
+        k_write( 2, "\n", 1);
+        return 0;
+    }
+    errmsg_report(util, cmd, k_spawn_errno(r));
+    return 0;
 }
 
-# `k_spawn_as`, with the child's working directory and stdin chosen (1.8.2): it
-# `fchdir`s to `dirfd` before exec when `dirfd >= 0` — `find -execdir` / `-okdir`
-# run the command in the directory holding the entry — and `flags` is KSpawnFlag
-# bits. A failed `fchdir` is reported like a failed exec: the command never ran.
-# ⚠ agnos has no working directory, so `find` refuses -execdir there before any
-# of this; the arm answers fork-failed rather than run in the wrong place.
-fn k_spawn_in(exec_path, args, env, dirfd, flags): i64 {
-    if (vec_len(args) < 1) { return K_SPAWN_FORKFAIL; }
-    #ifdef CYRIUS_TARGET_AGNOS
-    if (dirfd >= 0) { return K_SPAWN_FORKFAIL; }
-    return k_spawn_as(exec_path, args, env);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return _k_spawn_linux(exec_path, args, env, dirfd, flags);
-    #endif
-}
-
-fn k_spawn(args, env): i64 {
-    var argc = vec_len(args);
-    if (argc < 1) { return K_SPAWN_FORKFAIL; }
-    return k_spawn_as(vec_get(args, 0), args, env);
-}
-
-# `k_spawn_argv` flags.
+# `k_spawn` flags.
 enum KSpawnFlag {
     K_SPAWN_STDIN_NULL = 1;   # the child reads /dev/null, not our stdin
 }
 
-# Run `exec_path` with the NULL-terminated pointer arrays `argvp` and `envp`,
-# as they are — nothing is allocated per call (1.7.0).
+# --- the PATH search ------------------------------------------------------
+
+var _k_cand[2];            # the candidate path: a growing buffer (`_fs_put`)
+
+# Try to run the file `path`: a negative errno, or no return at all. ⚠ agnos has no exec to try, so
+# there it answers 0 for a regular file, and the caller spawns what `_k_cand` holds.
+fn _k_exec_try(path, argvp, envp): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var st[144];
+    var sr = k_stat(path, &st);
+    if (sr != 0) { return sr; }
+    if (fs_is_reg(&st) == 0) { return 0 - 13; }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var r = sys_execve(path, argvp, envp);
+    # ⭐ POSIX, XSH exec: on ENOEXEC `execvp` "shall execute a command interpreter" on the file: a
+    # script without a `#!` line, which every shell runs. kriya answered 126 until 1.9.5.
+    if (r == (0 - 8)) {
+        var n: i64 = 0;
+        while (load64(argvp + n * 8) != 0) { n = n + 1; }
+        var sh = alloc((n + 2) * 8);
+        if (sh == 0) { return 0 - 12; }
+        store64(sh, "/bin/sh");
+        store64(sh + 8, path);
+        var i: i64 = 1;
+        while (i <= n) {                                   # the NULL too
+            store64(sh + (i + 1) * 8, load64(argvp + i * 8));
+            i = i + 1;
+        }
+        r = sys_execve("/bin/sh", sh, envp);               # its errno: E2BIG has a remedy in `xargs`
+    }
+    return r;
+    #endif
+}
+
+# Run the command `argvp[0]` in place of this process, looked for in `path_env` (a PATH-shaped
+# string, or 0 when the variable is unset): POSIX `execvp`, as glibc's answers it. Returns a
+# negative errno; on agnos, 0 with the file to start in `_k_cand`.
 #
-# ⛔ `k_spawn_as` builds a fresh argv and envp array from vectors on every call,
-# and the allocator never frees: `xargs -n1` over 80,000 items peaked at 84.5 MB.
-# A caller that runs a command per item keeps its arrays and passes them here.
+# ⛔ A NAME WITHOUT A SLASH NEVER REACHES THE KERNEL ALONE. `execve("ls", …)` is resolved against
+# the current directory, so both "PATH is unset" and "nothing on PATH" used to run `./ls` if one
+# happened to be there: `printf 'ITEM\n' | env -u PATH xargs ls` printed an attacker's `PWNED`.
+# ⭐ An UNSET PATH is `/bin:/usr/bin`, glibc's `confstr (_CS_PATH)`. ⚠ An EMPTY entry is the current
+# directory, as POSIX defines it, and that is the only way there.
+# ⛔ EACH ENTRY IS TRIED BY RUNNING IT (1.9.5), not by asking `access` first: a file that is there
+# and cannot be run is EACCES, exit 126, where kriya said "not found", 127; and a script whose
+# interpreter is missing does not hide a working one further along.
+fn k_execvp(argvp, envp, path_env): i64 {
+    var cmd = load64(argvp);
+    var clen: i64 = 0;
+    var slash: i64 = 0;
+    while (load8(cmd + clen) != 0) {
+        if (load8(cmd + clen) == 47) { slash = 1; }
+        clen = clen + 1;
+    }
+    if (clen == 0) { return 0 - 2; }
+    if (slash == 1) {
+        if (_fs_put(&_k_cand, 0, cmd, clen) == 0) { return 0 - 12; }
+        return _k_exec_try(cmd, argvp, envp);
+    }
+    if (clen > 255) { return 0 - 36; }                     # ENAMETOOLONG, whatever PATH holds
+    var pe = path_env;
+    if (pe == 0) { pe = "/bin:/usr/bin"; }
+    var denied: i64 = 0;
+    var r: i64 = 0 - 2;
+    var at: i64 = 0;
+    var more: i64 = 1;
+    while (more == 1) {
+        var e = at;
+        while (load8(pe + e) != 0 && load8(pe + e) != 58) { e = e + 1; }
+        var n = e - at;
+        if (n > 0) { _fs_put(&_k_cand, 0, pe + at, n); }
+        # An empty entry is the current directory, and a script there gets its name without a `./`.
+        if (n > 0) { _fs_put(&_k_cand, n, "/", 1); n = n + 1; }
+        if (_fs_put(&_k_cand, n, cmd, clen) == 0) { return 0 - 12; }
+        r = _k_exec_try(load64(&_k_cand), argvp, envp);
+        # ENOENT, EACCES, ENOTDIR, ENAMETOOLONG, ENODEV, ESTALE and ETIMEDOUT go on to the next entry.
+        var next: i64 = 0;
+        if (r == (0 - 2))   { next = 1; }
+        if (r == (0 - 13))  { next = 1; denied = 1; }
+        if (r == (0 - 20))  { next = 1; }
+        if (r == (0 - 36))  { next = 1; }
+        if (r == (0 - 19))  { next = 1; }
+        if (r == (0 - 116)) { next = 1; }
+        if (r == (0 - 110)) { next = 1; }
+        if (next == 0) { return r; }
+        if (load8(pe + e) == 0) { more = 0; }
+        at = e + 1;
+    }
+    if (denied == 1) { return 0 - 13; }
+    return r;
+}
+
+# --- running a command ----------------------------------------------------
+
+# Run `argvp[0]`, found as `k_execvp` finds it, with the NULL-terminated pointer arrays `argvp` and
+# `envp`, and wait for it: the exit status, or one of the KSpawnR results. fds 0, 1 and 2 are
+# inherited, but for K_SPAWN_STDIN_NULL in `flags`, and `infd` when it is `>= 0` (`xargs -o`'s
+# /dev/tty). The child runs in the directory `dirfd` when that is `>= 0` (`find -execdir`).
+#
+# ⛔ THE FILE THAT RUNS AND argv[0] ARE NOT THE SAME THING: the child gets argv[0] EXACTLY as
+# written. Overwriting it with the resolved path made every program report itself by it:
+#
+#     /usr/bin/rm: cannot remove 'x': Permission denied     (kriya)
+#     rm: cannot remove 'x': Permission denied              (GNU)
+#
+# ⚠ That was invisible on the dev box for two releases: coreutils 9.11 basenames argv[0] before
+# printing. The runner's 9.4 does not, which is what finally showed it.
+#
+# ⛔ NOTHING IS ALLOCATED PER COMMAND. The allocator never frees: `xargs -n1` over 80,000 items
+# peaked at 84.5 MB when each spawn built its own arrays, and `find -exec ;` still did until 1.9.5.
 #
 # ⛔ K_SPAWN_STDIN_NULL IS WHAT LETS XARGS STREAM. xargs reads its own stdin as
 # it goes, so a child that inherited it — `sh -c 'cat'` — would read the input
 # meant for the commands still to come. GNU's `prep_child_for_exec` gives the
 # child /dev/null; so does this. `find -exec` keeps stdin, as GNU's does.
-fn k_spawn_argv(exec_path, argvp, envp, flags): i64 {
-    return k_spawn_argv_in(exec_path, argvp, envp, flags, 0 - 1);
-}
-
-# `k_spawn_argv` in the directory `dirfd` (`find -execdir … +`, 1.8.2); `-1` for none.
-fn k_spawn_argv_in(exec_path, argvp, envp, flags, dirfd): i64 {
-    return k_spawn_argv_io(exec_path, argvp, envp, flags, dirfd, 0 - 1);
-}
-
-# ...and with the child's stdin taken from `infd` when it is `>= 0` (`xargs -o`'s
-# /dev/tty, 1.8.2), which wins over K_SPAWN_STDIN_NULL.
-fn k_spawn_argv_io(exec_path, argvp, envp, flags, dirfd, infd): i64 {
-    if (load64(argvp) == 0) { return K_SPAWN_FORKFAIL; }
+fn k_spawn(argvp, envp, path_env, flags, dirfd, infd): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # ⚠ agnos passes no arguments and no environment (`lib/process_agnos.cyr`);
-    # only the program runs, as `k_spawn_as`'s agnos arm says. No working directory either.
-    if (dirfd >= 0) { return K_SPAWN_FORKFAIL; }
-    if (infd >= 0) { return K_SPAWN_FORKFAIL; }
-    var v = vec_new();
-    vec_push(v, exec_path);
-    var ar = exec_vec(v);
-    if (ar < 0) { return K_SPAWN_FORKFAIL; }
-    if (ar > 255) { return 255; }
-    return ar;
+    return _k_spawn_agnos(argvp, envp, path_env, flags, dirfd, infd);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return _k_spawn_core(exec_path, argvp, envp, flags, dirfd, infd);
+    var pid: i64 = 0;
+    var r = _k_spawn_start(argvp, envp, path_env, flags, dirfd, infd, &pid);
+    if (r != 0) { return r; }
+    var stbuf[8];
+    store64(&stbuf, 0);
+    # ⛔ A STATUS THAT NEVER CAME IS NOT ONE (1.9.5): this was decoded unlooked-at, from a buffer
+    # that held whatever the stack did.
+    var wr = sys_waitpid(pid, &stbuf, 0);
+    if (wr != pid) { return K_SPAWN_LOST - wr; }
+    return _k_spawn_decode(load32(&stbuf));
     #endif
 }
 
-# Linux arm of `k_spawn_as`. ⚠ The body stays inside `#ifndef CYRIUS_TARGET_AGNOS`
-# — it uses fork/pipe/fcntl/waitpid, none of which agnos provides with these
-# signatures. On agnos it compiles to the fall-through return and is never
-# called, because `k_spawn_as` returns from its own agnos arm first.
-fn _k_spawn_linux(exec_path, args, env, dirfd, flags): i64 {
-    #ifndef CYRIUS_TARGET_AGNOS
-    var argc = vec_len(args);
-    if (argc < 1) { return K_SPAWN_FORKFAIL; }
-
-    # ⭐ The exec target, separate from argv[0] — see `k_spawn_as`.
-    var cmd = exec_path;
-    var argv = alloc((argc + 1) * 8);
-    var ai: i64 = 0;
-    while (ai < argc) {
-        store64(argv + ai * 8, vec_get(args, ai));
-        ai = ai + 1;
+#ifdef CYRIUS_TARGET_AGNOS
+# argv and envp go as blobs of NUL-terminated strings, 1,024 bytes and 16 entries each: past that is
+# E2BIG, which `xargs` answers with fewer arguments. ⚠ argv[0] is the path the kernel opens, so there
+# the child does see the resolved one. ⚠ No working directory for a child, and an environment with
+# nothing in it is the kernel's default one.
+fn _k_spawn_agnos(argvp, envp, path_env, flags, dirfd, infd): i64 {
+    if (dirfd >= 0) { return K_SPAWN_DIRFAIL + 38; }
+    var xr = k_execvp(argvp, envp, path_env);
+    if (xr < 0) { return K_SPAWN_EXECFAIL - xr; }
+    var path = load64(&_k_cand);
+    if (load8(path) != 47) { path = fs_path_absolute(path); }
+    var av[_SPAWN_ARGV_MAX];
+    var ev[_SPAWN_ENV_MAX];
+    var an = _k_blob(&av, _SPAWN_ARGV_MAX, path, argvp + 8);
+    var en: i64 = 0;
+    if (envp != 0) { en = _k_blob(&ev, _SPAWN_ENV_MAX, 0, envp); }
+    if (an < 0) { return K_SPAWN_EXECFAIL + 7; }
+    if (en < 0) { return K_SPAWN_EXECFAIL + 7; }
+    var evp = &ev;
+    if (en == 0) { evp = 0; }
+    # agnos has no /dev/null: a pipe nobody writes to reads as empty too. ⚠ Its two descriptors are
+    # 64 bits each there.
+    var cin = infd;
+    var pfd[16];
+    if (cin < 0 && (flags & K_SPAWN_STDIN_NULL) != 0) {
+        if (sys_pipe(&pfd) == 0) {
+            cin = load64(&pfd);
+            k_close(load64(&pfd + 8));
+        }
     }
-    store64(argv + argc * 8, 0);
-
-    var envc = vec_len(env);
-    var envp = alloc((envc + 1) * 8);
-    var ei: i64 = 0;
-    while (ei < envc) {
-        store64(envp + ei * 8, vec_get(env, ei));
-        ei = ei + 1;
+    k_flush();
+    if (cin >= 0) { sys_exec_redirect(0, cin); }
+    var pid = sys_spawn_argv(&av, an, evp, en, SPAWN_F_CLEANFD);
+    if (cin >= 0 && cin != infd) { k_close(cin); }
+    if (pid < 0) {
+        if (pid == (0 - SPAWN_E_NOENT))  { return K_SPAWN_EXECFAIL + 2; }
+        if (pid == (0 - SPAWN_E_NOEXEC)) { return K_SPAWN_EXECFAIL + 8; }
+        return K_SPAWN_FORKFAIL + 11;
     }
-    store64(envp + envc * 8, 0);
-
-    return _k_spawn_core(cmd, argv, envp, flags, dirfd, 0 - 1);
-    #endif
-    return K_SPAWN_FORKFAIL;
+    var st = sys_waitpid_block(pid);
+    while (st == (0 - 2)) {                                # cannot block here: ask again
+        sys_sleep_ms(1);
+        st = sys_waitpid(pid);
+    }
+    if (st < 0) { return K_SPAWN_LOST + 10; }
+    return _k_spawn_decode(st);
 }
+
+# `first` when it is not 0, then the strings of `list`, one after the other. Its length, or -1.
+fn _k_blob(b, cap, first, list): i64 {
+    var off: i64 = 0;
+    var count: i64 = 0;
+    var i: i64 = 0;
+    var s = first;
+    if (s == 0) { s = load64(list); i = 1; }
+    while (s != 0) {
+        var n = strlen(s) + 1;
+        count = count + 1;
+        if (off + n > cap) { return 0 - 1; }
+        if (count > SPAWN_ARGC_MAX) { return 0 - 1; }
+        memcpy(b + off, s, n);
+        off = off + n;
+        s = load64(list + i * 8);
+        i = i + 1;
+    }
+    return off;
+}
+#endif
 
 # fchdir(fd). ⛔ The stdlib wraps `sys_chdir` but not `fchdir`, and on aarch64 NO literal
 # reaches fchdir (50): cyrius renumbers a literal 50 as x86 `listen`, silently, and passes
@@ -230,31 +330,68 @@ fn _k_fchdir(fd): i64 {
 # KSpawnFlag bits; the child `fchdir`s to `dirfd` first when it is `>= 0`, and reads `infd`
 # when that is. Returns 0 with the pid in `*pidp` once execve has TAKEN the arguments — the
 # CLOEXEC pipe closes only then — so the caller may reuse argv at once, which is what lets
-# one argbatch buffer feed several running commands. Or K_SPAWN_EXECFAIL + errno, or
-# K_SPAWN_FORKFAIL, the failed child already reaped.
-fn _k_spawn_start(cmd, argv, envp, flags, dirfd, infd, pidp): i64 {
+# one argbatch buffer feed several running commands. Or one of the KSpawnR failures, the failed
+# child already reaped.
+var _k_spawn_chld: i64 = 0;
+
+# A pipe, neither end of it a standard descriptor. 0 or a negative errno.
+fn _k_spawn_pipe(fds): i64 {
     #ifndef CYRIUS_TARGET_AGNOS
+    var r = sys_pipe(fds);                         # x86 pipe 22; aarch64 pipe2(fds, 0)
+    if (r != 0) { return r; }
+    var a = k_fd_high(load32(fds) & 4294967295);
+    var b = k_fd_high(load32(fds + 4) & 4294967295);
+    if (a >= 0 && b >= 0) {
+        store32(fds, a);
+        store32(fds + 4, b);
+        return 0;
+    }
+    if (a >= 0) { k_close(a); a = b; }
+    elif (b >= 0) { k_close(b); }
+    return a;
+    #endif
+    return 0 - 38;
+}
+
+fn _k_spawn_start(argvp, envp, path_env, flags, dirfd, infd, pidp): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    # ⛔ SIGCHLD HAS TO BE AT ITS DEFAULT (1.9.5). Ignored, which a process inherits from its parent
+    # (`trap '' CHLD`, some supervisors), the kernel throws every status away and `wait4` answers
+    # ECHILD: `xargs` stopped after one command, `find -exec` was false for all of them, and
+    # `xargs -P` reported failures as success. GNU resets it as well.
+    if (_k_spawn_chld == 0) {
+        signal_default(17);
+        _k_spawn_chld = 1;
+    }
     # Two i32 fds in an 8-byte local. ⚠ `var fds[8]` is 8 BYTES here — a
     # function-local `var X[N]` is N bytes (roadmap M15a).
     var fds[8];
-    var pr = sys_pipe(&fds);                       # x86 pipe 22; aarch64 pipe2(fds, 0)
-    var rfd: i64 = 0 - 1;
-    var wfd: i64 = 0 - 1;
-    if (pr == 0) {
-        rfd = load32(&fds) & 4294967295;
-        wfd = load32(&fds + 4) & 4294967295;
-        sys_fcntl(wfd, 2, 1);                      # F_SETFD, FD_CLOEXEC
+    var pr = _k_spawn_pipe(&fds);
+    # A walk holds up to 32 directories open, and gives one back for this as it does for an open.
+    var full: i64 = 0;
+    if (pr == (0 - 24)) { full = 1; }
+    if (pr == (0 - 23)) { full = 1; }
+    while (full == 1) {
+        if (_wk_evict_any() == 1) { pr = _k_spawn_pipe(&fds); } else { full = 0; }
+        if (pr == 0) { full = 0; }
     }
+    # Without it a command that cannot start would look like one that exited 127.
+    if (pr != 0) { return K_SPAWN_FORKFAIL - pr; }
+    var rfd = load32(&fds) & 4294967295;
+    var wfd = load32(&fds + 4) & 4294967295;
+    sys_fcntl(wfd, 2, 1);                          # F_SETFD, FD_CLOEXEC
 
+    k_flush();                                     # or the child would write it a second time
     var pid = sys_fork();
     if (pid < 0) {
-        if (rfd >= 0) { k_close(rfd); k_close(wfd); }
-        return K_SPAWN_FORKFAIL;
+        k_close(rfd);
+        k_close(wfd);
+        return K_SPAWN_FORKFAIL - pid;
     }
     if (pid == 0) {
         # ⚠ fds 1 and 2 are deliberately NOT touched — that single omission is
         # the entire stderr fix — and fd 0 only when the caller asks.
-        if (rfd >= 0) { k_close(rfd); }
+        k_close(rfd);
         if ((flags & K_SPAWN_STDIN_NULL) != 0) {
             k_close(0);
             var nfd = k_open("/dev/null", 0, 0);
@@ -266,26 +403,24 @@ fn _k_spawn_start(cmd, argv, envp, flags, dirfd, infd, pidp): i64 {
         if (infd >= 0) { sys_dup2(infd, 0); }
         var xr: i64 = 0;
         if (dirfd >= 0) { xr = _k_fchdir(dirfd); }
-        if (xr == 0) { xr = sys_execve(cmd, argv, envp); }
-        # Only reachable when execve failed. Report the errno through the pipe;
+        # A directory it cannot enter is not the command's failure (1.9.5): 1000 more, which makes
+        # the K_SPAWN_EXECFAIL below K_SPAWN_DIRFAIL.
+        if (xr < 0) { xr = xr - 1000; }
+        else { xr = k_execvp(argvp, envp, path_env); }
+        # Only reachable when the command did not start. Report the errno through the pipe;
         # its closure on success is what the parent reads as "it started".
-        if (wfd >= 0) {
-            var eb[8];
-            store64(&eb, 0 - xr);
-            k_write( wfd, &eb, 8);
-        }
+        var eb[8];
+        store64(&eb, 0 - xr);
+        k_write_fd( wfd, &eb, 8);
         sys_exit(127);
     }
 
     var exec_errno: i64 = 0;
-    if (rfd >= 0) {
-        k_close(wfd);
-        var rb[8];
-        store64(&rb, 0);
-        var n = k_read( rfd, &rb, 8);
-        if (n == 8) { exec_errno = load64(&rb); }
-        k_close(rfd);
-    }
+    k_close(wfd);
+    var rb[8];
+    store64(&rb, 0);
+    if (k_read( rfd, &rb, 8) == 8) { exec_errno = load64(&rb); }
+    k_close(rfd);
 
     if (exec_errno > 0) {
         var xb[4];
@@ -295,51 +430,41 @@ fn _k_spawn_start(cmd, argv, envp, flags, dirfd, infd, pidp): i64 {
     store64(pidp, pid);
     return 0;
     #endif
-    return K_SPAWN_FORKFAIL;
+    return K_SPAWN_FORKFAIL + 38;
 }
 
 # A wait status, as the k_spawn results encode it.
 fn _k_spawn_decode(st): i64 {
     if (WIFSIGNALED(st) == 1) { return K_SPAWN_SIGNAL_BASE + WTERMSIG(st); }
     if (WIFEXITED(st) == 1)   { return WEXITSTATUS(st); }
-    return K_SPAWN_FORKFAIL;
-}
-
-# The fork, exec and wait: `_k_spawn_start`, then the wait for that one child.
-fn _k_spawn_core(cmd, argv, envp, flags, dirfd, infd): i64 {
-    #ifndef CYRIUS_TARGET_AGNOS
-    var pid: i64 = 0;
-    var r = _k_spawn_start(cmd, argv, envp, flags, dirfd, infd, &pid);
-    if (r != 0) { return r; }
-    var stbuf[4];
-    sys_waitpid(pid, &stbuf, 0);
-    return _k_spawn_decode(load32(&stbuf));
-    #endif
-    return K_SPAWN_FORKFAIL;
+    return K_SPAWN_LOST + 10;
 }
 
 # Start a command and return without waiting (`xargs -P`): 0 with its pid in `*pidp`, or a
-# failure as `k_spawn_argv` reports one. ⚠ agnos has no fork, so it answers fork-failed and
+# failure as `k_spawn` reports one. ⚠ On agnos it answers fork-failed, and
 # `xargs` runs its commands one at a time there, which -P N permits.
-fn k_spawn_start(exec_path, argvp, envp, flags, infd, pidp): i64 {
+fn k_spawn_start(argvp, envp, path_env, flags, infd, pidp): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return K_SPAWN_FORKFAIL;
+    return K_SPAWN_FORKFAIL + 38;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return _k_spawn_start(exec_path, argvp, envp, flags, 0 - 1, infd, pidp);
+    return _k_spawn_start(argvp, envp, path_env, flags, 0 - 1, infd, pidp);
     #endif
 }
 
-# Wait for ANY child started by `k_spawn_start`: its result, encoded as `k_spawn_argv`'s are,
-# with its pid in `*pidp`; -1 when none is left.
-fn k_spawn_reap(pidp): i64 {
+# Wait for ANY child: its result, encoded as `k_spawn`'s are, with its pid in `*pidp`; -1 when there
+# is none, and with `nohang` 1, -2 when none has ended yet. ⚠ A process can have children it did not
+# start (`bash -c 'xargs … < <(producer)'`, or PID 1), so the caller looks the pid up.
+fn k_spawn_reap(pidp, nohang): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 1;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    var stbuf[4];
-    var p = sys_waitpid(0 - 1, &stbuf, 0);
-    if (p < 0) { return 0 - 1; }
+    var stbuf[8];
+    store64(&stbuf, 0);
+    var p = sys_waitpid(0 - 1, &stbuf, nohang);            # WNOHANG = 1
+    if (p < 0)  { return 0 - 1; }
+    if (p == 0) { return 0 - 2; }
     store64(pidp, p);
     return _k_spawn_decode(load32(&stbuf));
     #endif

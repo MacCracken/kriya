@@ -69,12 +69,13 @@ for u in d["utilities"]:
          "yes" if {"0", "2"} <= set(u.get("exit_codes", {})) else "no")
 
 # ⭐ Every listed utility must actually dispatch. A name in the table that does
-# not route is worse than a missing one: a completer would offer it.
+# not route is worse than a missing one: a completer would offer it. `false --help` answers, and
+# exits 1 as false always does.
 for n in names:
     p = subprocess.run([BIN, n, "--help"], capture_output=True, text=True)
     line = p.stdout.splitlines()[1].strip() if len(p.stdout.splitlines()) > 1 else ""
     emit("%s in --list actually dispatches" % n, "yes",
-         "yes" if p.returncode == 0 and line.startswith(n + " ") else "no (%r)" % line)
+         "yes" if p.returncode == (n == "false") and line.startswith(n + " ") else "no (%r)" % line)
 
 # ⭐ --list and --help=json are one declaration read twice.
 for u in d["utilities"]:

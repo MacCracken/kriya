@@ -7,9 +7,11 @@ Draws command lines from the count grammars 1.6.15 implemented: the obsolescent
 first argument (`head -3kv`, `tail +5c`, `tail -b`) and signed `-n` / `-c`
 values with GNU's optional blanks and extra signs (`-n -+3`, `-c ' +3'`), and
 since 1.9.2 GNU's units on them, valid and not (`-c 2KiB`, `-n 1g`). Each
-runs over five fixtures (ten lines, an unended last line, blank lines, an empty
-file, and 1.2 MB of lines, past one read window), with stdin closed, and is
-compared with the GNU binaries on the host on stdout bytes and exit status.
+runs over some of nine fixtures (ten lines, an unended last line, blank lines, an
+empty file, 1.2 MB of lines, one long line, and files of one or two 64 KiB reads
+and of a byte more), as operands, or since 1.9.5 as standard input: a pipe, or
+the file itself, read from somewhere inside it. stdout, the exit status and, for
+`head`, where it left the file are compared with the GNU binaries on the host.
 
 ⚠ NOT part of `cyrius test` or `scripts/fuzz.sh`, for the same reason as
 `difffuzz-ls-format.py`: it measures kriya against whatever coreutils is
@@ -18,9 +20,8 @@ count parser in `src/lib/args.cyr` changes. Built for GNU 9.11; under 9.4, which
 REFUSES the oversized counts that 9.11 saturates, expect those to differ.
 
 ⭐ It found three GNU `tail` behaviours at 1.6.15 that the hand-written cases
-did not: the `-n 0` early exit, the same exit for a `+N` of 2^63-1 or more, and
-a negative zero (`-n --0`). kriya does not reproduce any of them
-(`smoke-head-tail.sh` asserts its own answers), so each has a class below. Each
+did not. kriya has two of them since 1.9.5, the early exit of `-n 0` and of a
+`+N` of 2^63-1 or more, and refuses the third, a negative zero (`-n --0`). Each
 difference is put in a documented class, or counted as unexplained. The exit
 status is 1 when any are unexplained.
 
@@ -34,12 +35,14 @@ N     = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
 SEED  = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
-FILES = ["ten", "nonl", "blanks", "empty", "big"]
+FILES = ["ten", "nonl", "blanks", "empty", "big", "long", "one", "oneup", "two"]
 rnd = random.Random(SEED)
 
 
 def digits():
     # ⚠ Twenty digits on purpose: past 2^64, where kriya used to wrap.
+    if rnd.random() < 0.1:      # about one read window, or two
+        return str(rnd.choice([65535, 65536, 65537, 131071, 131072, 131073, 199999, 200000, 200001]))
     k = rnd.choice([0, 1, 1, 2, 3, 20])
     return "".join(rnd.choice("0123456789") for _ in range(k))
 
@@ -75,13 +78,24 @@ def value():
     return v
 
 
-def run(argv, cwd):
+def run(argv, cwd, inp):
+    """`inp` is None, bytes for a pipe, or a file and where in it to start. (stdout, status, position)."""
+    at = 0
     try:
-        p = subprocess.run(argv, cwd=cwd, env=ENV, stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=10)
-        return p.stdout, p.returncode
+        if inp is None:
+            p = subprocess.run(argv, cwd=cwd, env=ENV, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=10)
+        elif isinstance(inp, bytes):
+            p = subprocess.run(argv, cwd=cwd, env=ENV, input=inp, capture_output=True, timeout=10)
+        else:
+            with open(os.path.join(cwd, inp[0]), "rb") as f:
+                os.lseek(f.fileno(), inp[1], os.SEEK_SET)
+                p = subprocess.run(argv, cwd=cwd, env=ENV, stdin=f, capture_output=True, timeout=10)
+                if "head" in argv[0] + argv[1]:
+                    at = os.lseek(f.fileno(), 0, os.SEEK_CUR)
+        return p.stdout, p.returncode, at
     except subprocess.TimeoutExpired:
-        return b"<timeout>", -1
+        return b"<timeout>", -1, at
 
 
 def documented(argv, g, k):
@@ -95,15 +109,15 @@ def documented(argv, g, k):
     if u == "tail" and re.fullmatch(r"-[0-9]*[bcl]?", first) and len(ops) > 1 \
             and g[1] == 1 and g[0] == b"":
         return "a - form with 2+ operands (ADR 0023)"
-    if u == "tail" and g == (b"", 0) and k[1] == 0 and len(ops) > 1:
-        return "GNU's -n 0 / +HUGE early exit"
-    if u == "tail" and g[1] == 0 and k[1] == 2 and re.search(r"(^|\s)-?\s*-0+(\s|$)", text):
+    if u == "tail" and g[1] == 0 and k[1] == 2 and re.search(r"(^|\s)-?\s*-0+[a-zA-Z]*(\s|$)", text):
         return "GNU tail's negative zero"
     # GNU 9.12 quotes a header that needs it, `'standard input'` included; kriya prints POSIX's
     # pathname unquoted (ADR 0030).
     if g[1] == k[1] and b"==> 'standard input' <==" in g[0] and \
             g[0].replace(b"==> 'standard input' <==", b"==> standard input <==") == k[0]:
         return "GNU 9.12's quoted standard input header (ADR 0030)"
+    if u == "head" and g[:2] == k[:2] == (b"", 0):
+        return "nothing printed: GNU leaves the file one block further on, kriya where it was"
     return None
 
 
@@ -119,6 +133,12 @@ try:
     with open(os.path.join(d, "big"), "w") as f:
         f.write("".join("%d\n" % i for i in range(1, 200001)))
 
+    with open(os.path.join(d, "long"), "w") as f:
+        f.write("a\n" + "x" * 200000 + "\nb\nc")
+    for name, size in (("one", 65536), ("oneup", 65537), ("two", 131072)):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(("".join("%d\n" % i for i in range(1, 200001)))[:size])
+
     classes = {}
     unexplained = 0
     for _ in range(N):
@@ -133,8 +153,17 @@ try:
             opt = rnd.choice(["-n", "-c", "--lines=", "--bytes="])
             v = value()
             argv = [u, opt + v] + fs if opt.endswith("=") else [u, opt, v] + fs
-        g = run(["/usr/bin/" + u] + argv[1:], d)
-        k = run([KRIYA] + argv, d)
+        inp = None
+        if rnd.random() < 0.3:
+            argv = argv[:len(argv) - len([a for a in argv if a in FILES])]
+            path = os.path.join(d, fs[0])
+            size = os.path.getsize(path)
+            inp = (fs[0], rnd.choice([0, 0, rnd.randint(0, size), size, size + 5]))
+            if rnd.random() < 0.5:
+                with open(path, "rb") as f:
+                    inp = f.read()
+        g = run(["/usr/bin/" + u] + argv[1:], d, inp)
+        k = run([KRIYA] + argv, d, inp)
         if g == k:
             continue
         c = documented(argv, g, k)
@@ -143,8 +172,9 @@ try:
             continue
         unexplained += 1
         if unexplained <= 10:
-            print("DIFF %r: GNU exit %d, %d bytes; kriya exit %d, %d bytes"
-                  % (argv, g[1], len(g[0]), k[1], len(k[0])))
+            where = "%d bytes on a pipe" % len(inp) if isinstance(inp, bytes) else inp
+            print("DIFF %r < %r: GNU exit %d, %d bytes, at %d; kriya exit %d, %d bytes, at %d"
+                  % (argv, where, g[1], len(g[0]), g[2], k[1], len(k[0]), k[2]))
 finally:
     shutil.rmtree(d, ignore_errors=True)
 

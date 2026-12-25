@@ -1,0 +1,97 @@
+# A size as GNU's tools print it: in units, or scaled with a K / M / G suffix. For `ls`, `du`, `df`.
+#
+# ⭐ A port of gnulib's `human_readable`, integer path, for exactly what these use: ceiling
+# rounding, base 1024, the letters `K M G T P E Z`, a point and one digit only below 10.
+#
+# ⛔ `du` AND `df` HAD THEIR OWN UNTIL 1.9.5, wrong at every carry: 1,048,575 bytes were `1024K`
+# where GNU prints `1.0M`, 10,433,331 were `10.0M` for `10M`, a petabyte was `1024T`, and 2^63 - 1
+# was `18446744073701163009T`. `ls`'s, which rounded down until 1.6.12 (1025 bytes were `1.0K`),
+# is the one kept.
+#
+# ⚠ The two carries are the part that is easy to get wrong: 10,239 bytes must be `10K`, not `10.0K`
+# (the tenths overflow into the integer and the point is then dropped), and 1,048,575 must be
+# `1.0M`, not `1024K` (the final increment reaches the base and bumps the exponent).
+
+# Write `n`, which counts units of `from` bytes, into `buf` (32 bytes) as a count of units of `to`
+# bytes; `from` and `to` are powers of two. With `autoscale` 1 it gets a suffix, which is `-h` (`to`
+# is then 1). Returns the length; no NUL.
+#
+# ⚠ `n` IS UNSIGNED where `from` is not above `to`: `du`'s totals pass 2^63 with two sparse files, and
+# `/`, `%` and `>=` are signed, hence the shifts. Where `from` is above `to` (`df`'s blocks) `n` is
+# below 2^63, and a count past 2^63 - 1 is printed as that, except that `-h` first counts in KiB: a
+# file system of 2^64 bytes is `16E`.
+fn human_size(n, from, to, autoscale, buf): i64 {
+    var amt: i64 = 0;
+    var exponent: i64 = 0;
+    var tenths: i64 = 0;
+    var rounding: i64 = 0;               # what the division dropped: 0 nothing, 1 <half, 2 half, 3 >half
+    if (to <= from) {
+        var mul = from / to;
+        amt = 9223372036854775807;
+        if (autoscale == 1 && n > amt / mul) {
+            if (from >= 1024) { mul = from / 1024; exponent = 1; }
+        }
+        if (n <= amt / mul) { amt = n * mul; }
+    } else {
+        var divisor = to / from;
+        var r10 = (n & (divisor - 1)) * 10;
+        var r2 = (r10 % divisor) * 2;
+        amt = (n >> 1) / (divisor >> 1);
+        tenths = r10 / divisor;
+        if (r2 < divisor) {
+            if (r2 > 0) { rounding = 1; }
+        } else {
+            rounding = 2;
+            if (divisor < r2) { rounding = 3; }
+        }
+    }
+    var point: i64 = 0;
+    var pdigit: i64 = 0;
+    if (autoscale == 1 && (amt >> 10) > 0) {
+        while ((amt >> 10) > 0) {
+            var r10b = (amt & 1023) * 10 + tenths;
+            var r2b = (r10b % 1024) * 2 + (rounding >> 1);
+            amt = amt >> 10;
+            tenths = r10b / 1024;
+            if (r2b < 1024) {
+                if (r2b + rounding != 0) { rounding = 1; }
+            } elif (1024 < r2b + rounding) { rounding = 3; }
+            else { rounding = 2; }
+            exponent = exponent + 1;
+        }
+        if (amt < 10) {
+            if (rounding > 0) {
+                tenths = tenths + 1;
+                rounding = 0;
+                if (tenths == 10) {
+                    amt = amt + 1;
+                    tenths = 0;
+                }
+            }
+            if (amt < 10) {
+                point = 1;
+                pdigit = tenths;
+                tenths = 0;
+            }
+        }
+    }
+    if (tenths + rounding > 0) {
+        amt = amt + 1;
+        if (autoscale == 1 && amt == 1024) {
+            exponent = exponent + 1;
+            point = 1;
+            amt = 1;
+        }
+    }
+    var k = str_u64_digits(amt, 10, 0, buf);
+    if (point == 1) {
+        store8(buf + k, 46);
+        store8(buf + k + 1, 48 + pdigit);
+        k = k + 2;
+    }
+    if (exponent > 0) {
+        store8(buf + k, load8("KMGTPEZ" + exponent - 1));
+        k = k + 1;
+    }
+    return k;
+}

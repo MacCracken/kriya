@@ -3,24 +3,19 @@
 # Flags:
 #   -a              update access time only.
 #   -m              update modification time only.
+#   --time=WORD     access, atime, use: as -a; modify, mtime: as -m (1.9.5).
 #   -c / --no-create  do not create the file if it does not exist.
+#   -h / --no-dereference  stamp a symlink itself, and never create.
+#   -r / --reference=REF   use REF's times.
+#   -t STAMP        use [[CC]YY]MMDDhhmm[.ss], in UTC (ADR 0007).
 #   -d / --date=STRING  the time STRING describes: GNU's free-form dates, in UTC
 #                   (src/lib/datetime.cyr, 1.9.3); with -r, relative to the reference's times.
+#   -f              ignored, as in GNU (1.9.5).
 #
-# ⚠ `-r REF` and `-t [[CC]YY]MMDDhhmm[.SS]` SHIPPED in 1.2.5, `-d` in 1.9.3. The
-# intersection that shipped at M2:
-# "create-if-missing + bump times to now", with `-a` / `-m` /
-# `-c` modifiers — covers the common script use (`touch buildmarker`,
-# `touch -c configmark`) and most of the agent surface.
+# An operand `-` is the file standard output goes to, as in GNU (1.9.5); `./-` is a file named `-`.
 #
-# Symlink policy (informative): touch follows symlinks by default,
-# updating the target's times. This matches POSIX and is outside the
-# ADR 0003 cp/mv/rm/ln matrix. ⚠ `-h`/`--no-dereference` SHIPPED at 1.6.2 — this
-# comment went on calling it a follow-up for four releases afterwards.  #skip-lint
-#
-# Root protection (ADR 0004): touch is non-destructive; no protected_paths
-# check. Touching `/` is a "directory exists, time update succeeds" no-op
-# on most kernels — `/` is a directory and utimensat() works on directories.
+# touch follows a symlink unless -h is given, as POSIX has it; ADR 0003 covers cp, mv, rm and ln only.
+# It destroys nothing, so there is no root check (ADR 0004): `touch /` sets the times of `/`.
 #
 # Each operand is attempted independently; exit EXIT_FAILURE if any
 # failed, EXIT_SUCCESS otherwise.
@@ -33,10 +28,16 @@ var _touch_h_idx = 0;
 var _touch_r_idx = 0;
 var _touch_t_idx = 0;
 var _touch_d_idx = 0;
+var _touch_w_idx = 0;
 
-# The nanoseconds of an explicit time: `-r` copies the reference's, `-d` may give a fraction.
-var _touch_atime_ns = 0;
-var _touch_mtime_ns = 0;
+# The two times every operand gets, as `utimensat` takes them: seconds and nanoseconds of the access
+# time, then of the modification time.
+var _touch_ts[4];
+
+enum TouchNsec {
+    TOUCH_NOW  = 1073741823;    # UTIME_NOW: the kernel's own clock
+    TOUCH_OMIT = 1073741822;    # UTIME_OMIT: leave this one alone
+}
 
 fn _touch_init_spec(): i64 {
     if (_touch_spec != 0) { return 0; }
@@ -46,8 +47,11 @@ fn _touch_init_spec(): i64 {
     _touch_c_idx = flags_add_bool(s, 99,  "no-create",         0, "do not create missing files");
     _touch_h_idx = flags_add_bool(s, 104, "no-dereference",    0, "stamp the symlink itself, not what it points at");
     _touch_r_idx = flags_add_str (s, 114, "reference",         0, "use this file's times instead of now");
-    _touch_t_idx = flags_add_str (s, 116, "",                  0, "use [[CC]YY]MMDDhhmm[.ss] instead of now");
+    # ⛔ NO LONG NAME IS 0, NOT "" (1.9.5): the empty name is one an option can match.
+    _touch_t_idx = flags_add_str (s, 116, 0,                   0, "use [[CC]YY]MMDDhhmm[.ss] instead of now");
     _touch_d_idx = flags_add_str (s, 100, "date",              0, "use the time STRING describes instead of now");
+    _touch_w_idx = flags_add_str (s, 0,   "time",              0, "access, atime, use: as -a; modify, mtime: as -m");
+    flags_add_bool(s, 102, 0, 0, "ignored, as in GNU");
     _touch_spec = s;
     touch_help_declare();
     return 0;
@@ -61,7 +65,7 @@ fn touch_help_declare(): i64 {
       "touch [OPTIONS] FILE...");
     help_positional(1, HELP_POS_UNBOUNDED, "FILE");
     help_destructive(1);
-    help_operands("With no time option the current time is used. -t cannot be combined with -r or -d; -d takes GNU's free-form dates, relative to -r's times when both are given. Times are UTC (ADR 0007).");  #skip-lint
+    help_operands("With no time option the current time is used. -t cannot be combined with -r or -d; -d takes GNU's free-form dates, relative to -r's times when both are given. Times are UTC (ADR 0007). An operand - is the file standard output goes to.");  #skip-lint
     help_exit(1, "a file could not be created or stamped");
     help_example("touch newfile");
     help_example("touch -t 202601011200 f");
@@ -71,155 +75,70 @@ fn touch_help_declare(): i64 {
     return 0;
 }
 
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
 fn _touch_report(operand, errno): i64 { return errmsg_report("touch", operand, errno); }
 
-# Create `path` if missing. Returns 0 on success (created or already
-# existed), negative errno on failure. `no_create==1` means "skip
-# the open(O_CREAT) entirely; rely on the subsequent utimensat to
-# error with ENOENT if the file is missing."
-fn _touch_create(path, no_create): i64 {
-    if (no_create == 1) { return 0; }
-    # O_WRONLY | O_CREAT, mode 0666 (kernel applies umask). We just
-    # need the file to exist; we close it immediately. O_NOCTTY would
-    # only matter for terminals; skipping it is fine for the workload.
-    var fd = k_open(path, 0o101, 0o666);            # O_WRONLY | O_CREAT
-    if (fd < 0) {
-        # Existing file: open(O_WRONLY) without O_EXCL will succeed
-        # if we have write permission. EACCES on a read-only file is
-        # the failure mode that bites us here — fall back to a sniff:
-        # if the file exists and is not writable, the create step is
-        # functionally a no-op (file already exists); ignore EACCES
-        # and let utimensat handle the actual time update.
-        var errno = 0 - fd;
-        if (errno == 13) { return 0; }
-        return fd;
-    }
-    k_close( fd);  # SYS_CLOSE
-    return 0;
-}
-
-# Update times via utimensat(AT_FDCWD, path, times, 0).
+# Give `path` the times `ts` (0: both now), making the file first when it is missing. Returns 0 or
+# a negative errno.
 #
-#   - When both atime and mtime should move to "now", `times` is NULL
-#     (the simplest call shape).
-#   - When only one is asked for, build a 32-byte `struct timespec[2]`
-#     where the omitted side carries UTIME_OMIT and the requested side
-#     carries UTIME_NOW.
-#
-# UTIME_NOW  = (1 << 30) - 1 = 1073741823
-# UTIME_OMIT = (1 << 30) - 2 = 1073741822
-# AT_FDCWD = (0 - 100) per CLAUDE.md (no negative literals).
-# SYS_UTIMENSAT = 280 on x86_64 (not in the stdlib SysNr enum yet).
-# `has_explicit` selects between an explicit epoch second and UTIME_NOW.
-# ⚠ A flag rather than a sentinel value: a pre-1970 stamp is a NEGATIVE epoch, so
-# `explicit_sec >= 0` would have quietly meant "no explicit time" for 1969. The unselected side always gets
-# UTIME_OMIT so `-a`/`-m` still mean "only this one".
-fn _touch_update_times_at(path, update_atime, update_mtime, has_explicit, explicit_atime, explicit_mtime,
-  nofollow): i64 {
-    # 256 = AT_SYMLINK_NOFOLLOW — the flag that makes `-h` stamp the LINK.
-    var atflags: i64 = 0;
-    if (nofollow == 1) { atflags = 256; }
-    if (has_explicit == 1) {
-        var te[32];
-        # UTIME_OMIT = 1073741822 on the side we are not setting.
-        # ⛔ TWO VALUES, NOT ONE. `-r` copies the reference's ATIME into the
-        # atime and its MTIME into the mtime; a single `explicit_sec` put the
-        # mtime in both, so `touch -r ref f` gave `f` an access time it had never
-        # had. Measured against GNU on a reference stamped with different a/m.
-        store64(&te + 0,  explicit_atime);
-        store64(&te + 8,  _touch_atime_ns);
-        store64(&te + 16, explicit_mtime);
-        store64(&te + 24, _touch_mtime_ns);
-        if (update_atime == 0) { store64(&te + 8,  1073741822); }
-        if (update_mtime == 0) { store64(&te + 24, 1073741822); }
-        if (K_HAVE_UTIMES == 0) { return 0; }
-        return fs_utimensat(0 - 100, path, &te, atflags);
-    }
-    return _touch_update_times(path, update_atime, update_mtime, nofollow);
+# ⛔ THE TIMES FIRST, AND THE FILE ONLY WHEN IT IS NOT THERE (1.9.5). touch opened every operand
+# for writing with O_CREAT, to be sure that it existed, and that open fails on much that does: a
+# directory, a program that is running, a socket, a read-only file of the caller's own. `touch dir`
+# was exit 1 and changed nothing, and a FIFO that nobody read held it for ever.
+# ⚠ So touching an existing file no longer opens it, and a watcher sees IN_ATTRIB alone.
+fn _touch_set(path, ts, no_create, nofollow): i64 {
+    if (K_HAVE_UTIMES == 0) { return _touch_set_bare(path, ts, no_create, nofollow); }
+    if (streq(path, "-") == 1) { return fs_fd_utimens(1, ts); }
+    var flags: i64 = 0;
+    if (nofollow == 1) { flags = 256; }                    # AT_SYMLINK_NOFOLLOW
+    var r = fs_utimensat(fs_at_fdcwd(), path, ts, flags);
+    if (r != (0 - 2)) { return r; }
+    if (no_create == 1) { return r; }
+    # ⛔ `-h` NEVER CREATES. The open follows a symlink, so `touch -h danglinglink` would have made the
+    # missing TARGET; GNU does not create for a plain missing name either.
+    if (nofollow == 1) { return r; }
+    return _touch_create(path, ts);
 }
 
-fn _touch_update_times(path, update_atime, update_mtime, nofollow): i64 {
-    var atflags: i64 = 0;
-    if (nofollow == 1) { atflags = 256; }
-    var times: i64 = 0;
-    if (update_atime == 1) {
-        if (update_mtime == 1) {
-            # Both — pass NULL.
-            times = 0;
-        } else {
-            # atime only.
-            var ts[32];
-            store64(&ts + 0,  0);             # times[0].tv_sec
-            store64(&ts + 8,  1073741823);    # times[0].tv_nsec = UTIME_NOW
-            store64(&ts + 16, 0);             # times[1].tv_sec
-            store64(&ts + 24, 1073741822);    # times[1].tv_nsec = UTIME_OMIT
-            times = &ts;
-        }
-    } else {
-        if (update_mtime == 1) {
-            # mtime only.
-            var ts[32];
-            store64(&ts + 0,  0);
-            store64(&ts + 8,  1073741822);    # UTIME_OMIT
-            store64(&ts + 16, 0);
-            store64(&ts + 24, 1073741823);    # UTIME_NOW
-            times = &ts;
-        } else {
-            # Neither flag set — POSIX default is both update to now.
-            times = 0;
-        }
-    }
-    # agnos has no utimensat (K_HAVE_UTIMES==0): the file was already created by
-    # _touch_create via k_open(O_CREAT), so the timestamp-set is best-effort —
-    # report success rather than failing the whole touch.
-    if (K_HAVE_UTIMES == 0) { return 0; }
-    return fs_utimensat(0 - 100, path, times, atflags);
+# O_NONBLOCK and O_NOCTTY are for a FIFO or a terminal that took the name since we looked.
+fn _touch_create(path, ts): i64 {
+    var fd = k_open(path, 0o4501, 0o666);                  # O_WRONLY|O_CREAT|O_NOCTTY|O_NONBLOCK
+    if (fd == (0 - 21)) { return 0 - 2; }                  # EISDIR for a missing `name/`
+    if (fd < 0) { return fd; }
+    var r: i64 = 0;
+    if (ts != 0) { r = fs_fd_utimens(fd, ts); }            # a new file has the time already
+    k_close(fd);
+    return r;
 }
 
-fn _touch_one(path, update_atime, update_mtime, no_create, has_explicit, explicit_atime, explicit_mtime,
-  nofollow): i64 {
-    if (strlen(path) == 0) {
-        _touch_report(path, 2);
-        return 0 - 2;
+# agnos keeps no times that a caller can set.
+# ⛔ ONLY A NEW FILE CAN BE RIGHT THERE (1.9.5): touch said 0 for an existing one, and for `-t`, `-d`
+# and `-r`, and had changed nothing. The rest is refused, before a file is made.
+fn _touch_set_bare(path, ts, no_create, nofollow): i64 {
+    if (streq(path, "-") == 1) { return 0 - 38; }          # standard output, not a file named `-`
+    var st[144];
+    var there: i64 = 1;
+    var sr: i64 = 0;
+    if (nofollow == 1) { sr = k_lstat(path, &st); } else { sr = k_stat(path, &st); }
+    if (sr != 0) { there = 0; }
+    if (there == 0) {
+        if (no_create == 1 || nofollow == 1) { return sr; }
+        if (ts == 0) { return _touch_create(path, 0); }
     }
-    # ⛔ `-h` NEVER CREATES, and skipping the create is not an optimisation — it
-    # is the whole point. The create step is `open(O_WRONLY|O_CREAT)`, which
-    # FOLLOWS a symlink, so `touch -h danglinglink` would have created the
-    # missing TARGET and then stamped it. Measured: GNU stamps the link and
-    # leaves the target absent. ⚠ GNU also refuses to create for a path that is
-    # not a symlink at all — `touch -h brandnew` is `setting times of 'brandnew':
-    # No such file or directory`, exit 1, no file.
-    var skip_create: i64 = no_create;
-    if (nofollow == 1) { skip_create = 1; }
-    var cr = _touch_create(path, skip_create);
-    if (cr != 0) {
-        _touch_report(path, 0 - cr);
-        return cr;
+    return 0 - 38;                                         # ENOSYS
+}
+
+fn _touch_one(path, ts, no_create, nofollow): i64 {
+    var r = _touch_set(path, ts, no_create, nofollow);
+    if (r == 0) { return 0; }
+    # ⛔ WITH `-c` A MISSING FILE IS NOT AN ERROR, and nothing is said about it (POSIX). ⚠ Only
+    # that: a file that is there and cannot be stamped still fails. For `-` the missing file is a
+    # standard output that was closed.
+    if (no_create == 1) {
+        if (r == (0 - 2)) { return 0; }
+        if (r == (0 - 9)) { return 0; }
     }
-    var ur = _touch_update_times_at(path, update_atime, update_mtime, has_explicit,
-      explicit_atime, explicit_mtime, nofollow);
-    if (ur != 0) {
-        var errno = 0 - ur;
-        # ⛔ WITH `-c`, A MISSING FILE IS NOT AN ERROR — and the comment that used
-        # to stand here said the opposite: "POSIX says it's still an error (exit
-        # 1), GNU agrees". Neither is true. POSIX: "Do not create a specified
-        # file if it does not exist. Do not write any diagnostic messages
-        # concerning this condition." Measured: `touch -c missing` is exit 0 and
-        # silent under GNU, and was exit 1 with a diagnostic here.
-        # ⚠ ONLY ENOENT. A `-c` on a file that exists but cannot be stamped —
-        # EACCES, EROFS — is still an error, because the condition `-c` excuses
-        # is the absence, not the failure.
-        if (no_create == 1) {
-            if (errno == 2) { return 0; }
-        }
-        _touch_report(path, errno);
-        return ur;
-    }
-    return 0;
+    _touch_report(path, 0 - r);
+    return r;
 }
 
 # Parse a POSIX `-t` stamp: `[[CC]YY]MMDDhhmm[.ss]`, interpreted as UTC.
@@ -279,8 +198,7 @@ fn _touch_parse_stamp(s, out): i64 {
         if (yy >= 69) { year = 1900 + yy; } else { year = 2000 + yy; }
         base = 2;
     }
-    elif (dlen == 8)     { year = 0 - 2; base = 0; }          # -2 = "current year"
-    else { return 0 - 1; }
+    elif (dlen != 8)     { return 0 - 1; }
 
     var mon = _touch_d2(s, base + 0);
     var day = _touch_d2(s, base + 2);
@@ -288,16 +206,18 @@ fn _touch_parse_stamp(s, out): i64 {
     var mi  = _touch_d2(s, base + 6);
     if (mon < 1)  { return 0 - 1; }
     if (mon > 12) { return 0 - 1; }
-    if (day < 1)  { return 0 - 1; }
-    if (day > 31) { return 0 - 1; }
     if (hr > 23)  { return 0 - 1; }
     if (mi > 59)  { return 0 - 1; }
 
-    if (year == (0 - 2)) {
-        var nowparts = epoch_to_date(clock_epoch_secs());
-        year = load64(nowparts);
+    if (dlen == 8) {
+        var now[64];
+        kdt_civil(clock_epoch_secs(), &now);
+        year = load64(&now);
     }
-    store64(out, _touch_ymd_to_epoch(year, mon, day, hr, mi, sec));
+    # ⛔ THE MONTH'S OWN LAST DAY, NOT 31 (1.9.5): `-t 202302300000` stamped the 2nd of March, exit 0.
+    if (day < 1)  { return 0 - 1; }
+    if (day > kdt_days_in_month(year, mon)) { return 0 - 1; }
+    store64(out, _kdt_timegm(year, mon - 1, day, hr, mi, sec));
     return 0;
 }
 
@@ -307,21 +227,6 @@ fn _touch_d2(s, off): i64 {
 
 fn _touch_d4(s, off): i64 {
     return _touch_d2(s, off) * 100 + _touch_d2(s, off + 2);
-}
-
-# Days-from-civil, the standard branchless algorithm. UTC.
-fn _touch_ymd_to_epoch(y, m, d, hh, mm, ss): i64 {
-    var yy = y;
-    if (m <= 2) { yy = yy - 1; }
-    var era: i64 = yy / 400;
-    if (yy < 0) { era = (yy - 399) / 400; }
-    var yoe = yy - era * 400;
-    var mp = m + 9;
-    if (m > 2) { mp = m - 3; }
-    var doy = (153 * mp + 2) / 5 + d - 1;
-    var doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    var days = era * 146097 + doe - 719468;
-    return days * 86400 + hh * 3600 + mm * 60 + ss;
 }
 
 # A `-d` STRING that could not be read: GNU's "invalid date format", or a `TZ=` kriya cannot honour.
@@ -338,143 +243,121 @@ fn _touch_bad_date(dstr, r): i64 {
 fn cmd_touch(start: i64): i64 {
     _touch_init_spec();
     if (kriya_args_parse(_touch_spec, start) != 0) {
-        k_write( 2, "kriya touch: error: bad option (see ADR 0002 for accepted syntax)\n", 66);
         return EXIT_USAGE;
     }
 
     var npos = flags_positional_count(_touch_spec);
     if (npos < 1) {
-        k_write( 2, "kriya touch: error: missing operand (need at least one file name)\n", 66);
-        return EXIT_USAGE;
+        return report_usage("touch", "missing operand", 0);
     }
 
-    var a_set: i64 = 0;
-    if (flags_get_bool(_touch_spec, _touch_a_idx) == 1) { a_set = 1; }
-    var m_set: i64 = 0;
-    if (flags_get_bool(_touch_spec, _touch_m_idx) == 1) { m_set = 1; }
-    var no_create: i64 = 0;
-    if (flags_get_bool(_touch_spec, _touch_c_idx) == 1) { no_create = 1; }
-    var nofollow: i64 = 0;
-    if (flags_get_bool(_touch_spec, _touch_h_idx) == 1) { nofollow = 1; }
+    var no_create = flags_get_bool(_touch_spec, _touch_c_idx);
+    var nofollow = flags_get_bool(_touch_spec, _touch_h_idx);
+
+    # -a and -m, and `--time`, which says the same in words. None of them, or both sides: both times.
+    var on_atime = flags_get_bool(_touch_spec, _touch_a_idx);
+    var on_mtime = flags_get_bool(_touch_spec, _touch_m_idx);
+    # ⚠ Every -t is read, as in GNU, so a bad one is not hidden by a good one after it.
+    var at = &_touch_ts;
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_touch_spec);
+    while (o >= 0) {
+        if (o == _touch_t_idx) {
+            if (_touch_parse_stamp(kriya_opt_value(), at) != 0) {
+                var sm = "-t expects [[CC]YY]MMDDhhmm[.ss], a date that exists, not";
+                return report_usage("touch", sm, kriya_opt_value());
+            }
+        } elif (o == _touch_w_idx) {
+            var code = kriya_argmatch(kriya_opt_value(), "access\0atime\0use\0modify\0mtime", "aaamm", 5);
+            if (code == 97) { on_atime = 1; }
+            elif (code == 109) { on_mtime = 1; }
+            else {
+                var tm = "--time expects access, atime, use, modify or mtime, not";
+                return report_usage("touch", tm, kriya_opt_value());
+            }
+        }
+        o = kriya_opt_next(_touch_spec);
+    }
+    if (on_atime == 0 && on_mtime == 0) { on_atime = 1; on_mtime = 1; }
 
     # -r REF / -t STAMP / -d STRING. ⚠ `-t` with either of the others is GNU's "times from more
     # than one source", refused; `-r` with `-d` reads STRING relative to the reference's times.
     var ref_path = flags_get_str(_touch_spec, _touch_r_idx);
     var stamp    = flags_get_str(_touch_spec, _touch_t_idx);
     var dstr     = flags_get_str(_touch_spec, _touch_d_idx);
-    var explicit_atime: i64 = 0;
-    var explicit_mtime: i64 = 0;
-    var has_explicit: i64 = 0;
-    _touch_atime_ns = 0;
-    _touch_mtime_ns = 0;
     if (stamp != 0) {
         if (ref_path != 0 || dstr != 0) {
-            k_write( 2, "kriya touch: error: -t cannot be given with -r or -d: times from more than one source\n", 86);
-            return EXIT_USAGE;
+            return report_usage("touch", "-t cannot be given with -r or -d: times from more than one source", 0);
         }
     }
-    # POSIX: neither -a nor -m → update both. -a alone → atime only.
-    # -m alone → mtime only. Both together → update both (same as
-    # neither).
-    var update_atime: i64 = 0;
-    var update_mtime: i64 = 0;
-    if (a_set == 1) { update_atime = 1; }
-    if (m_set == 1) { update_mtime = 1; }
-    if (a_set == 0) {
-        if (m_set == 0) {
-            update_atime = 1;
-            update_mtime = 1;
-        }
-    }
+
+    var mt = &_touch_ts + 16;
+    store64(at + 8, TOUCH_NOW);
+    store64(mt, 0);
+    store64(mt + 8, TOUCH_NOW);
     if (ref_path != 0) {
         var rst[144];
-        # ⛔ `-h` REACHES THE REFERENCE TOO, and this was a plain `k_stat`. With
-        # `-h`, GNU reads the reference LINK's own times rather than its target's
-        # — measured: a symlink stamped in 2000 pointing at a file stamped in
-        # 2015 gives 2000 under `touch -h -r`, and 2015 without `-h`. ⚠ It also
-        # makes a DANGLING reference legal, which `stat` cannot survive: GNU
-        # exits 0 there and kriya exited 1.
-        var rr: i64 = 0;
-        if (nofollow == 1) { rr = k_lstat(ref_path, &rst); }
-        else { rr = k_stat(ref_path, &rst); }
+        # ⛔ `-h` REACHES THE REFERENCE TOO: GNU then reads the reference LINK's own times, not its
+        # target's, which also makes a dangling reference legal.
+        var rr = fs_stat_at(fs_at_fdcwd(), ref_path, &rst, 1 - nofollow);
         if (rr != 0) {
             _touch_report(ref_path, 0 - rr);
             return EXIT_FAILURE;
         }
-        explicit_atime = load64(&rst + 72);          # st_atime
-        explicit_mtime = load64(&rst + 88);          # st_mtime
-        # ⛔ THE NANOSECONDS TOO. `-r` copied whole seconds until 1.9.3, so the copy was up to a
-        # second older than its reference, where GNU's is the same to the nanosecond.
-        _touch_atime_ns = load64(&rst + 80);
-        _touch_mtime_ns = load64(&rst + 96);
-        has_explicit = 1;
+        # ⛔ EACH SIDE FROM ITS OWN, AND THE NANOSECONDS TOO: the reference's modification time went into
+        # both once, and until 1.9.3 the copy was up to a second older than its reference.
+        store64(at,     load64(&rst + 72));
+        store64(at + 8, load64(&rst + 80));
+        store64(mt,     load64(&rst + 88));
+        store64(mt + 8, load64(&rst + 96));
         if (dstr != 0) {
-            var ra[16];
-            if (update_atime == 1) {
-                var r1 = kdt_parse(dstr, explicit_atime, _touch_atime_ns, &ra);
-                if (r1 != KDT_OK) { return _touch_bad_date(dstr, r1); }
-                explicit_atime = load64(&ra);
-                _touch_atime_ns = load64(&ra + 8);
+            var pr: i64 = KDT_OK;
+            if (on_atime == 1) { pr = kdt_parse(dstr, load64(at), load64(at + 8), at); }
+            if (pr == KDT_OK) {
+                if (on_mtime == 1) { pr = kdt_parse(dstr, load64(mt), load64(mt + 8), mt); }
             }
-            if (update_mtime == 1) {
-                var r2 = kdt_parse(dstr, explicit_mtime, _touch_mtime_ns, &ra);
-                if (r2 != KDT_OK) { return _touch_bad_date(dstr, r2); }
-                explicit_mtime = load64(&ra);
-                _touch_mtime_ns = load64(&ra + 8);
-            }
+            if (pr != KDT_OK) { return _touch_bad_date(dstr, pr); }
         }
     } elif (dstr != 0) {
         var nowns = clock_epoch_ns();
         var ns_s = nowns / 1000000000;
         var ns_n = nowns % 1000000000;
-        var rd[16];
-        var r3 = kdt_parse(dstr, ns_s, ns_n, &rd);
+        var r3 = kdt_parse(dstr, ns_s, ns_n, at);
         if (r3 != KDT_OK) { return _touch_bad_date(dstr, r3); }
-        explicit_atime = load64(&rd);
-        explicit_mtime = explicit_atime;
-        _touch_atime_ns = load64(&rd + 8);
-        _touch_mtime_ns = _touch_atime_ns;
-        has_explicit = 1;
+        store64(mt,     load64(at));
+        store64(mt + 8, load64(at + 8));
         # GNU's rule: with neither -a nor -m, `-d now` is no date at all, so that a file the
         # caller may write but does not own can still be touched. It is "now" only when the
         # same string read against another instant gives that instant back.
-        if (update_atime == 1) {
-            if (update_mtime == 1) {
-                if (explicit_atime == ns_s) {
-                    if (_touch_atime_ns == ns_n) {
-                        var rn[16];
-                        var alt = ns_s ^ 1;
-                        if (kdt_parse(dstr, alt, ns_n, &rn) == KDT_OK) {
-                            if (load64(&rn) == alt) {
-                                if (load64(&rn + 8) == ns_n) { has_explicit = 0; }
-                            }
-                        }
-                    }
+        var rn[16];
+        var alt = ns_s ^ 1;
+        if (load64(at) == ns_s && load64(at + 8) == ns_n) {
+            if (kdt_parse(dstr, alt, ns_n, &rn) == KDT_OK) {
+                if (load64(&rn) == alt && load64(&rn + 8) == ns_n) {
+                    store64(at + 8, TOUCH_NOW);
+                    store64(mt + 8, TOUCH_NOW);
                 }
             }
         }
     } elif (stamp != 0) {
-        var sbox[8];
-        if (_touch_parse_stamp(stamp, &sbox) != 0) {
-            k_write( 2, "kriya touch: error: -t expects [[CC]YY]MMDDhhmm[.ss]\n", 53);
-            return EXIT_USAGE;
-        }
-        # ⚠ One stamp fills both sides — that IS `-t`'s meaning.
-        explicit_atime = load64(&sbox);
-        explicit_mtime = explicit_atime;
-        has_explicit = 1;
+        store64(at + 8, 0);
+        store64(mt,     load64(at));
+        store64(mt + 8, 0);
     }
+    # ⚠ Both sides now is a null pointer, and not two UTIME_NOWs: the kernel then lets a caller who may
+    # write the file but does not own it do this.
+    var ts = at;
+    if (load64(at + 8) == TOUCH_NOW && load64(mt + 8) == TOUCH_NOW) {
+        if (on_atime == 1 && on_mtime == 1) { ts = 0; }
+    }
+    if (on_atime == 0) { store64(at + 8, TOUCH_OMIT); }
+    if (on_mtime == 0) { store64(mt + 8, TOUCH_OMIT); }
 
-    var any_failed: i64 = 0;
+    var rc: i64 = EXIT_SUCCESS;
     var i: i64 = 0;
     while (i < npos) {
-        var p = flags_positional(_touch_spec, i);
-        var r = _touch_one(p, update_atime, update_mtime, no_create, has_explicit,
-          explicit_atime, explicit_mtime, nofollow);
-        if (r != 0) { any_failed = 1; }
+        if (_touch_one(flags_positional(_touch_spec, i), ts, no_create, nofollow) != 0) { rc = EXIT_FAILURE; }
         i = i + 1;
     }
-
-    if (any_failed == 1) { return EXIT_FAILURE; }
-    return EXIT_SUCCESS;
+    return rc;
 }

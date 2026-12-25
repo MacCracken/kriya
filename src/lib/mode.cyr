@@ -6,10 +6,10 @@
 #   `kmode_adjust(old, dir, umask, mc)` a mode with those changes applied
 #
 # ⭐ ONE PARSER, SEVERAL CALLERS, AND EACH SUPPLIES ITS OWN START AND UMASK. `find
-# -perm` applies the changes to 0 with a umask of 0 (1.7.1); `mkdir -m` will apply
-# them to 0777 under the process umask, which is where "a clause with no u/g/o/a is
-# filtered through the umask" comes from (roadmap 1.9.6). The rule lives in
-# `kmode_adjust`, so neither caller re-derives it.
+# -perm` applies the changes to 0 with a umask of 0 (1.7.1); `mkdir -m` applies them
+# to 0777 under the process umask (1.9.5), which is where "a clause with no u/g/o/a is
+# filtered through the umask" comes from. The rule lives in `kmode_adjust`, so
+# neither caller re-derives it.
 #
 # ⛔ AN ALGORITHM, SO THE SOURCE IS THE SPECIFICATION. Three rules in it are easy to
 # miss and each changes an answer:
@@ -187,8 +187,14 @@ fn kmode_compile(text): i64 {
 # `oldmode` with the changes `mc` applied, for a directory when `dir` is 1, under
 # `umask` — which filters only the clauses that named no u/g/o/a. The result holds
 # permission bits only (07777).
+#
+# `kmode_bits` is then the bits that the text spoke about, whatever became of them: gnulib's `pmode_bits`,
+# which `mkdir -m` needs to tell what it was asked for from what the mode started with.
+var kmode_bits = 0;
+
 fn kmode_adjust(oldmode, dir, umask, mc): i64 {
     var newmode = oldmode & KMODE_ALL;
+    kmode_bits = 0;
     var rec = mc;
     while (load64(rec + KMODE_R_FLAG) != KMODE_DONE) {
         var affected = load64(rec + KMODE_R_AFFECTED);
@@ -217,9 +223,11 @@ fn kmode_adjust(oldmode, dir, umask, mc): i64 {
             var keep: i64 = omit;
             if (affected != 0) { keep = keep | (~affected); }
             newmode = (newmode & keep) | value;
+            value = ~keep;
         }
         if (op == 43) { newmode = newmode | value; }
         if (op == 45) { newmode = newmode & (~value); }
+        kmode_bits = kmode_bits | (value & KMODE_ALL);
         rec = rec + KMODE_R_SIZE;
     }
     return newmode & KMODE_ALL;

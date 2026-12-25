@@ -30,6 +30,10 @@ fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+
+# Only this suite's files, one fsync each: a bare `sync` waits for every file system on the machine, and
+# one that was being unmounted held four suites for five minutes.
+settle() { find "$WORK" \( -type f -o -type d \) -exec sync {} + 2>/dev/null || true; }
 cd "$WORK"
 
 PASS=0
@@ -85,7 +89,7 @@ mkfixtures() {
     ln tree/x/f tree/x/g
     ln tree/x/f tree/y/h
     echo solo > tree/other
-    sync 2>/dev/null || true
+    settle
 }
 mkfixtures
 
@@ -338,7 +342,7 @@ rm -rf dtree; mkdir dtree
 head -c 8192 /dev/zero > dtree/f 2>/dev/null || printf '%08192d' 0 > dtree/f
 ln -s f dtree/s1
 ln -s f dtree/s2
-sync 2>/dev/null || true
+settle
 same_du "du -a (symlinks are their own size)" -a dtree
 same_du "du -aL (all three fold to one)"      -aL dtree
 same_du "du -aL -l (folding turned off)"      -aL -l dtree
@@ -351,7 +355,7 @@ same_du "du -sL"                              -sL dtree
 rm -rf cyc; mkdir -p cyc/a
 echo cycle-bytes > cyc/a/f
 ln -s .. cyc/a/up
-sync 2>/dev/null || true
+settle
 expect_exit "du -L over a cycle terminates"  0 "$BIN" du -L cyc
 expect_exit "du -lL over a cycle terminates" 0 "$BIN" du -lL cyc
 same_du "du -L over a cycle"                 -L cyc
@@ -361,7 +365,7 @@ same_du "du -aL over a cycle"                -aL cyc
 rm -rf cyc2; mkdir -p cyc2/x/y
 echo deeper > cyc2/x/y/g
 ln -s ../.. cyc2/x/y/back
-sync 2>/dev/null || true
+settle
 expect_exit "du -L over a two-level cycle"   0 "$BIN" du -L cyc2
 same_du "du -L over a two-level cycle"       -L cyc2
 
@@ -486,7 +490,7 @@ rm -rf anc; mkdir -p anc/real
 head -c 4096 /dev/zero > anc/real/g 2>/dev/null || printf '%04096d' 0 > anc/real/g
 ln -s real anc/link1
 ln -s real anc/link2
-sync 2>/dev/null || true
+settle
 same_du "two symlinks to one dir, -aL"   -aL anc
 same_du "...with -l, all three count"    -alL anc
 same_du "...and the -c total"            -clL anc
@@ -500,7 +504,7 @@ rm -rf nest; mkdir -p nest/a/b/c
 head -c 8192 /dev/zero > nest/a/b/c/f 2>/dev/null || printf '%08192d' 0 > nest/a/b/c/f
 head -c 4096 /dev/zero > nest/a/b/g 2>/dev/null || printf '%04096d' 0 > nest/a/b/g
 head -c 2048 /dev/zero > nest/a/h   2>/dev/null || printf '%02048d' 0 > nest/a/h
-sync 2>/dev/null || true
+settle
 same_du "nested directory operands"      -c nest/a nest/a/b
 same_du "...without -c"                  nest/a nest/a/b
 same_du "...with -a"                     -a nest/a nest/a/b
@@ -523,7 +527,7 @@ rm -rf bad; mkdir bad
 echo hi > bad/f
 ln -s nowhere  bad/broken
 ln -s selfloop bad/selfloop
-sync 2>/dev/null || true
+settle
 expect_exit "du -L over unreadable children exits 1" 1 "$BIN" du -L bad
 expect_eq "...and names both of them" "2" \
           "$("$BIN" du -L bad 2>&1 | grep -c 'cannot access')"
@@ -537,7 +541,7 @@ expect_eq "the readable part is still reported"     "1" \
 rm -rf wide; mkdir wide
 i=0
 while [ "$i" -lt 600 ]; do echo x > "wide/f$i"; i=$((i + 1)); done
-sync 2>/dev/null || true
+settle
 expect_exit "600 operands do not crash"  0 sh -c "cd '$WORK' && '$BIN' du wide/f* >/dev/null 2>&1"
 expect_eq "600 operands produce 600 lines" "600" \
           "$(cd "$WORK" && "$BIN" du wide/f* 2>/dev/null | wc -l | tr -d ' ')"

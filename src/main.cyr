@@ -15,12 +15,14 @@ include "src/lib/path.cyr"
 include "src/lib/glob.cyr"
 include "src/lib/str.cyr"
 include "src/lib/quote.cyr"
+include "src/lib/lines.cyr"
 include "src/lib/report.cyr"
 include "src/lib/icase.cyr"
 include "src/lib/bre.cyr"
+include "src/lib/regex.cyr"
+include "src/lib/litset.cyr"
 include "src/lib/fs.cyr"
 include "src/lib/walk.cyr"
-# ⚠ after fs.cyr: userdb reads `FsStat` offsets to size its file read.
 include "src/lib/userdb.cyr"
 include "src/lib/protected.cyr"
 include "src/lib/args.cyr"
@@ -33,6 +35,8 @@ include "src/lib/xfloat.cyr"
 include "src/lib/md5.cyr"
 include "src/lib/vercmp.cyr"
 include "src/lib/datetime.cyr"
+include "src/lib/strftime.cyr"
+include "src/lib/human.cyr"
 include "src/cmd/true.cyr"
 include "src/cmd/false.cyr"
 include "src/cmd/echo.cyr"
@@ -80,7 +84,7 @@ fn print_usage() {
 
 fn print_unknown(name) {
     k_write( 2, "kriya: unknown utility: ", 24);
-    k_write( 2, name, strlen(name));
+    report_operand(name);
     k_write( 2, "\n", 1);
     return 0;
 }
@@ -208,7 +212,7 @@ fn cmd_list(): i64 {
         i = i + 1;
     }
     k_write( 1, "  ]\n}\n", 6);
-    if (k_write_failed() == 1) { return EXIT_FAILURE; }
+    _help_name = 0;                        # a write error is the dispatcher's own
     return EXIT_SUCCESS;
 }
 
@@ -253,27 +257,7 @@ fn cmd_kriya_help(): i64 {
     }
     k_write( 1, "\n\n", 2);
     _help_wrap("Per-utility help: `kriya UTILITY --help`, or `--help=json` for the machine form.", 2);
-    if (k_write_failed() == 1) { return EXIT_FAILURE; }
     return EXIT_SUCCESS;
-}
-
-# Report a write failure recorded by `k_write` (see the sticky-state block in
-# `src/lib/sys.cyr`). Shape matches GNU's `<util>: write error: <message>`, under
-# kriya's `kriya <util>: ` prefix.
-fn print_write_error(name): i64 {
-    k_write( 2, "kriya ", 6);
-    k_write( 2, name, strlen(name));
-    k_write( 2, ": write error", 13);
-    var e = k_write_errno();
-    if (e > 0) {
-        if (errmsg_is_known(e) == 1) {
-            k_write( 2, ": ", 2);
-            var m = errmsg_for(e);
-            k_write( 2, m, strlen(m));
-        }
-    }
-    k_write( 2, "\n", 1);
-    return 0;
 }
 
 fn main(): i64 {
@@ -286,20 +270,16 @@ fn main(): i64 {
     var ar = args_init();
     if (ar < 0) {
         k_write( 2, "kriya: error: cannot read the command line: ", 44);
-        if (errmsg_is_known(0 - ar) == 1) {
-            var m = errmsg_for(0 - ar);
-            k_write( 2, m, strlen(m));
-        } else {
-            k_write( 2, "unknown error", 13);
-        }
+        report_errno(0 - ar);
         k_write( 2, "\n", 1);
         return EXIT_USAGE;
     }
 
-    # An `execve` with an empty argv (Linux before 5.18 allows it) leaves no argv[0] to name a
-    # utility: `argv(0)` is a null pointer since cyrius 6.7.19. That is the bare dispatcher.
+    # An `execve` with an empty argv leaves no argv[0] to name a utility: a null pointer (Linux
+    # before 5.18) or an empty string (since). That is the bare dispatcher.
     var arg0 = argv(0);
     if (arg0 == 0) { arg0 = "kriya"; }
+    if (load8(arg0) == 0) { arg0 = "kriya"; }
     var name = path_basename_ptr(arg0);
     var start: i64 = 1;
 
@@ -331,7 +311,6 @@ fn main(): i64 {
             # `strlen` — the whole reason `src/version_str.cyr` was shaped that
             # way, finally used.
             k_write( 1, _VERSION_STR_KRIYA, _VERSION_LEN_KRIYA);
-            if (k_write_failed() == 1) { return EXIT_FAILURE; }
             return EXIT_SUCCESS;
         }
         if (streq(name, "--help") == 1) {
@@ -343,20 +322,7 @@ fn main(): i64 {
         }
     }
 
-    var rc = dispatch(name, start);
-
-    # ⛔ NEVER EXIT 0 AFTER A FAILED WRITE. Every applet shares one writer and none of them check
-    # its return, so a full disk or a failing device used to yield truncated output and success.
-    # This is the single consultation point for the sticky flag `k_write` sets.
-    # ⚠ Only when the applet itself reported success — one that already noticed and returned
-    # nonzero keeps its own exit code and its own, more specific, message.
-    if (rc == 0) {
-        if (k_write_failed() == 1) {
-            print_write_error(name);
-            return EXIT_FAILURE;
-        }
-    }
-    return rc;
+    return dispatch(name, start);
 }
 
 # Entry: a BARE top-level call (NOT `var r = main()`). On agnos a module-
@@ -365,8 +331,9 @@ fn main(): i64 {
 # runs in PARSE_PROG, after the capture. SYS_EXIT is 0 on agnos, 60 on Linux
 # (per-target constant), so this form is correct on both. (CLAUDE.md)
 fn _entry(): i64 {
-    var r = main();
-    syscall(SYS_EXIT, r);
+    # ⛔ NEVER EXIT 0 AFTER A FAILED WRITE: `k_exit` writes out what is held back and turns a 0 into
+    # the write error and a failure. A utility that already failed keeps its own status and message.
+    k_exit(main());
     return 0;
 }
 _entry();

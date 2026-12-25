@@ -31,7 +31,7 @@
 # ⚠ THE THREE MODES ARE LAST-WINS, AND SO ARE -L/-P. `realpath -m -e X` is the
 # `-e` answer and `realpath -e -m X` is the `-m` one; likewise `-L -P` is
 # physical and `-P -L` is logical. The flag table cannot express that — it keeps
-# a bool per flag with no order — so both pairs are resolved by an argv walk
+# a bool per flag with no order — so both pairs are resolved by a walk over the options
 # (`_rp_scan_order`). ⛔ A precedence rule instead of order is WRONG in a way
 # that only shows up in generated command lines, where a wrapper appends `-e`
 # to a base command that already carried `-m`.
@@ -143,90 +143,29 @@ fn realpath_help_declare(): i64 {
 # command line picks the LAST of {-E,-e,-m} and the LAST of {-L,-P,-s}, which is
 # what GNU does.
 #
-# ⛔ THE PASS IS OVER THE EXPANDED ARGV, AND WALKING THE RAW ONE WAS A MEASURED
-# WRONG ANSWER. This scan read `argv(i)` on the claim that "bundled shorts are
-# rejected by the parser (ADR 0002), so a short option is exactly two bytes
-# here" — false since clusters shipped. The parser expands `-Ps` into `-P -s`;
-# the raw token is three bytes, matched the two-byte test not at all, and
-# `realpath -Ps slink` PRINTED THE RESOLVED PATH where GNU prints the symlink
-# untouched. `-sP` and both separated spellings were right, so the suite stayed
-# green over it.
-#
-# ⚠ EVERY LETTER of a single-dash token is read, not just a two-byte one. The
-# expansion has already split every cluster whose first letter is registered,
-# and a token that survives it unexpanded is one `flags_parse` has already
-# refused — so there is no assumption left here to go stale.
-#
-# ⚠ An option taking a SEPARATED value swallows the next token, and missing that
-# would read `--relative-to -e` as a `-e` the user never wrote. Which options
-# those are is asked of the spec rather than listed by name, so a value-taking
-# option added later cannot drift out of sync with this scan.
+# ⛔ The pass is over the parser's expanded options. Walking the raw argv missed the `-s` in
+# `-Ps`, so `realpath -Ps slink` PRINTED THE RESOLVED PATH where GNU prints the symlink
+# untouched.
 fn _rp_scan_order(): i64 {
     _rp_mode = FS_REALPATH_REQUIRE_PARENT;
     _rp_how = RP_PHYSICAL;
-    var av = kriya_expanded_argv();
-    var n  = kriya_expanded_argc();
-    if (av == 0) { return 0; }
-    var i: i64 = 1;
-    var no_more: i64 = 0;
-    while (i < n) {
-        var tok = load64(av + i * 8);
-        var tlen = strlen(tok);
-        var step: i64 = 1;
-        if (no_more == 0) {
-            if (tlen >= 2) {
-                if (load8(tok) == 45) {
-                    if (load8(tok + 1) == 45) {
-                        if (tlen == 2) { no_more = 1; }
-                        else {
-                            if (streq(tok, "--canonicalize") == 1)          { _rp_mode = FS_REALPATH_REQUIRE_PARENT; }
-                            if (streq(tok, "--canonicalize-existing") == 1) { _rp_mode = FS_REALPATH_REQUIRE_ALL; }
-                            if (streq(tok, "--canonicalize-missing") == 1)  { _rp_mode = FS_REALPATH_ALLOW_MISSING; }
-                            if (streq(tok, "--logical") == 1)               { _rp_how = RP_LOGICAL; }
-                            if (streq(tok, "--physical") == 1)              { _rp_how = RP_PHYSICAL; }
-                            if (streq(tok, "--strip") == 1)                 { _rp_how = RP_STRIP; }
-                            if (streq(tok, "--no-symlinks") == 1)           { _rp_how = RP_STRIP; }
-                            # ⚠ `--relative-to=DIR` keeps its value in the token,
-                            # so only the bare spelling skips one.
-                            if (kriya_long_type(_rp_spec, tok + 2, tlen - 2) > 0) { step = 2; }
-                        }
-                    } else {
-                        var k: i64 = 1;
-                        while (k < tlen) {
-                            var c = load8(tok + k);
-                            if (c == 69)  { _rp_mode = FS_REALPATH_REQUIRE_PARENT; }
-                            if (c == 101) { _rp_mode = FS_REALPATH_REQUIRE_ALL; }
-                            if (c == 109) { _rp_mode = FS_REALPATH_ALLOW_MISSING; }
-                            if (c == 76)  { _rp_how = RP_LOGICAL; }
-                            if (c == 80)  { _rp_how = RP_PHYSICAL; }
-                            if (c == 115) { _rp_how = RP_STRIP; }
-                            if (kriya_short_type(_rp_spec, c) > 0) { step = 2; }
-                            k = k + 1;
-                        }
-                    }
-                }
-            }
-        }
-        i = i + step;
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_rp_spec);
+    while (o >= 0) {
+        if (o == _rp_bigE_idx) { _rp_mode = FS_REALPATH_REQUIRE_PARENT; }
+        elif (o == _rp_e_idx) { _rp_mode = FS_REALPATH_REQUIRE_ALL; }
+        elif (o == _rp_m_idx) { _rp_mode = FS_REALPATH_ALLOW_MISSING; }
+        elif (o == _rp_bigL_idx) { _rp_how = RP_LOGICAL; }
+        elif (o == _rp_bigP_idx) { _rp_how = RP_PHYSICAL; }
+        elif (o == _rp_s_idx || o == _rp_nosym_idx) { _rp_how = RP_STRIP; }
+        o = kriya_opt_next(_rp_spec);
     }
     return 0;
 }
 
-# The existence rule under `-s`, applied to the LEXICAL text with its trailing
-# slash intact. ⛔ NOT "only -e checks something": `-E` forgives ENOENT and
-# nothing else, so `-s -E cycA` is ELOOP and `-s -E file/q` is ENOTDIR while
-# `-s -E no/such/thing` succeeds. ⚠ It is `stat`, not `lstat` — `-s -e dangling`
-# is ENOENT — and the trailing slash is what makes `-s -E flink/` ENOTDIR.
-# `p` with one trailing slash appended. ⚠ Written out rather than reaching for
-# `path_join(p, "")`, whose contract says nothing about an empty right operand.
-fn _rp_with_slash(p): i64 {
-    var n = strlen(p);
-    var out = alloc(n + 2);
-    memcpy(out, p, n);
-    store8(out + n, 47);
-    store8(out + n + 1, 0);
-    return out;
-}
+# The lexical walk's own two buffers (`_fs_room` in fs.cyr): the operand made absolute, and the answer.
+var _rp_abs[2];
+var _rp_out[2];
 
 # ⛔ THE LEXICAL WALK IS NOT `path_normalize`, AND THE DIFFERENCE IS A STAT PER
 # `..`. Collapsing `base/plainfile/..` to `base` as pure text answers a question
@@ -240,163 +179,147 @@ fn _rp_with_slash(p): i64 {
 # ⭐ No per-component stat is needed here — for `-L` the surviving components are
 # re-walked by `fs_realpath`, and the ones that get POPPED are exactly the ones
 # a `..` has already asserted about.
-var _rp_lex_err = 0;
+#
+# `stat` of the path `t` made from the operand `p`. ⚠ `t` starts with the working directory, which can be
+# deeper than a path may be long: for that directory itself, `.`, it is `p` that is asked. A name in it is
+# "too long", as in GNU.
+fn _rp_stat(t, p, st): i64 {
+    var r = fs_fstatat(fs_at_fdcwd(), t, st, 0);
+    if (r != (0 - 36)) { return r; }                       # ENAMETOOLONG
+    var i: i64 = 0;
+    while (load8(p + i) != 0) {
+        if (load8(p + i) == 46) { if (load8(p + i + 1) == 46) { return r; } }
+        elif (load8(p + i) != 47) { return r; }
+        i = i + 1;
+    }
+    return fs_fstatat(fs_at_fdcwd(), p, st, 0);
+}
 
+# The path, good until the next call and with room for one more byte, or a negative errno.
 fn _rp_lex_walk(p, mode): i64 {
-    _rp_lex_err = 0;
-    # ⛔ THE EMPTY STRING IS ENOENT IN EVERY MODE, `-m` INCLUDED. `fs_realpath`
-    # already refuses it, so the non-strip paths were right; the lexical walk
-    # bypasses `fs_realpath` and would have answered the CWD instead — the exact
-    # "an unset shell variable silently became `.`" failure this project keeps
-    # removing.
-    if (p == 0)        { _rp_lex_err = 0 - 2; return 0; }
-    if (load8(p) == 0) { _rp_lex_err = 0 - 2; return 0; }
+    # ⛔ THE EMPTY STRING IS ENOENT IN EVERY MODE, `-m` INCLUDED, as in `fs_realpath`: the walk
+    # would answer the working directory for it, so an unset shell variable silently became `.`.
+    if (load8(p) == 0) { return 0 - 2; }
     var abs = p;
     if (path_is_absolute(p) == 0) {
-        var cwd_buf[4096];
-        var cn = k_getcwd(&cwd_buf, 4096);
-        if (cn < 0) { _rp_lex_err = cn; return 0; }
-        abs = path_join(&cwd_buf, p);
+        var cwd = fs_getcwd();
+        if (cwd < 0) { return cwd; }
+        var cl = strlen(cwd);
+        if (_fs_put(&_rp_abs, 0, cwd, cl) == 0) { return 0 - 12; }
+        if (_fs_put(&_rp_abs, cl, "/", 1) == 0) { return 0 - 12; }
+        abs = _fs_put(&_rp_abs, cl + 1, p, strlen(p));
+        if (abs == 0) { return 0 - 12; }
     }
     var alen = strlen(abs);
-    var out = alloc(alen + 2);
+    var out = _fs_room(&_rp_out, 0, alen + 3);
+    if (out == 0) { return 0 - 12; }
     store8(out, 47);
     store8(out + 1, 0);
     var oi: i64 = 1;
     var i: i64 = 0;
     while (i < alen) {
-        if (load8(abs + i) == 47) {
-            i = i + 1;
-        } else {
-            var se = i;
-            var sc: i64 = 1;
-            while (sc == 1) {
-                var c = load8(abs + se);
-                if (c == 0) { sc = 0; }
-                else {
-                    if (c == 47) { sc = 0; } else { se = se + 1; }
-                }
-            }
-            var sl = se - i;
-            var is_dot: i64 = 0;
-            var is_dd: i64 = 0;
-            if (sl == 1) {
-                if (load8(abs + i) == 46) { is_dot = 1; }
-            }
-            if (sl == 2) {
-                if (load8(abs + i) == 46) {
-                    if (load8(abs + i + 1) == 46) { is_dd = 1; }
-                }
-            }
-            # ⛔ `.` IS A DIRECTORY ASSERTION TOO, and dropping it as a no-op is
-            # how `-s d/f/.` answered the FILE with exit 0 while `-P d/f/.`
-            # correctly refused — kriya disagreeing with kriya. Worse,
-            # `-L dang/.` printed `/…/nowhere`, a path that does not exist, at
-            # exit 0. ⚠ Same rule as `..`: the accumulated path must exist and
-            # be a directory, and ALLOW_MISSING asserts nothing.
-            var needs_dir: i64 = 0;
-            if (is_dot == 1) { needs_dir = 1; }
-            if (is_dd == 1)  { needs_dir = 1; }
-            if (needs_dir == 1) {
-                if (mode != FS_REALPATH_ALLOW_MISSING) {
-                    var dst[144];
-                    var dr = fs_fstatat(fs_at_fdcwd(), out, &dst, 0);
-                    if (dr != 0) { _rp_lex_err = dr; return 0; }
-                    if (fs_is_dir(&dst) == 0) { _rp_lex_err = 0 - 20; return 0; }
-                }
-            }
-            if (is_dot == 1) {
-                i = se;
-            } else {
-                if (is_dd == 1) {
-                    oi = _fs_strip_last_component(out, oi);
-                    i = se;
-                } else {
-                    if (oi > 1) {
-                        store8(out + oi, 47);
-                        oi = oi + 1;
-                    }
-                    memcpy(out + oi, abs + i, sl);
-                    oi = oi + sl;
-                    store8(out + oi, 0);
-                    i = se;
-                }
-            }
+        var se = i;
+        while (load8(abs + se) != 0 && load8(abs + se) != 47) { se = se + 1; }
+        var sl = se - i;
+        var is_dot: i64 = 0;
+        var is_dd: i64 = 0;
+        if (sl == 1 && load8(abs + i) == 46) { is_dot = 1; }
+        if (sl == 2 && load8(abs + i) == 46 && load8(abs + i + 1) == 46) { is_dd = 1; }
+        # ⛔ `.` IS A DIRECTORY ASSERTION TOO, and dropping it as a no-op is
+        # how `-s d/f/.` answered the FILE with exit 0 while `-P d/f/.`
+        # correctly refused — kriya disagreeing with kriya. Worse,
+        # `-L dang/.` printed `/…/nowhere`, a path that does not exist, at
+        # exit 0. ⚠ Same rule as `..`: the accumulated path must exist and
+        # be a directory, and ALLOW_MISSING asserts nothing.
+        # ⚠ ONLY AS THE LAST COMPONENT (1.9.5): GNU answers `/…/nope/x` for `-s nope/./x`, as it
+        # does for `-s nope/x`, and refuses `nope/.`.
+        var needs_dir: i64 = is_dd;
+        if (is_dot == 1) {
+            var q = se;
+            while (load8(abs + q) == 47) { q = q + 1; }
+            if (load8(abs + q) == 0) { needs_dir = 1; }
         }
+        if (needs_dir == 1 && mode != FS_REALPATH_ALLOW_MISSING) {
+            var dst[144];
+            var dr = _rp_stat(out, p, &dst);
+            if (dr != 0) { return dr; }
+            if (fs_is_dir(&dst) == 0) { return 0 - 20; }
+        }
+        if (is_dd == 1) {
+            oi = _fs_strip_last_component(out, oi);
+        } elif (sl > 0 && is_dot == 0) {
+            if (oi > 1) {
+                store8(out + oi, 47);
+                oi = oi + 1;
+            }
+            memcpy(out + oi, abs + i, sl);
+            oi = oi + sl;
+            store8(out + oi, 0);
+        }
+        i = se + 1;
     }
     return out;
 }
 
-fn _rp_strip_exists(p, had_slash, mode): i64 {
-    if (mode == FS_REALPATH_ALLOW_MISSING) { return 0; }
-    var probe = p;
-    if (had_slash == 1) { probe = _rp_with_slash(p); }
-    var st[144];
-    var rc = fs_fstatat(fs_at_fdcwd(), probe, &st, 0);
-    if (rc == 0) { return 0; }
-    if (mode == FS_REALPATH_REQUIRE_ALL) { return rc; }
-    # REQUIRE_PARENT: ENOENT alone is forgiven.
-    if (rc == 0 - 2) { return 0; }
-    return rc;
+# One operand, canonicalised under the (how, mode) pair: the path, good until the
+# next call, or a negative errno.
+fn _rp_canon(p, mode): i64 {
+    if (_rp_how == RP_PHYSICAL) { return fs_realpath(p, mode); }
+    var t = _rp_lex_walk(p, mode);
+    if (t < 0) { return t; }
+    # ⛔ The walk drops a trailing slash, and the slash is a directory assertion, so it is put back
+    # before the path is looked at.
+    var n = strlen(t);
+    var plen = strlen(p);
+    if (plen > 1 && load8(p + plen - 1) == 47) {
+        store8(t + n, 47);
+        store8(t + n + 1, 0);
+    }
+    if (_rp_how == RP_LOGICAL) { return fs_realpath(t, mode); }
+    # ⛔ Under `-s`, NOT "only -e checks something": `-E` forgives ENOENT and
+    # nothing else, so `-s -E cycA` is ELOOP and `-s -E file/q` is ENOTDIR while
+    # `-s -E no/such/thing` succeeds. ⚠ It is `stat`, not `lstat` — `-s -e dangling`
+    # is ENOENT — and the trailing slash is what makes `-s -E flink/` ENOTDIR.
+    if (mode != FS_REALPATH_ALLOW_MISSING) {
+        var st[144];
+        var r = _rp_stat(t, p, &st);
+        if (mode == FS_REALPATH_REQUIRE_PARENT && r == (0 - 2)) { r = 0; }
+        if (r != 0) { return r; }
+    }
+    store8(t + n, 0);
+    return t;
 }
 
-# One operand, canonicalised under the (how, mode) pair. Writes a cstring into
-# `out_buf`; returns its length, or a negative errno.
-fn _rp_canon(p, mode, out_buf, out_bufsize): i64 {
-    if (_rp_how == RP_STRIP) {
-        var plen = strlen(p);
-        var had_slash: i64 = 0;
-        if (plen > 1) {
-            if (load8(p + plen - 1) == 47) { had_slash = 1; }
-        }
-        var t = _rp_lex_walk(p, mode);
-        if (t == 0) { return _rp_lex_err; }
-        var xr = _rp_strip_exists(t, had_slash, mode);
-        if (xr < 0) { return xr; }
-        var tl = strlen(t);
-        if (tl >= out_bufsize) { return 0 - 36; }
-        memcpy(out_buf, t, tl + 1);
-        return tl;
-    }
-    if (_rp_how == RP_LOGICAL) {
-        # ⚠ `fs_path_absolute` IS the logical half — cwd-join plus a purely
-        # textual `.`/`..` collapse — so `-L` is that, then the ordinary walk.
-        # ⛔ It also DROPS a trailing slash, and the slash is a directory
-        # assertion, so it is put back before the walk sees it.
-        var plen2 = strlen(p);
-        var lp = _rp_lex_walk(p, mode);
-        if (lp == 0) { return _rp_lex_err; }
-        if (plen2 > 1) {
-            if (load8(p + plen2 - 1) == 47) { lp = _rp_with_slash(lp); }
-        }
-        return fs_realpath(lp, mode, out_buf, out_bufsize);
-    }
-    return fs_realpath(p, mode, out_buf, out_bufsize);
-}
-
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
 fn _rp_report(operand, errno): i64 { return errmsg_report("realpath", operand, errno); }
+
+# The directory `dir` of `--relative-to` or `--relative-base`, made canonical; 0 after reporting why
+# it cannot be. With `need_dir` 1 it has to be a directory.
+fn _rp_dir(dir, mode, need_dir): i64 {
+    var c = _rp_canon(dir, mode);
+    if (c < 0) { _rp_report(dir, 0 - c); return 0; }
+    if (need_dir == 1) {
+        var st[144];
+        var r = fs_fstatat(fs_at_fdcwd(), c, &st, 0);
+        if (r == 0) {
+            if (fs_is_dir(&st) == 0) { r = 0 - 20; }
+        }
+        if (r != 0) { _rp_report(dir, 0 - r); return 0; }
+    }
+    return str_copy(c);
+}
 
 fn cmd_realpath(start: i64): i64 {
     _rp_init_spec();
     if (kriya_args_parse(_rp_spec, start) != 0) {
-        k_write( 2, "kriya realpath: error: bad option (see ADR 0002 for accepted syntax)\n", 69);
         return EXIT_USAGE;
     }
 
     var npos = flags_positional_count(_rp_spec);
-    if (npos < 1) {
-        k_write( 2, "kriya realpath: error: missing operand\n", 39);
-        return EXIT_USAGE;
-    }
+    if (npos < 1) { return report_usage("realpath", "missing operand", 0); }
 
     var quiet: i64 = 0;
     if (flags_get_bool(_rp_spec, _rp_q_idx) == 1) { quiet = 1; }
-    var zero: i64 = 0;
-    if (flags_get_bool(_rp_spec, _rp_z_idx) == 1) { zero = 1; }
+    var zero = flags_get_bool(_rp_spec, _rp_z_idx);
     _rp_scan_order();
     var mode = _rp_mode;
 
@@ -409,8 +332,8 @@ fn cmd_realpath(start: i64): i64 {
     # exits 1 without emitting either operand. Reporting it per operand would
     # print the same line N times and still get the exit code right, which is
     # exactly the kind of nearly-correct that shows up in a diff of two runs.
-    var to_buf = alloc(16384);
-    var base_buf = alloc(16384);
+    var to_path = 0;
+    var base_path = 0;
     # ⚠ `-e` ALSO REQUIRES EACH DIR TO BE A DIRECTORY, and only `-e`.
     # `realpath -e --relative-base=somefile X` is "Not a directory" under GNU
     # while `-E` and `-m` accept a regular file there. ⛔ The check applies to
@@ -422,47 +345,17 @@ fn cmd_realpath(start: i64): i64 {
     # ⚠ `--relative-to` IS DIAGNOSED FIRST WHATEVER THE ARGV ORDER. With both
     # unresolvable, GNU prints only the `--relative-to` line, in either ordering.
     if (rel_to != 0) {
-        var tn = _rp_canon(rel_to, mode, to_buf, 16384);
         # ⚠ `-q` DOES NOT SUPPRESS THIS ONE. GNU's `-q` is "suppress most error
         # messages" and the DIR failure is the exception — it aborts the whole
         # run before any operand is printed, so swallowing it leaves the caller
         # with no output and no reason.
-        if (tn < 0) {
-            _rp_report(rel_to, 0 - tn);
-            return EXIT_FAILURE;
-        }
-        if (need_dir == 1) {
-            var tst[144];
-            var tr = fs_fstatat(fs_at_fdcwd(), to_buf, &tst, 0);
-            if (tr != 0) {
-                _rp_report(rel_to, 0 - tr);
-                return EXIT_FAILURE;
-            }
-            if (fs_is_dir(&tst) == 0) {
-                _rp_report(rel_to, 20);
-                return EXIT_FAILURE;
-            }
-        }
+        to_path = _rp_dir(rel_to, mode, need_dir);
+        if (to_path == 0) { return EXIT_FAILURE; }
         have_to = 1;
     }
     if (rel_base != 0) {
-        var bn = _rp_canon(rel_base, mode, base_buf, 16384);
-        if (bn < 0) {
-            _rp_report(rel_base, 0 - bn);
-            return EXIT_FAILURE;
-        }
-        if (need_dir == 1) {
-            var bst[144];
-            var br = fs_fstatat(fs_at_fdcwd(), base_buf, &bst, 0);
-            if (br != 0) {
-                _rp_report(rel_base, 0 - br);
-                return EXIT_FAILURE;
-            }
-            if (fs_is_dir(&bst) == 0) {
-                _rp_report(rel_base, 20);
-                return EXIT_FAILURE;
-            }
-        }
+        base_path = _rp_dir(rel_base, mode, need_dir);
+        if (base_path == 0) { return EXIT_FAILURE; }
         have_base = 1;
     }
 
@@ -473,7 +366,7 @@ fn cmd_realpath(start: i64): i64 {
     var to_under_base: i64 = 1;
     if (have_to == 1) {
         if (have_base == 1) {
-            to_under_base = path_is_under(base_buf, to_buf);
+            to_under_base = path_is_under(base_path, to_path);
         }
     }
 
@@ -482,33 +375,30 @@ fn cmd_realpath(start: i64): i64 {
     var term_buf[2];
     store8(&term_buf, term_byte);
 
-    var out_buf = alloc(16384);
     var any_failed: i64 = 0;
     var i: i64 = 0;
     while (i < npos) {
         var p = flags_positional(_rp_spec, i);
-        var n = _rp_canon(p, mode, out_buf, 16384);
-        if (n < 0) {
-            if (quiet == 0) { _rp_report(p, 0 - n); }
+        var out = _rp_canon(p, mode);
+        if (out < 0) {
+            if (quiet == 0) { _rp_report(p, 0 - out); }
             any_failed = 1;
         } else {
-            var emit = out_buf;
+            var emit = out;
             var relative: i64 = 0;
             if (have_base == 1) {
-                if (path_is_under(base_buf, out_buf) == 1) {
+                if (path_is_under(base_path, out) == 1) {
                     if (to_under_base == 1) { relative = 1; }
                 }
             } else {
                 if (have_to == 1) { relative = 1; }
             }
             if (relative == 1) {
-                if (have_to == 1) { emit = path_relative(to_buf, out_buf); }
-                else              { emit = path_relative(base_buf, out_buf); }
+                if (have_to == 1) { emit = path_relative(to_path, out); }
+                else              { emit = path_relative(base_path, out); }
             }
             # ⭐ Quoted on a terminal (GNU 9.12), never under -z.
-            var rp_raw: i64 = 0;
-            if (load8(&term_buf) == 0) { rp_raw = 1; }
-            quote_tty_write(emit, strlen(emit), rp_raw);
+            quote_tty_write(emit, strlen(emit), zero);
             k_write( 1, &term_buf, 1);
         }
         i = i + 1;

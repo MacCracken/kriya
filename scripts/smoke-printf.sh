@@ -327,13 +327,15 @@ done
 # GNU write two gigabytes per case, and on 9.4–9.11 GNU's answer is the old bug.
 pf_big() {  # pf_big <name> <bytes> <last four bytes, hex> <format> <arg...>
     name=$1; wb=$2; wt=$3; shift 3
-    rm -f "$T/pff"; mkfifo "$T/pff"
-    wc -c < "$T/pff" > "$T/pfc" &
-    wpid=$!
-    { timeout 60 "$BIN" printf "$@" 2>/dev/null; echo $? > "$T/pfr"; } | tee "$T/pff" | tail -c 4 > "$T/pft"
-    wait "$wpid"
-    expect_eq "$name" "0 $wb $wt" \
-        "$(cat "$T/pfr") $(tr -d ' ' < "$T/pfc") $(od -An -tx1 "$T/pft" | tr -d ' \n')"
+    got=$({ timeout 100 "$BIN" printf "$@" 2>/dev/null; echo $? > "$T/pfr"; } | python3 -I -c '
+import os
+n, last = 0, b""
+while True:
+    b = os.read(0, 1 << 20)
+    if not b: break
+    n += len(b); last = (last + b[-4:])[-4:]
+print(n, last.hex())')
+    expect_eq "$name" "0 $wb $wt" "$(cat "$T/pfr") $got"
 }
 pf_big '%2147483646d'      2147483646 20202035 '%2147483646d' 5
 pf_big '%-2147483646d'     2147483646 20202020 '%-2147483646d' 5
@@ -442,6 +444,8 @@ same "...and a tie that stays one"     '%a\n' "${_half}${_tail}"
 # ⚠ `nan(` reads its parenthesis only when it closes: GNU stops after `nan` here.
 same "read: [nan(ab-]"           '%e|\n' 'nan(ab-'
 same "char constant with junk"  '%f\n' "'abc"
+expect_eq "...with a warning, and one alone without" "1 0" \
+    "$("$BIN" printf '%f' "'abc" 2>&1 >/dev/null | wc -l | tr -d ' ') $("$BIN" printf '%f' "'a" 2>&1 >/dev/null | wc -l | tr -d ' ')"
 same "a missing argument is 0"  '%f|%e|%a|\n'
 same "* width and precision"    '%*.*f|%-*f|%*f|\n' 10 3 3.14159 8 2.5 -8 2.5
 same "length modifiers"         '%Lf|%lf|%hf|%jf|%10.3Lf|\n' 1 2 3 4 5
@@ -494,6 +498,71 @@ npos "past the arguments"      '|'             '%5$s|' a
 npos "one argument, two uses"  '5-5|'          '%1$s-%1$d|' 5
 same "%0\$ is invalid"          '%0$s|' a
 same "%1\$% is invalid"         '%1$%|' a
+
+# --- 1.9.5: \uHHHH and \UHHHHHHHH ---
+# ⚠ kriya writes UTF-8 whatever the locale. GNU does under a UTF-8 one, so that is the oracle's, where
+# the host has it; the bytes are asserted as well, for the hosts that do not.
+u8() {   # u8 <name> <octal bytes, and what follows> <format> <arg...>
+    _n=$1; _x=$2; shift 2
+    expect_eq "$_n" "$("$GNU" '%b' "$_x" | od -An -b)" "$("$BIN" printf "$@" 2>/dev/null | od -An -b)"
+    if [ "$(LC_ALL=C.UTF-8 "$GNU" '\u00e9' | od -An -b | tr -d ' ')" = 303251 ]; then
+        mrc=0; "$BIN" printf "$@" > "$T/m" 2>/dev/null || mrc=$?
+        grc=0; LC_ALL=C.UTF-8 "$GNU" "$@" > "$T/g" 2>/dev/null || grc=$?
+        expect_eq "$_n, as GNU" "$(cksum < "$T/g") $grc" "$(cksum < "$T/m") $mrc"
+    fi
+}
+u8 '\u00e9'            '\0303\0251'            '\u00e9'
+u8 '\u0024 and \u0041' '$A'                    '\u0024\u0041'
+u8 '\u0000'            '\0000'                 '\u0000'
+u8 '\u00e9a takes four digits' '\0303\0251a'   '\u00e9a'
+u8 '\u07ff \u0800'     '\0337\0277\0340\0240\0200' '\u07ff\u0800'
+u8 '\u20AC'            '\0342\0202\0254'       '\u20AC'
+u8 '\uffff'            '\0357\0277\0277'       '\uffff'
+u8 '\U0001F600'        '\0360\0237\0230\0200'  '\U0001F600'
+u8 '\U0010ffff'        '\0364\0217\0277\0277'  '\U0010ffff'
+u8 '%b \u00e9'         '\0303\0251|'           '%b|' '\u00e9'
+u8 'past U+10FFFF comes back' '\\U00110000|'   '\U00110000|'
+u8 '...in upper case'  '\\UABCDEF01|'          '\Uabcdef01|'
+u8 'a surrogate stops' 'a'                     'a\ud800b'
+u8 '...the last one'   'a'                     'a\udfffb'
+u8 '...and in %b'      ''                      '%b' '\ud800'
+u8 'too few digits'    'a'                     'a\u12'
+u8 '...and for \U'     'a'                     'a\U1234567'
+u8 '...followed by text' ''                    '\u00eg'
+u8 'the bytes around a surrogate' '\0355\0237\0277\0356\0200\0200' '\ud7ff\ue000'
+expect_exit 'printf \ud800 fails' 1 "$BIN" printf '\ud800'
+expect_eq   'printf \ud800 says' "kriya printf: '\\ud800': invalid universal character name" \
+            "$("$BIN" printf '\ud800' 2>&1)"
+expect_exit 'printf \u12 fails'   1 "$BIN" printf '\u12'
+
+# --- 1.9.5: 0b, binary, as in C23 ---
+# ⚠ glibc 2.38 and later read it (GNU 9.12's host here); an older oracle stops at the `b`, so PROBED.
+GNU_BIN=0
+[ "$("$GNU" %d 0b11 2>/dev/null)" = 3 ] && GNU_BIN=1
+b2() {   # b2 <number> <what %d prints> <exit status>
+    rc=0; got=$("$BIN" printf '%d|' "$1" 2>/dev/null) || rc=$?
+    expect_eq "%d $1" "$2| $3" "$got $rc"
+    [ "$GNU_BIN" = 0 ] || same "%d $1, as GNU" '%d|%x|' "$1" "$1"
+}
+b2 0b101 5 0
+b2 0B101 5 0
+b2 -0b11 -3 0
+b2 +0b1 1 0
+b2 ' 0b10' 2 0
+b2 0b 0 1
+b2 0b2 0 1
+b2 0b102 2 1
+b2 0b0 0 0
+b2 "0b$("$GNU" '%063d' 0 | tr 0 1)" 9223372036854775807 0
+b2 "0b$("$GNU" '%064d' 0 | tr 0 1)" 9223372036854775807 1
+b2 "-0b1$("$GNU" '%063d' 0)" -9223372036854775808 0
+
+# The help said for five releases that floats and %q were not there.
+case $("$BIN" printf --help) in
+    *"not implemented"*) expect_eq "printf --help knows its conversions" "yes" "no" ;;
+    *%q*%g*|*%g*%q*)     expect_eq "printf --help knows its conversions" "yes" "yes" ;;
+    *)                   expect_eq "printf --help names %g and %q" "yes" "no" ;;
+esac
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

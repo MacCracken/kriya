@@ -32,6 +32,10 @@
 # ⚠ NO DESTINATION MEANS NO BACKUP. `cp -b src dst` with no `dst` makes no
 # backup file at all — there is nothing to move out of the way.
 #
+# ⚠ A NAME LONGER THAN A DIRECTORY TAKES IS CUT SHORT (1.9.5): 254 bytes of it and `~`, whatever the suffix.
+# Only `simple` fails, as in GNU. ⛔ And a cut name that is taken is refused, not replaced, whatever the control:
+# it can be the first backup, the file itself, the source, or the backup of another long name.
+#
 # ⭐ ENVIRONMENT: `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` are honoured, per
 # [ADR 0017](../../docs/adr/0017-environment-variables-configure-features-the-caller-turned-on.md).
 # Both are INERT without `-b`/`-S` — measured, in all three utilities — which is
@@ -113,131 +117,302 @@ fn backup_resolve(b_given, control_str, suffix_str): i64 {
     # ⚠ THE SUFFIX IS ONLY EVER USED BY A SIMPLE BACKUP. `--backup=numbered
     # -S .bak` writes `dst.~1~` — measured — so resolving it here costs nothing
     # and misapplying it would be silent.
+    var sfx = suffix_str;
+    if (sfx == 0) { sfx = getenv("SIMPLE_BACKUP_SUFFIX"); }
     _backup_suffix = "~";
-    var sbs = getenv("SIMPLE_BACKUP_SUFFIX");
-    if (sbs != 0) {
-        if (load8(sbs) != 0) { _backup_suffix = sbs; }
-    }
-    if (suffix_str != 0) {
-        # ⚠ AN EMPTY `-S ''` FALLS BACK TO THE DEFAULT rather than producing a
-        # backup that IS the destination. Measured: `cp -b -S '' src dst` gives
-        # `dst~`.
-        if (load8(suffix_str) != 0) { _backup_suffix = suffix_str; }
+    # ⚠ AN EMPTY SUFFIX IS THE DEFAULT ONE, rather than producing a backup that IS the destination:
+    # `cp -b -S '' src dst` gives `dst~`. ⛔ So is one with a name after a `/` in it (1.9.5), as in GNU: it
+    # named a file in another directory, and the variable can be set by whoever wrote the environment.
+    # ⚠ `-S x/` stands, and `dst` cannot be moved to `dstx/`: refused, as in GNU.
+    if (sfx != 0) {
+        var sn = strlen(sfx);
+        while (sn > 1 && load8(sfx + sn - 1) == 47) { sn = sn - 1; }
+        if (sn > 0 && memchr(sfx, 47, sn) < 0) { _backup_suffix = sfx; }
     }
     return _backup_control;
 }
 
+# The three options of `cp`, `mv` and `ln`, off the command line just parsed: 0, or the exit status once
+# reported. ⚠ `--backup` alone is `-b` (1.9.5: it took the next operand for its CONTROL), and after a
+# `--backup=numbered` it leaves that as it was, as in GNU.
+#
+# ⛔ RESOLVED ONCE, BEFORE ANY OPERAND IS TOUCHED. An invalid control name is a usage error and GNU copies
+# nothing: `VERSION_CONTROL=bogus cp -b src dst` leaves the destination unchanged. Resolving per operand
+# would back some of them up and then fail.
+fn backup_options(util, spec, b_idx, bk_idx, s_idx): i64 {
+    var control = 0;
+    kriya_opt_rewind();
+    var o = kriya_opt_next(spec);
+    while (o >= 0) {
+        if (o == bk_idx && kriya_opt_value() != 0) { control = kriya_opt_value(); }
+        o = kriya_opt_next(spec);
+    }
+    var given = flags_get_bool(spec, b_idx) | flags_get_bool(spec, bk_idx);
+    if (backup_resolve(given, control, flags_get_str(spec, s_idx)) != BACKUP_INVALID) { return 0; }
+    var want = "invalid backup control (want none, off, numbered, t, existing, nil, simple or never)";
+    return report_usage(util, want, 0);
+}
+
 fn backup_control(): i64 { return _backup_control; }
+fn backup_off(): i64     { _backup_control = BACKUP_NONE; return 0; }
 fn backup_suffix(): i64  { if (_backup_suffix == 0) { return "~"; } return _backup_suffix; }
 
-# `path` + `suffix`, heap-allocated.
-fn _backup_join(path, suffix): i64 {
-    var pl = strlen(path);
-    var sl = strlen(suffix);
-    var out = alloc(pl + sl + 1);
-    memcpy(out, path, pl);
-    memcpy(out + pl, suffix, sl);
-    store8(out + pl + sl, 0);
-    return out;
-}
+# The backup's name and the directory scanned for it, each in one growing buffer: a `cp -Rb` makes one
+# per file, and `alloc` gives nothing back.
+var _backup_nb[2];
+var _backup_db[2];
+var _backup_cut: i64 = 0;         # 1 when the name in `_backup_nb` was cut short
 
-# `dir/base.~N~`, heap-allocated.
-fn _backup_numbered_name(path, n): i64 {
-    var pl = strlen(path);
-    var digits[24];
-    var i: i64 = 23;
-    store8(&digits + i, 0);
-    var v = n;
-    if (v == 0) { i = i - 1; store8(&digits + i, 48); }
-    while (v > 0) {
-        i = i - 1;
-        store8(&digits + i, 48 + (v - (v / 10) * 10));
-        v = v / 10;
+enum BackupMax { BACKUP_NAME_MAX = 255; }
+
+# `path` without its trailing slashes, then the `n` bytes at `tail`. A name over 255 bytes is cut to end in
+# `~`, but not under `simple`, which fails, as in GNU. ⚠ GNU cuts one or two bytes early at times, names that
+# would have fitted; a cut name can be the backup of another file, so kriya does not.
+fn _backup_put(path, tail, n): i64 {
+    var at = path_basename_ptr(path) - path;
+    var bl = path_basename_len(path);
+    _backup_cut = 0;
+    if (bl + n > BACKUP_NAME_MAX && _backup_control != BACKUP_SIMPLE) {
+        _backup_cut = 1;
+        if (bl > BACKUP_NAME_MAX - 1) { bl = BACKUP_NAME_MAX - 1; }
+        tail = "~";
+        n = 1;
     }
-    var dl = 23 - i;
-    var out = alloc(pl + dl + 4);
-    memcpy(out, path, pl);
-    store8(out + pl, 46);          # '.'
-    store8(out + pl + 1, 126);     # '~'
-    memcpy(out + pl + 2, &digits + i, dl);
-    store8(out + pl + 2 + dl, 126);
-    store8(out + pl + 3 + dl, 0);
-    return out;
+    _fs_put(&_backup_nb, 0, path, at + bl);
+    return _fs_put(&_backup_nb, at + bl, tail, n);
 }
 
-fn _backup_exists(path): i64 {
-    var st[144];
-    if (fs_lstat_at(0 - 100, path, &st) == 0) { return 1; }
-    return 0;
-}
-
-# Highest N for which `path.~N~` exists, or 0 when none do.
-#
-# ⛔ PROBED, NOT ENUMERATED. Reading the directory would need a readdir plus a
-# name match per entry, and the answer only has to be "highest + 1" — so this
-# walks upward from 1 and stops at the first gap-free ceiling. ⚠ That is NOT the
-# same as GNU's answer when the numbers have a HOLE: with `dst.~1~` and
-# `dst.~3~` present GNU writes `dst.~4~`, so a walk that stopped at the first
-# missing number would write `dst.~2~` and silently reuse a slot the user can
-# still see. The scan therefore continues past a gap up to a bounded horizon.
-fn _backup_highest(path): i64 {
+# The highest N of a `BASE.~N~` beside `path` in `dirfd`, 0 when there is none, or a negative errno.
+# ⭐ THE DIRECTORY IS READ ONCE (1.9.5). The numbers were tried one by one with an `lstat` each, up to
+# 1,000 misses in a row: 1,000 calls and 200 KB per file backed up, and a `d.~1500~` left alone was
+# not seen, so `d~`, a backup too, was overwritten.
+fn _backup_highest(dirfd, path): i64 {
+    var base = path_basename_ptr(path);
+    var bl = path_basename_len(path);
+    # `wk_openat`, because `cp -R` may hold the last descriptor.
+    var fd = wk_openat(dirfd, fs_parent_path(path), FS_O_DIRECTORY | FS_O_CLOEXEC, 0);
+    if (fd == (0 - 23) || fd == (0 - 24)) { return fd; }   # ENFILE, EMFILE
     var highest: i64 = 0;
-    var n: i64 = 1;
-    var misses: i64 = 0;
-    # ⚠ The horizon is what keeps this bounded on a directory with a stray
-    # `dst.~9999999~`: 1,000 consecutive misses past the highest hit is far more
-    # slack than any real backup set, and the cost is paid only under `-b`.
-    while (misses < 1000) {
-        var cand = _backup_numbered_name(path, n);
-        if (_backup_exists(cand) == 1) {
-            highest = n;
-            misses = 0;
-        } else {
-            misses = misses + 1;
+    if (fd < 0) {
+        # ⚠ Files can be made and renamed in a directory that cannot be read: the numbers are tried there. GNU
+        # takes it for one without numbered backups, and replaces the `dst~` it has.
+        var st[144];
+        while (fs_lstat_at(dirfd, _backup_numbered_name(path, highest + 1), &st) == 0) {
+            if (_backup_cut == 1) { return highest; }      # every number makes the same name
+            highest = highest + 1;
         }
-        n = n + 1;
+        return highest;
     }
+    var buf = _fs_room(&_backup_db, 0, 32768);
+    var nb: i64 = 1;
+    while (nb > 0) {
+        nb = fs_getdents64(fd, buf, 32768);
+        var off: i64 = 0;
+        while (off < nb) {
+            var n = _backup_number(fs_dent_name(buf + off), base, bl);
+            if (n > highest) { highest = n; }
+            off = off + fs_dent_reclen(buf + off);
+        }
+    }
+    fs_close(fd);
+    if (nb < 0) { return nb; }
     return highest;
 }
 
-# The name a backup of `dst` would take under the resolved control, or 0 when no
-# backup is called for.
-fn backup_name_for(dst): i64 {
-    if (_backup_control == BACKUP_NONE)    { return 0; }
-    if (_backup_control == BACKUP_INVALID) { return 0; }
-    # ⚠ Nothing to move out of the way. Measured: GNU makes no backup file when
-    # the destination does not exist.
-    #
-    # ⚠ NO CURRENT CALLER REACHES THIS — all three utilities hook the backup
-    # inside their own "destination exists" branch, because the ordering against
-    # `-n` and `-i` has to be theirs. Mutation-testing found it: inverting this
-    # line leaves the whole suite green. It stays because it is the helper's
-    # documented contract ("returns 0 when no backup is called for") and the
-    # next caller may not have an existence check of its own — but it is
-    # belt-and-braces, not a live guard, and the comment says so rather than
-    # letting a reader assume a test stands behind it.
-    if (_backup_exists(dst) == 0) { return 0; }
-
-    if (_backup_control == BACKUP_SIMPLE) {
-        return _backup_join(dst, backup_suffix());
+# The N of `name` when it is the `bl` bytes at `base`, then `.~N~`; 0 when it is not.
+fn _backup_number(name, base, bl): i64 {
+    var nl = strlen(name);
+    if (nl < bl + 4) { return 0; }
+    if (memeq(name, base, bl) == 0) { return 0; }
+    if (load8(name + bl) != 46)      { return 0; }
+    if (load8(name + bl + 1) != 126) { return 0; }
+    if (load8(name + nl - 1) != 126) { return 0; }
+    if (load8(name + bl + 2) == 48)  { return 0; }         # no leading zero
+    var v: i64 = 0;
+    var i = bl + 2;
+    while (i < nl - 1) {
+        var c = load8(name + i);
+        if (c < 48) { return 0; }
+        if (c > 57) { return 0; }
+        if (v < 100000000000000000) { v = v * 10 + (c - 48); }     # past that it is no longer exact
+        i = i + 1;
     }
-    var highest = _backup_highest(dst);
-    if (_backup_control == BACKUP_EXISTING) {
-        # ⚠ ONE QUESTION: does ANY numbered backup exist? `dst~` is not consulted.
-        if (highest == 0) { return _backup_join(dst, backup_suffix()); }
-    }
-    return _backup_numbered_name(dst, highest + 1);
+    return v;
 }
 
-# Move `dst` out of the way. Returns 0 when nothing was needed or the backup
-# succeeded, and a negative errno when the rename failed.
+fn _backup_simple_name(path): i64 {
+    return _backup_put(path, backup_suffix(), strlen(backup_suffix()));
+}
+
+fn _backup_numbered_name(path, n): i64 {
+    var tail[32];
+    memcpy(&tail, ".~", 2);
+    var dl = str_u64_digits(n, 10, 0, &tail + 2);
+    store8(&tail + 2 + dl, 126);
+    return _backup_put(path, &tail, dl + 3);
+}
+
+# The number the next backup of `dst` takes under the resolved control, 0 for a simple one, or -errno.
+fn _backup_next(dirfd, dst): i64 {
+    if (_backup_control == BACKUP_SIMPLE) { return 0; }
+    var highest = _backup_highest(dirfd, dst);
+    if (highest < 0) { return highest; }
+    if (highest > 0) { return highest + 1; }               # `existing`: `dst~` is not consulted
+    if (_backup_control == BACKUP_NUMBERED) { return 1; }
+    return 0;
+}
+
+# The name `backup_make` would move `dst` to, in a buffer the next backup uses again. 0 when the
+# directory cannot be read. For `cp -fb f f`, which copies `f` to it. ⚠ And 0 when the name had to be
+# cut and is taken: it is `f` itself, or another file's.
+fn backup_name(dirfd, dst): i64 {
+    var n = _backup_next(dirfd, dst);
+    if (n < 0) { return 0; }
+    var name = 0;
+    if (n > 0) { name = _backup_numbered_name(dst, n); }
+    else { name = _backup_simple_name(dst); }
+    if (_backup_cut == 1) {
+        var st[144];
+        if (fs_absent(fs_lstat_at(dirfd, name, &st)) == 0) { return 0; }
+    }
+    return name;
+}
+
+# 1 when `src`'s last component is `dst`'s with the simple suffix after it: only then can the source be
+# the backup. Text alone, so that a source with any other name costs `backup_make` no question.
+fn backup_named_like(dst, src): i64 {
+    var sl = strlen(backup_suffix());
+    var dl = path_basename_len(dst);
+    if (path_basename_len(src) != dl + sl) { return 0; }
+    var s = path_basename_ptr(src);
+    if (memeq(s, path_basename_ptr(dst), dl) == 0) { return 0; }
+    return memeq(s + dl, backup_suffix(), sl);
+}
+
+# What `backup_make` answers, with nothing done, when the backup would take the place of a file that
+# must not go: the source itself, or, under `simple`, one that this command has just put there.
+enum BackupResult { BACKUP_IS_SOURCE = 1; BACKUP_IS_OURS = 2; }
+
+# How it asks: the caller's `fn(dirfd, name, st)`, 1 when this command made `name`, whose lstat is `st`.
+# ⛔ `mv -b a/x~ a/x d` MOVED `x~` INTO `d` AND THEN PUT THE BACKUP OF `d/x` OVER IT, exit 0 (1.9.5). GNU does.
+var backup_ours = 0;
+
+var _backup_dirfd: i64 = 0;       # the last backup made, for `backup_undo`
+var _backup_dst  = 0;
+var _backup_name = 0;
+var _backup_twin: i64 = 0;        # 1: its name was the destination's other hard link (`_backup_simple`)
+
+# Forget the last backup: call it at the start of each destination, so that `backup_undo` and
+# `backup_note` speak of this one. The one forgotten, for `backup_again`.
+fn backup_begin(): i64 {
+    var last = _backup_name;
+    _backup_name = 0;
+    return last;
+}
+
+# Back to the backup `last` when the destination it was made for had others inside it (1.9.5: `mv -b` of
+# a directory across file systems could not put its backup back). ⚠ None may have been made meanwhile.
+fn backup_again(last): i64 { _backup_name = last; return 0; }
+
+# Move `dst`, a name in `dirfd`, out of the way under the resolved control. 0 when that is done, or
+# when there is nothing to move; a BackupResult; or a negative errno. `src_st` is the lstat of the file
+# about to take its place, 0 when it cannot be the backup (`backup_named_like`) and to leave the
+# question out (`ln`, as GNU's does).
 #
 # ⛔ RENAME, NOT COPY — measured by inode against GNU for both `cp -b` and
 # `mv -b`. A copy would leave the old destination in place for the caller to
 # clobber, which is a different feature: hard links to it would follow the
 # ORIGINAL rather than the backup.
-fn backup_make(dst): i64 {
-    var name = backup_name_for(dst);
-    if (name == 0) { return 0; }
-    return fs_rename(dst, name);
+#
+# ⛔ THE SOURCE CAN BE THE BACKUP (1.9.5): `cp -b f~ f` and `mv -b f~ f`, the natural way to go back to
+# one, renamed `f` over `f~` first and then had nothing left to copy. Only a simple name can collide.
+#
+# ⚠ The caller calls `backup_undo` when what it made room for fails, and `dst` has to stay valid until
+# then.
+fn backup_make(dirfd, dst, src_st): i64 {
+    _backup_name = 0;
+    _backup_twin = 0;
+    if (_backup_control == BACKUP_NONE) { return 0; }
+    var st[144];
+    var lr = fs_lstat_at(dirfd, dst, &st);
+    if (fs_absent(lr) == 1) { return 0; }
+    if (lr != 0) { return lr; }
+
+    var next = _backup_next(dirfd, dst);
+    if (next < 0) { return next; }
+    if (next == 0) { return _backup_simple(dirfd, dst, &st, src_st); }
+    return _backup_numbered(dirfd, dst, next);
+}
+
+# ...to the first free number from `next` on.
+fn _backup_numbered(dirfd, dst, next): i64 {
+    var r: i64 = 0 - 17;
+    while (r == (0 - 17)) {                                # someone else took that number
+        var nn = _backup_numbered_name(dst, next);
+        r = _backup_done(dirfd, dst, nn, fs_renameat_new(dirfd, dst, dirfd, nn));
+        next = next + 1;
+        if (_backup_cut == 1) { return r; }                # ...or there is none to take
+    }
+    return r;
+}
+
+# ...to its simple name, which replaces an older backup. ⛔ THREE FILES THERE ARE NOT ONE (1.9.5).
+fn _backup_simple(dirfd, dst, dst_st, src_st): i64 {
+    var name = _backup_simple_name(dst);
+    var st[144];
+    var lr = fs_lstat_at(dirfd, name, &st);
+    if (lr != 0 && fs_absent(lr) == 0) { return lr; }      # nobody can say what is there
+    if (lr == 0) {
+        if (src_st != 0) { if (fs_same_file(&st, src_st) == 1) { return BACKUP_IS_SOURCE; } }
+        # A name cut to fit: `dst` itself when that ends in `~`, or the file of any other long name.
+        if (_backup_cut == 1) { return 0 - 36; }           # ENAMETOOLONG
+        # ⚠ rename(2) between two names of one file does nothing and answers 0. The bytes stay under the
+        # backup's name when the other one goes.
+        if (fs_same_file(&st, dst_st) == 1 && fs_nlink(dst_st) > 1 && fs_is_dir(dst_st) == 0) {
+            _backup_twin = 1;
+            return _backup_done(dirfd, dst, name, fs_unlinkat(dirfd, dst, 0));
+        }
+        if (backup_ours != 0) {
+            if (fncall3(backup_ours, dirfd, name, &st) == 1) {
+                # `existing` allows a number, which loses nothing. `simple` has no other name.
+                if (_backup_control == BACKUP_SIMPLE) { return BACKUP_IS_OURS; }
+                return _backup_numbered(dirfd, dst, 1);
+            }
+        }
+    } elif (_backup_cut == 1) {
+        return _backup_done(dirfd, dst, name, fs_renameat_new(dirfd, dst, dirfd, name));
+    }
+    return _backup_done(dirfd, dst, name, fs_renameat(dirfd, dst, dirfd, name));
+}
+
+fn _backup_done(dirfd, dst, name, r): i64 {
+    if (r != 0) { return r; }
+    _backup_dirfd = dirfd;
+    _backup_dst = dst;
+    _backup_name = name;
+    return 0;
+}
+
+# -v's ` (backup: 'DIR/dst~')` on stdout, when a backup was made for the destination shown as `display`.
+fn backup_note(display): i64 {
+    if (_backup_name == 0) { return 0; }
+    var base = path_basename_ptr(_backup_name);
+    var dl = path_basename_ptr(display) - display;
+    _fs_put(&_backup_db, 0, display, dl);
+    k_write( 1, " (backup: ", 10);
+    quote_put(1, _fs_put(&_backup_db, dl, base, strlen(base)));
+    k_write( 1, ")", 1);
+    return 0;
+}
+
+# Put the last backup back: what took its place could not be made. 0, or -errno with the backup left
+# where it is. ⛔ Without this a `cp -b` that failed, on an unreadable source or a full disk, left no file
+# under the live name at all (1.9.5). ⚠ It never replaces: a file someone else has put there since is
+# not ours to remove.
+fn backup_undo(): i64 {
+    if (_backup_name == 0) { return 0; }
+    var name = _backup_name;
+    _backup_name = 0;
+    if (_backup_twin == 1) { return fs_linkat(_backup_dirfd, name, _backup_dirfd, _backup_dst, 0); }
+    return fs_renameat_new(_backup_dirfd, name, _backup_dirfd, _backup_dst);
 }

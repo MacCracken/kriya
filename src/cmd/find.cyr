@@ -29,7 +29,8 @@
 #   -depth / -d     a directory's entries before the directory (post-order)
 #
 # Actions (also predicates; default-true unless noted):
-#   -print          print the path + newline (default action when none given)
+#   -print          print the path + newline (default action when none given). To a
+#                   terminal a control byte is shown as `?`, as GNU shows it (1.9.5)
 #   -print0         print the path + NUL byte (-print0; pairs with xargs -0)
 #   -prune          true; do not descend into this directory. No effect under
 #                   -depth (POSIX). Not an action for the implicit -print.
@@ -39,12 +40,15 @@
 #                   always true, a failure is the exit status (1.7.0)
 #   -delete         remove the entry: true when it is gone. Turns on -depth (1.8.2).
 #                   ⛔ Carries rm's refusals (ADR 0027): -L is a usage error, a
-#                   protected starting point refuses the whole run (ADR 0004), a
-#                   slashed symlink start or a symlink start under -H is refused
-#                   (ADR 0010). Unlinks from the parent's open directory, never by
-#                   path, so a parent swapped for a symlink cannot redirect it.
+#                   protected starting point refuses the whole run (ADR 0004), and
+#                   one that names a directory through a symlink (`link/`, `link/.`,
+#                   a `link/..` that leads out of the link's directory, or `link`
+#                   under -H) is refused (ADR 0010). Unlinks
+#                   from the parent's open directory, never by path, so a parent
+#                   swapped for a symlink cannot redirect it.
 #   -execdir CMD... \; / {} +   -exec run in the directory holding the entry,
-#                   `{}` as `./NAME`, `+` batching per directory (GNU, 1.8.2).
+#                   `{}` as `./NAME`, `+` batching per directory (GNU, 1.8.2): a
+#                   batch runs before the walk goes down, or back up (1.9.5).
 #                   Refused when PATH holds `.`, an empty or a relative entry.
 #   -ok CMD... \;    -exec after asking `< CMD ... PATH > ? ` on stderr; a line
 #                   starting y/Y runs it. ⚠ stdin must be a terminal (ADR 0002),
@@ -69,8 +73,9 @@
 # Exit codes:
 #   0   walk completed; predicates evaluated for every entry
 #   1   one or more entries failed to open / stat / exec / delete, an
-#       `-exec … +` command failed, -L found a loop, or -delete refused a
-#       starting point (ADR 0010 / 0027)
+#       `-exec … +` command failed, -L found a loop, -newer's REF could not be
+#       read, or -delete refused a starting point (ADR 0010 / 0027). With no
+#       process to run an -exec in, find stops there (1.9.5)
 #   2   usage error (bad expression, unknown predicate), and -delete's refusals
 #       of -L, of a protected starting point and of -prune without -depth
 # ⚠ One deliberate divergence: a `-exec … ;` command that cannot be run or is
@@ -81,9 +86,6 @@
 # own history — kriya never had the old meaning — and is not printed either.
 
 var _find_spec    = 0;
-var _f_L_idx      = 0;
-var _f_H_idx      = 0;
-var _f_P_idx      = 0;
 
 # Predicate-token kinds.
 enum FindNode {
@@ -129,12 +131,21 @@ enum FindPerm {
     F_PERM_ANY   = 2,    # /MODE: at least one of them is (GNU's extension)
 }
 
+# What a test can go by (`_f_eval_leaf`).
+enum FindKnown {
+    F_KNOWN_ALL     = 0,    # it was stat'd
+    F_KNOWN_NOTHING = 1,    # it could not be
+    F_KNOWN_TYPE    = 2,    # its type, from the directory; the stat waits for a test that needs it
+    F_KNOWN_NO_MORE = 3,    # its type, and the stat failed
+}
+
 # Parse state — globals for the recursive descent.
 var _f_argv_flat = 0;
 var _f_argv_n    = 0;
 var _f_pos       = 0;
 var _f_err       = 0;
 var _f_err_msg   = 0;
+var _f_err_val   = 0;
 var _f_now_secs  = 0;
 var _f_now_nsec  = 0;
 var _f_path_env  = 0;   # cached PATH (heap-copied at startup, stable across exec)
@@ -160,7 +171,7 @@ var _f_depth_first = 0;    # -depth: post-order
 var _f_prune_hit   = 0;    # -prune ran for the entry being evaluated
 var _f_walk_path   = 0;    # -L: the directories the walk is inside (`fs_dirstack_*`)
 var _f_wk          = 0;    # the walk's open directories (src/lib/walk.cyr), made in `cmd_find`
-var _f_nostat      = 0;    # the entry being evaluated could not be stat'd (`_f_eval_leaf`)
+var _f_known       = 0;    # what is known of the entry being evaluated: FindKnown
 var _f_nest        = 0;    # parentheses open while parsing
 var _f_nest_cap    = 0;    # ...and how many may be: `_f_nest_max`, read once
 var _f_has_delete  = 0;    # -delete is in the expression (ADR 0027)
@@ -204,45 +215,30 @@ var _f_ast = 0;
 fn _f_init_spec(): i64 {
     if (_find_spec != 0) { return 0; }
     var s = flags_new();
-    _f_L_idx = flags_add_bool(s, 76, "follow",         0, "follow all symlinks");
-    _f_H_idx = flags_add_bool(s, 72, "follow-operand", 0, "follow symlinks given as starting points only");
-    _f_P_idx = flags_add_bool(s, 80, "no-follow",      0, "never follow symlinks (default)");
+    # ⚠ No long names: they were listed as --follow, --follow-operand and --no-follow, which the
+    # walk below has never taken (1.9.5).
+    flags_add_bool(s, 76, 0, 0, "follow all symlinks");
+    flags_add_bool(s, 72, 0, 0, "follow symlinks given as starting points only");
+    flags_add_bool(s, 80, 0, 0, "never follow symlinks (default)");
     _find_spec = s;
     return 0;
 }
 
 # --- Error helper ------------------------------------------------------
 
-fn _f_report_path(path, errno): i64 {
-    k_write( 2, "kriya find: ", 12);
-    k_write( 2, path, strlen(path));
-    k_write( 2, ": ", 2);
-    if (errmsg_is_known(errno) == 1) {
-        var m = errmsg_for(errno);
-        k_write( 2, m, strlen(m));
-    } else {
-        k_write( 2, "errno ", 6);
-        var buf[8];
-        var i: i64 = 7;
-        store8(&buf + i, 0);
-        i = i - 1;
-        var v = errno;
-        if (v == 0) { store8(&buf + i, 48); i = i - 1; }
-        while (v > 0) {
-            store8(&buf + i, 48 + (v - (v / 10) * 10));
-            v = v / 10;
-            i = i - 1;
-        }
-        k_write( 2, &buf + i + 1, 6 - i);
-    }
-    k_write( 2, "\n", 1);
+# A failed system call on `path`: reported, and find's exit status is 1. Returns 0, "false".
+fn _f_fail(path, errno): i64 {
+    errmsg_report("find", path, errno);
+    _f_any_failed = 1;
     return 0;
 }
 
-fn _f_report_usage(msg): i64 {
-    k_write( 2, "kriya find: ", 12);
+# `kriya find: <msg>`, and find ends now, with exit status 1.
+fn _f_die(msg): i64 {
+    _report_prefix("find");
     k_write( 2, msg, strlen(msg));
     k_write( 2, "\n", 1);
+    k_exit(EXIT_FAILURE);
     return 0;
 }
 
@@ -259,23 +255,9 @@ fn _f_report_usage(msg): i64 {
 # ends — verified against GNU: `find . -regex 'aab'` finds nothing while
 # `-regex '\./aab\.c'` finds `./aab.c`, leading `./` included. That is a
 # property of the path the walk built, so `find sub` matches `sub/x.c`.
-# ASCII case fold for `-iregex` under BRE, which has no inline flag. ⚠ Folding
-# the SUBJECT means the PATTERN must already be lower-case to match — the same
-# asymmetry `grep -i` carries for BRE, and the reason `-iregex` under
-# `-regextype posix-extended` uses niyama's `(?i)` instead.
 #
-# ⭐ The byte fold is `src/lib/icase.cyr`'s at 1.4.5; this wrapper stays so the
-# call sites keep reading in find's own vocabulary. ⛔ The PATTERN fold is no
-# longer this function's job, and that was a real bug: lower-casing a pattern's
-# bytes does not lower-case the SET a bracket expression denotes, so
-# `find -iregex '.*[[:upper:]].*'` matched NOTHING where GNU matches every path.
-# `icase_rewrite` does it properly — see the header of `src/lib/icase.cyr`.
-fn _f_fold_bytes(src, dst, len): i64 {
-    icase_fold_bytes(src, dst, len);
-    store8(dst + len, 0);
-    return 0;
-}
-
+# `-iregex` under BRE, which has no inline flag, folds the SUBJECT, and the pattern is rewritten to
+# match a folded one (`src/lib/icase.cyr`); under `-regextype posix-extended` niyama's `(?i)` does it.
 enum FindRegexType {
     F_RX_BRE = 0,
     F_RX_ERE = 1,
@@ -286,31 +268,19 @@ fn _f_regex_compile(pat, fold): i64 {
     # ⛔ Same rule as grep's, and for the same reason — niyama implements
     # neither `[=c=]` nor `[.c.]` and fails both silently.
     if (icase_scan_unsupported(pat, strlen(pat)) != ICASE_OK) { return 0; }
-    # ⚠ Case folding rides on niyama's inline-flag form for ERE, matching how
-    # `grep -i -E` does it (ADR 0005). BRE has no inline flag, so `-iregex`
-    # under the default dialect folds the SUBJECT instead — the same asymmetry
-    # grep already carries.
+    # ⚠ Case folding rides on niyama's inline-flag form for ERE, matching how `grep -i -E` does it
+    # (ADR 0005).
+    # ⛔ `s` ALWAYS: POSIX's `.` matches every byte of the path, and RE2's leaves out the newline, so
+    # `-regex '.*'` skipped a name holding one (1.9.5).
     if (_f_regextype == F_RX_ERE) {
-        if (fold == 1) {
-            var buf = alloc(strlen(pat) + 8);
-            memcpy(buf, "(?i)", 4);
-            memcpy(buf + 4, pat, strlen(pat) + 1);
-            return niyama_re2_compile_opts(buf, RE2_FLAG_LONGEST);
-        }
+        var lead = "(?s)";
+        if (fold == 1) { lead = "(?is)"; }
         # ⛔ LONGEST, because the match must reach the END of the path: leftmost-first
         # took `a` of `./(a|ab)` on `./ab`, saw it stop short, and dropped a path GNU
         # finds (1.9.4). niyama's BRE is leftmost-longest by itself.
-        return niyama_re2_compile_opts(pat, RE2_FLAG_LONGEST);
+        return niyama_re2_compile_opts(_f_cat(lead, pat), RE2_FLAG_LONGEST);
     }
     return niyama_bre_compile(pat);
-}
-
-# --- fnmatch-style glob -----------------------------------------------
-
-# ⚠ The matcher itself now lives in `src/lib/glob.cyr`, shared with `grep`.
-# This wrapper stays so find's call sites keep reading in find's own vocabulary.
-fn _f_glob_match(pat, plen, text, tlen): i64 {
-    return glob_match(pat, plen, text, tlen);
 }
 
 # --- Token helpers (argv navigation) ----------------------------------
@@ -443,40 +413,51 @@ fn _f_cat(a, b): i64 {
     return out;
 }
 
-fn _f_set_err(msg): i64 {
+# A usage error: `msg`, and the argument it is about, or 0. Returns 0.
+fn _f_set_err(msg, val): i64 {
     _f_err = 1;
     _f_err_msg = msg;
+    _f_err_val = val;
     return 0;
 }
 
+# The argument of the test `t`, both consumed; 0, and an error, when there is none.
+fn _f_arg(t): i64 {
+    _f_consume();
+    var a = _f_consume();
+    if (a == 0) { _f_set_err("missing argument to", t); }
+    return a;
+}
+
+# `val` is not an argument the test `t` takes. Returns 0.
+fn _f_bad_arg(t, val): i64 { return _f_set_err(_f_cat("invalid argument to ", t), val); }
+
 fn _f_parse_primary(): i64 {
     var t = _f_tok();
-    if (t == 0) { _f_set_err("missing operand"); return 0; }
+    if (t == 0) { return _f_set_err("missing operand", 0); }
 
     # Group: ( EXPR ), where EXPR may hold `,` too.
     if (streq(t, "(") == 1) {
-        if (_f_nest >= _f_nest_cap) { _f_set_err("parentheses nested too deeply for the stack"); return 0; }
+        if (_f_nest >= _f_nest_cap) { return _f_set_err("parentheses nested too deeply for the stack", 0); }
         _f_nest = _f_nest + 1;
         _f_consume();
         var inner = _f_parse_list();
         _f_nest = _f_nest - 1;
         if (_f_err == 1) { return 0; }
-        if (_f_tok_eq(")") == 0) { _f_set_err("expected ')' to close group"); return 0; }
+        if (_f_tok_eq(")") == 0) { return _f_set_err("expected ')' to close group", _f_tok()); }
         _f_consume();
         return inner;
     }
 
     # Predicates
     if (streq(t, "-name") == 1) {
-        _f_consume();
-        var pat = _f_consume();
-        if (pat == 0) { _f_set_err("-name needs an argument"); return 0; }
+        var pat = _f_arg(t);
+        if (pat == 0) { return 0; }
         return _f_node_new(F_N_NAME, pat, strlen(pat), 0);
     }
     if (streq(t, "-regextype") == 1) {
-        _f_consume();
-        var rt = _f_consume();
-        if (rt == 0) { _f_set_err("-regextype needs an argument"); return 0; }
+        var rt = _f_arg(t);
+        if (rt == 0) { return 0; }
         # ⛔ AN OPTION, TRUE WHERE IT STANDS, and it sets the dialect of the -regex
         # tests AFTER it, which record it. It used to swallow the next test as its
         # own operand — so `-regextype posix-extended -not -regex X` and a trailing
@@ -490,21 +471,18 @@ fn _f_parse_primary(): i64 {
         # treating `-regextype emacs` as BRE would return different files with
         # no diagnostic — the exact shape this project treats as worse than a
         # clean refusal.
-        _f_set_err("-regextype: only posix-basic and posix-extended are supported (ADR 0005); GNU's emacs/findutils-default dialect is not");  #skip-lint
-        return 0;
+        return _f_set_err("-regextype takes posix-basic or posix-extended (ADR 0005), not", rt);
     }
     if (streq(t, "-regex") == 1) {
-        _f_consume();
-        var rp = _f_consume();
-        if (rp == 0) { _f_set_err("-regex needs an argument"); return 0; }
+        var rp = _f_arg(t);
+        if (rp == 0) { return 0; }
         var rn = _f_regex_compile(rp, 0);
-        if (rn == 0) { _f_set_err("-regex pattern failed to compile"); return 0; }
+        if (rn == 0) { return _f_bad_arg(t, rp); }
         return _f_node_new(F_N_REGEX, rn, 0, _f_regextype);
     }
     if (streq(t, "-iregex") == 1) {
-        _f_consume();
-        var ip = _f_consume();
-        if (ip == 0) { _f_set_err("-iregex needs an argument"); return 0; }
+        var ip = _f_arg(t);
+        if (ip == 0) { return 0; }
         # ⚠ Under BRE both sides must be folded: the subject at match time and
         # the pattern here. Folding only one is the classic half-fix that makes
         # `-iregex '.*ABC'` silently match nothing.
@@ -519,46 +497,41 @@ fn _f_parse_primary(): i64 {
         }
         var ifold = icase_rewrite(ip, strlen(ip), imode, &ilen, &ierr);
         if (ifold == 0) {
-            if (ierr == ICASE_E_RANGE) {
-                _f_set_err("-iregex has an invalid range end");
-            } elif (ierr == ICASE_E_EQUIV) {
-                _f_set_err("-iregex: niyama implements no [=c=] / [.c.]");
-            } else {
-                _f_set_err("-iregex has an unterminated [");
-            }
-            return 0;
+            if (ierr == ICASE_E_RANGE) { return _f_set_err("-iregex: invalid range end in", ip); }
+            if (ierr == ICASE_E_CLASS) { return _f_set_err("-iregex: invalid character class name in", ip); }
+            if (ierr == ICASE_E_COLL) { return _f_set_err("-iregex: invalid collation character in", ip); }
+            return _f_set_err("-iregex: unterminated [ in", ip);
         }
         var inn = _f_regex_compile(ifold, 1);
-        if (inn == 0) { _f_set_err("-iregex pattern failed to compile"); return 0; }
+        if (inn == 0) { return _f_bad_arg(t, ip); }
         return _f_node_new(F_N_REGEX, inn, 1, _f_regextype);
     }
     if (streq(t, "-type") == 1) {
-        _f_consume();
-        var ta = _f_consume();
-        if (ta == 0) { _f_set_err("-type needs an argument"); return 0; }
-        if (load8(ta + 1) != 0) { _f_set_err("-type needs a single-letter argument"); return 0; }
-        return _f_node_new(F_N_TYPE, load8(ta), 0, 0);
+        var ta = _f_arg(t);
+        if (ta == 0) { return 0; }
+        # ⛔ A LETTER THAT IS NOT A TYPE MATCHED NOTHING, AND `!` OF THAT IS EVERYTHING (1.9.5):
+        # `find d ! -type F -delete` removed the whole tree, where GNU refuses the F.
+        var ty = _f_type_bits(ta);
+        if (ty == 0) { return _f_bad_arg(t, ta); }
+        return _f_node_new(F_N_TYPE, ty, 0, 0);
     }
     if (streq(t, "-size") == 1) {
-        _f_consume();
-        var sa = _f_consume();
-        if (sa == 0) { _f_set_err("-size needs an argument"); return 0; }
+        var sa = _f_arg(t);
+        if (sa == 0) { return 0; }
         var sign: i64 = 0;
         var count: i64 = 0;
         var unit: i64 = 0;
-        if (_f_parse_size(sa, &sign, &count, &unit) != 0) { _f_set_err("bad -size argument"); return 0; }
+        if (_f_parse_size(sa, &sign, &count, &unit) != 0) { return _f_bad_arg(t, sa); }
         return _f_node_new(F_N_SIZE, sign, count, unit);
     }
     if (streq(t, "-mtime") == 1) {
-        _f_consume();
-        var ma = _f_consume();
-        if (ma == 0) { _f_set_err("-mtime needs an argument"); return 0; }
+        var ma = _f_arg(t);
+        if (ma == 0) { return 0; }
         return _f_time_node(F_N_MTIME, ma);
     }
     if (streq(t, "-mmin") == 1) {
-        _f_consume();
-        var mma = _f_consume();
-        if (mma == 0) { _f_set_err("-mmin needs an argument"); return 0; }
+        var mma = _f_arg(t);
+        if (mma == 0) { return 0; }
         return _f_time_node(F_N_MMIN, mma);
     }
     if (streq(t, "-empty") == 1) {
@@ -566,16 +539,19 @@ fn _f_parse_primary(): i64 {
         return _f_node_new(F_N_EMPTY, 0, 0, 0);
     }
     if (streq(t, "-newer") == 1) {
-        _f_consume();
-        var rp = _f_consume();
-        if (rp == 0) { _f_set_err("-newer needs an argument"); return 0; }
+        var rp = _f_arg(t);
+        if (rp == 0) { return 0; }
         # stat the ref now; cache mtime in the node.
         # ⛔ FOLLOWED UNDER -H AND -L, as a starting point is. It was always
         # `lstat`ed, so `find -L d -newer LINK` compared against the LINK's own
         # mtime where GNU uses its target's (1.7.1).
         var st[144];
         var r = _f_xstat(rp, 0, &st);
-        if (r < 0) { _f_set_err("-newer reference path not found"); return 0; }
+        # A file that cannot be looked at, not a usage error: exit status 1 (ADR 0008), and why.
+        if (r < 0) {
+            _f_fail(rp, 0 - r);
+            k_exit(EXIT_FAILURE);
+        }
         return _f_node_new(F_N_NEWER, load64(&st + FS_STAT_MTIME), load64(&st + FS_STAT_MTIME_NSEC), 0);
     }
     # ⛔ `-user` takes a NAME **or** a numeric id, and the NAME wins when both
@@ -585,53 +561,48 @@ fn _f_parse_primary(): i64 {
     # ⚠ GNU exits 1 here where kriya exits 2 (ADR 0008 usage-error policy); the
     # diagnostic wording differs too, so tests compare refusal, not text.
     if (streq(t, "-user") == 1) {
-        _f_consume();
-        var ua = _f_consume();
-        if (ua == 0) { _f_set_err("-user needs an argument"); return 0; }
+        var ua = _f_arg(t);
+        if (ua == 0) { return 0; }
         var uid = userdb_user_id(ua);
         # ⚠ A number that is not a name must fit a `uid_t`, as in GNU: past
         # 4294967295 it is refused, where it used to WRAP past 2^64 (1.6.16).
         if (uid < 0) { uid = kriya_parse_bounded(ua, 4294967295); }
-        if (uid < 0) { _f_set_err("-user: not the name of a known user"); return 0; }
+        if (uid < 0) { return _f_set_err("-user: not the name of a known user:", ua); }
         return _f_node_new(F_N_UID, uid, F_SIGN_EXACT, 0);
     }
     if (streq(t, "-group") == 1) {
-        _f_consume();
-        var ga = _f_consume();
-        if (ga == 0) { _f_set_err("-group needs an argument"); return 0; }
+        var ga = _f_arg(t);
+        if (ga == 0) { return 0; }
         var gid = userdb_group_id(ga);
         if (gid < 0) { gid = kriya_parse_bounded(ga, 4294967295); }
-        if (gid < 0) { _f_set_err("-group: not the name of a known group"); return 0; }
+        if (gid < 0) { return _f_set_err("-group: not the name of a known group:", ga); }
         return _f_node_new(F_N_GID, gid, F_SIGN_EXACT, 0);
     }
     # ⚠ `-uid` / `-gid` are NUMERIC ONLY — a name is not accepted, which is what
     # makes them the unambiguous form when a user is named after a number. They
     # take `+N` and `-N` as -size does (1.7.1).
     if (streq(t, "-uid") == 1) {
-        _f_consume();
-        var un = _f_consume();
-        if (un == 0) { _f_set_err("-uid needs an argument"); return 0; }
+        var un = _f_arg(t);
+        if (un == 0) { return 0; }
         var us: i64 = 0;
         var uv: i64 = 0;
-        if (_f_parse_num(un, &us, &uv) != 0) { _f_set_err("bad -uid value"); return 0; }
+        if (_f_parse_num(un, &us, &uv) != 0) { return _f_bad_arg(t, un); }
         return _f_node_new(F_N_UID, uv, us, 0);
     }
     if (streq(t, "-gid") == 1) {
-        _f_consume();
-        var gn = _f_consume();
-        if (gn == 0) { _f_set_err("-gid needs an argument"); return 0; }
+        var gn = _f_arg(t);
+        if (gn == 0) { return 0; }
         var gs: i64 = 0;
         var gv: i64 = 0;
-        if (_f_parse_num(gn, &gs, &gv) != 0) { _f_set_err("bad -gid value"); return 0; }
+        if (_f_parse_num(gn, &gs, &gv) != 0) { return _f_bad_arg(t, gn); }
         return _f_node_new(F_N_GID, gv, gs, 0);
     }
     # `-perm MODE`: the mode is compiled once and applied to 0 with a umask of 0,
     # twice — for a directory and for anything else, which differ only through
     # `X` — exactly as GNU's `parse_perm` does (`src/lib/mode.cyr`).
     if (streq(t, "-perm") == 1) {
-        _f_consume();
-        var pa = _f_consume();
-        if (pa == 0) { _f_set_err("-perm needs an argument"); return 0; }
+        var pa = _f_arg(t);
+        if (pa == 0) { return 0; }
         var pkind: i64 = F_PERM_EXACT;
         var pstart: i64 = 0;
         if (load8(pa) == 45) { pkind = F_PERM_ALL; pstart = 1; }
@@ -645,7 +616,7 @@ fn _f_parse_primary(): i64 {
             var p1 = load8(pa + 1);
             if (p1 >= 48) { if (p1 < 56) { mc = 0; } }
         }
-        if (mc == 0) { _f_set_err("-perm: invalid file mode"); return 0; }
+        if (mc == 0) { return _f_bad_arg(t, pa); }
         var pfile = kmode_adjust(0, 0, 0, mc);
         var pdir  = kmode_adjust(0, 1, 0, mc);
         # ⚠ `/MODE` that names no bit at all (`/000`, `/u=`) matches EVERY file,
@@ -670,33 +641,36 @@ fn _f_parse_primary(): i64 {
     }
     # ⚠ "no entry in the database", NOT "id is zero" and NOT "lookup failed" —
     # with /etc/passwd absent entirely, GNU's `-nouser` matches EVERY file.
+    # ⛔ SO THE DATABASE IS READ NOW, BEFORE THE WALK (1.9.5). It was read at the first entry tested,
+    # and at the bottom of a tree as deep as the descriptor limit it could not be opened: every file
+    # was then nobody's, and `-nouser -delete` removed them.
     if (streq(t, "-nouser") == 1) {
         _f_consume();
+        userdb_user_name(0);
         return _f_node_new(F_N_NOUSER, 0, 0, 0);
     }
     if (streq(t, "-nogroup") == 1) {
         _f_consume();
+        userdb_group_name(0);
         return _f_node_new(F_N_NOGROUP, 0, 0, 0);
     }
     if (streq(t, "-maxdepth") == 1) {
-        _f_consume();
-        var dx = _f_consume();
-        if (dx == 0) { _f_set_err("-maxdepth needs an argument"); return 0; }
+        var dx = _f_arg(t);
+        if (dx == 0) { return 0; }
         # ⚠ GNU's depth is an `int`: past 2147483647 it is out of range. It used
         # to be taken — and past 2^64 to WRAP to a small depth (1.6.16).
         var dv = kriya_parse_nonneg_int(dx);
         if (dv > 2147483647) { dv = 0 - 1; }
-        if (dv < 0) { _f_set_err("bad -maxdepth value"); return 0; }
+        if (dv < 0) { return _f_bad_arg(t, dx); }
         _f_maxdepth = dv;
         return _f_node_new(F_N_TRUE, 0, 0, 0);
     }
     if (streq(t, "-mindepth") == 1) {
-        _f_consume();
-        var dy = _f_consume();
-        if (dy == 0) { _f_set_err("-mindepth needs an argument"); return 0; }
+        var dy = _f_arg(t);
+        if (dy == 0) { return 0; }
         var dv2 = kriya_parse_nonneg_int(dy);
         if (dv2 > 2147483647) { dv2 = 0 - 1; }
-        if (dv2 < 0) { _f_set_err("bad -mindepth value"); return 0; }
+        if (dv2 < 0) { return _f_bad_arg(t, dy); }
         _f_mindepth = dv2;
         return _f_node_new(F_N_TRUE, 0, 0, 0);
     }
@@ -737,10 +711,7 @@ fn _f_parse_primary(): i64 {
         var brace_count: i64 = 0;
         while (found_end == 0) {
             var tk = _f_tok();
-            if (tk == 0) {
-                _f_set_err(_f_cat(t, " missing ';' terminator"));
-                return 0;
-            }
+            if (tk == 0) { return _f_set_err(_f_cat(t, ": missing terminator"), ";"); }
             if (streq(tk, ";") == 1) { found_end = 1; }
             elif (prev_braces == 1) {
                 if (plus_ok == 1) {
@@ -758,10 +729,7 @@ fn _f_parse_primary(): i64 {
         }
         var end_pos = _f_pos;
         _f_consume();  # eat the terminator
-        if (end_pos == start_pos) {
-            _f_set_err(_f_cat(t, " needs at least one command argument"));
-            return 0;
-        }
+        if (end_pos == start_pos) { return _f_set_err("missing command after", t); }
         if (xkind == F_N_OK || xkind == F_N_OKDIR) {
             if (_f_ok_name == 0) { _f_ok_name = t; }
         }
@@ -770,8 +738,7 @@ fn _f_parse_primary(): i64 {
             # ⚠ EVERY token holding `{}` counts, the command's own included:
             # `-exec sh -c 'echo {}' sh {} +` is refused, as in GNU.
             if (brace_count > 1) {
-                _f_set_err(_f_cat("only one instance of {} is supported with ", _f_cat(t, " ... +")));
-                return 0;
+                return _f_set_err(_f_cat("only one instance of {} is supported with ", _f_cat(t, " ... +")), 0);
             }
             var xp = _f_execplus_new(start_pos, end_pos - 1);
             if (xkind == F_N_EXECDIR) { store64(load64(xp + 24) + F_XP_DIR, 1); }
@@ -780,13 +747,10 @@ fn _f_parse_primary(): i64 {
         return _f_node_new(xkind, start_pos, end_pos, 0);
     }
 
-    _f_set_err("unknown predicate / operator");
-    return 0;
+    help_if_token(_find_spec, t);            # `find . --help`, as GNU takes it
+    return _f_set_err("unknown test, action or operator", t);
 }
 
-# Pull the unit-suffix indicator out of an unparsed -size arg so the
-# evaluator can choose between byte-exact (`c`) and block-rounded
-# (default / `b`). Returns 0 for blocks (default), 1 for bytes.
 # ⚠ A run of `!` is COUNTED, not recursed: `! ! x` is `x`, and fifty thousand of
 # them cost one counter (GNU recurses, and dies of SIGSEGV at 50,001).
 fn _f_parse_unary(): i64 {
@@ -798,7 +762,6 @@ fn _f_parse_unary(): i64 {
         elif (streq(t, "!") == 1 || streq(t, "-not") == 1) { _f_consume(); neg = 1 - neg; }
         else { more = 0; }
     }
-    if (_f_tok() == 0) { _f_set_err("missing operand"); return 0; }
     var inner = _f_parse_primary();
     if (_f_err == 1) { return 0; }
     if (neg == 1) { return _f_node_new(F_N_NOT, inner, 0, 0); }
@@ -890,8 +853,7 @@ fn _f_parse_list(): i64 {
 }
 
 # Return 1 if `n` (rooted at the top of the AST) contains an action node
-# anywhere (-print, -print0, -exec). When the expression has no
-# explicit action, find appends an implicit -print.
+# anywhere. When the expression has none, find appends an implicit -print.
 # ⚠ `-prune` is NOT one: GNU's rule is "no actions other than -prune or -print",
 # so `find . -name x -prune` still prints what it matched.
 fn _f_has_action(n): i64 {
@@ -991,14 +953,9 @@ fn _f_time_node(kind, arg): i64 {
     elif (load8(rest + n) != 0) { ok = 0; }
     elif (_xf_erange == 1) { if (xf_is_inf(_f_trec) == 1) { ok = 0; } }
     if (ok == 0) {
-        if (kind == F_N_MMIN) { _f_set_err("bad -mmin argument"); } else { _f_set_err("bad -mtime argument"); }
-        return 0;
+        return _f_bad_arg(name, arg);
     }
-    if (xf_is_nan(_f_trec) == 1) {
-        if (kind == F_N_MMIN) { _f_set_err("bad -mmin argument: not a number"); }
-        else { _f_set_err("bad -mtime argument: not a number"); }
-        return 0;
-    }
+    if (xf_is_nan(_f_trec) == 1) { return _f_bad_arg(name, arg); }
     var offset = xf_to_f64(_f_trec);
     var osec = _f_now_secs;
     var onsec = _f_now_nsec;
@@ -1016,16 +973,7 @@ fn _f_time_node(kind, arg): i64 {
     var later: i64 = 0;
     if (osec < tsec) { later = 1; }
     if (later != sneg) {
-        var m = alloc(strlen(rest) + 96);
-        memcpy(m, "arithmetic overflow while converting ", 37);
-        memcpy(m + 37, rest, strlen(rest));
-        var w = 37 + strlen(rest);
-        memcpy(m + w, " ", 1);
-        memcpy(m + w + 1, unitword, strlen(unitword));
-        w = w + 1 + strlen(unitword);
-        memcpy(m + w, " to a number of seconds", 24);
-        _f_set_err(m);
-        return 0;
+        return _f_set_err(_f_cat("arithmetic overflow: too many ", unitword), rest);
     }
     var tnsec = _f_dtoi(f64_sub(f64_from(onsec), nanosec));
     if (f64_lt(f64_from(onsec), nanosec) == 1) {
@@ -1077,16 +1025,18 @@ fn _f_eval_time(n, st): i64 {
     return 0;
 }
 
-fn _f_eval_type_predicate(letter, stat_buf): i64 {
-    var m = load64(stat_buf + 24);
-    var ifmt = m & FS_S_IFMT;
-    if (letter == 102) { if (ifmt == FS_S_IFREG) { return 1; } return 0; }   # f
-    if (letter == 100) { if (ifmt == FS_S_IFDIR) { return 1; } return 0; }   # d
-    if (letter == 108) { if (ifmt == FS_S_IFLNK) { return 1; } return 0; }   # l
-    if (letter == 115) { if (ifmt == FS_S_IFSOCK) { return 1; } return 0; }   # s
-    if (letter == 112) { if (ifmt == FS_S_IFIFO) { return 1; } return 0; }   # p
-    if (letter == 98) { if (ifmt == FS_S_IFBLK) { return 1; } return 0; }   # b
-    if (letter == 99) { if (ifmt == FS_S_IFCHR) { return 1; } return 0; }   # c
+# The file-type bits the letter `ta` of -type stands for, or 0 when it is not one letter of them.
+fn _f_type_bits(ta): i64 {
+    var c = load8(ta);
+    if (c == 0) { return 0; }
+    if (load8(ta + 1) != 0) { return 0; }
+    if (c == 102) { return FS_S_IFREG; }     # f
+    if (c == 100) { return FS_S_IFDIR; }     # d
+    if (c == 108) { return FS_S_IFLNK; }     # l
+    if (c == 115) { return FS_S_IFSOCK; }    # s
+    if (c == 112) { return FS_S_IFIFO; }     # p
+    if (c == 98)  { return FS_S_IFBLK; }     # b
+    if (c == 99)  { return FS_S_IFCHR; }     # c
     return 0;
 }
 
@@ -1111,37 +1061,17 @@ fn _f_eval_empty_predicate(ctx, stat_buf, depth): i64 {
         # `find` on a 2,100-level tree said "file name too long" for each directory -empty tested.
         var open_flags: i64 = FS_O_DIRECTORY | FS_O_CLOEXEC;  # | O_RDONLY
         if (_f_follows(depth) == 0) { open_flags = open_flags | FS_O_NOFOLLOW; }
-        var dfd = fs_openat(load64(ctx + 32), load64(ctx + 40), open_flags, 0);
-        if (dfd < 0) {
+        # ⚠ `wk_openat`: out of descriptors, the walk gives one back.
+        var dfd = wk_openat(load64(ctx + 32), load64(ctx + 40), open_flags, 0);
+        var empty = dfd;
+        if (dfd >= 0) { empty = fs_fd_is_empty(dfd); }
+        if (empty < 0) {
             # ⛔ REPORTED, as GNU's `pred_empty` does, and the exit is 1. A directory
-            # -empty could not open was silently "not empty" at exit 0 (1.7.1).
-            _f_report_path(path, 0 - dfd);
-            _f_any_failed = 1;
-            return 0;
+            # -empty could not open was silently "not empty" at exit 0 (1.7.1), and one
+            # it could not READ was "empty" until 1.9.5, for -delete or -exec to act on.
+            return _f_fail(path, 0 - empty);
         }
-        var dbuf = alloc(4096);
-        var any: i64 = 0;
-        var loop: i64 = 1;
-        while (loop == 1) {
-            var nb = fs_getdents64(dfd, dbuf, 4096);
-            if (nb <= 0) { loop = 0; }
-            else {
-                var off: i64 = 0;
-                while (off < nb) {
-                    var ent = dbuf + off;
-                    if (fs_dent_is_dotdot(ent) == 0) {
-                        any = 1;
-                        off = nb;
-                        loop = 0;
-                    } else {
-                        off = off + fs_dent_reclen(ent);
-                    }
-                }
-            }
-        }
-        fs_close(dfd);
-        if (any == 0) { return 1; }
-        return 0;
+        return empty;
     }
     return 0;
 }
@@ -1167,10 +1097,9 @@ fn _f_has_braces(tok): i64 {
 
 enum FindExecPlus {
     F_XP_AB   = 0;     # the builder
-    F_XP_PATH = 8;     # the command, resolved once, when it has a name of its own
-    F_XP_DIR  = 16;    # 1: `-execdir … +`, a batch per directory, run in it
-    F_XP_DFD  = 24;    # ...the open directory the pending batch runs in, -1 for none
-    F_XP_DKEY = 32;    # ...and which directory that is, so a new one flushes it first
+    F_XP_DIR  = 8;     # 1: `-execdir … +`, a batch per directory, run in it
+    F_XP_DFD  = 16;    # ...the open directory the pending batch runs in, -1 for none
+    F_XP_DKEY = 24;    # ...and that directory's path (an `_fs_put` buffer): a new one flushes it first
     F_XP_SIZE = 40;
 }
 
@@ -1178,29 +1107,23 @@ enum FindExecPlus {
 # argv[lo..hi), and argv[hi] is the `{}` the batch replaces.
 fn _f_execplus_new(lo, hi): i64 {
     var posix_max = ab_posix_max();
-    if (posix_max < 0) {
-        _f_report_usage("the environment is too large for exec()");
-        syscall(SYS_EXIT, EXIT_FAILURE);
-    }
+    if (posix_max < 0) { _f_die("the environment is too large for exec()"); }
     var b = ab_new(ab_default_buf(posix_max), ab_max_arg_count(posix_max));
     var i = lo;
     while (i < hi) {
         var tok = load64(_f_argv_flat + i * 8);
         var len = strlen(tok) + 1;
-        if (ab_fits(b, len) == 0) {
-            _f_report_usage("cannot fit single argument within argument list size limit");
-            syscall(SYS_EXIT, EXIT_FAILURE);
-        }
+        if (ab_fits(b, len) == 0) { _f_die("cannot fit single argument within argument list size limit"); }
         ab_push(b, tok, len);
         i = i + 1;
     }
     ab_mark_initial(b);
     var st = alloc(F_XP_SIZE);
     store64(st + F_XP_AB, b);
-    store64(st + F_XP_PATH, 0);
     store64(st + F_XP_DIR, 0);
     store64(st + F_XP_DFD, 0 - 1);
     store64(st + F_XP_DKEY, 0);
+    store64(st + F_XP_DKEY + 8, 0);
     return _f_node_new(F_N_EXECPLUS, lo, hi, st);
 }
 
@@ -1208,30 +1131,32 @@ fn _f_execplus_new(lo, hi): i64 {
 # diagnostics are the same for both forms; `hard` = 1 (the `+` form) makes a
 # non-zero exit fail the whole run, as POSIX asks.
 fn _f_exec_outcome(r, name, hard): i64 {
-    if (k_spawn_execfailed(r) == 1) {
-        var e = k_spawn_exec_errno(r);
-        if (errmsg_is_known(e) == 1) { errmsg_report("find", name, e); }
-        else { report_note("find", name, "cannot execute"); }
-        _f_any_failed = 1;
-        return 0;
-    }
-    if (k_spawn_signalled(r) == 1) {
-        # GNU says so, in both forms; kriya said nothing.
-        var sb = alloc(40);
-        memcpy(sb, "terminated by signal ", 21);
-        var sn = str_u64_digits(k_spawn_signal(r), 10, 0, sb + 21);
-        store8(sb + 21 + sn, 0);
-        report_note("find", name, sb);
-        _f_any_failed = 1;
-        return 0;
-    }
     if (k_spawn_exited(r) == 1) {
-        if (k_spawn_exit_status(r) == 0) { return 1; }
+        if (r == 0) { return 1; }
         if (hard == 1) { _f_any_failed = 1; }
         return 0;
     }
+    k_spawn_report("find", name, r);
+    # ⛔ WITHOUT A PROCESS THERE IS NO ANSWER, AND `!` OF "false" IS "true" (1.9.5):
+    # `! -exec grep -q KEEP {} ';' -delete` on a full process table deleted the files it was told to
+    # keep, and said nothing. GNU stops at once too.
+    if (k_spawn_forkfailed(r) == 1) { k_exit(EXIT_FAILURE); }
     _f_any_failed = 1;
     return 0;
+}
+
+# `k_spawn`, from inside the walk. ⛔ A walk about as deep as the descriptor limit holds all of them,
+# and the pipe a fork needs is refused: find would stop there, part way through the tree, so the walk
+# gives one back and the command is tried again. ⚠ Only a command that did not start is.
+fn _f_run(argvp, dirfd, flags): i64 {
+    var r: i64 = 0;
+    var again: i64 = 1;
+    while (again == 1) {
+        r = k_spawn(argvp, ab_envp(), _f_path_env, flags, dirfd, 0 - 1);
+        again = 0;
+        if (k_spawn_forkfailed(r) == 1) { again = wk_made_room(0 - k_spawn_errno(r)); }
+    }
+    return r;
 }
 
 # Run the batch `st` holds, if it holds any path, and empty it.
@@ -1240,26 +1165,16 @@ fn _f_execplus_run(st): i64 {
     if (ab_pending(b) == 0) { return 0; }
     var argvp = ab_window(b, 0, ab_pending(b));
     var name = load64(argvp);
-    # With no initial arguments the first PATH is the command (`-exec {} +`,
-    # which GNU runs as written), so only a named command is resolved once.
-    var exec_path = load64(st + F_XP_PATH);
-    if (exec_path == 0) {
-        exec_path = _f_resolve_exec(name);
-        if (ab_init_argc(b) > 0) { store64(st + F_XP_PATH, exec_path); }
-    }
-    if (exec_path == 0) {
-        report_note("find", name, "command not found");
-        _f_any_failed = 1;
-    } else {
-        var dfd = 0 - 1;
-        if (load64(st + F_XP_DIR) == 1) { dfd = load64(st + F_XP_DFD); }
-        _f_exec_outcome(k_spawn_argv_in(exec_path, argvp, ab_envp(), 0, dfd), name, 1);
-    }
+    var dfd = 0 - 1;
+    if (load64(st + F_XP_DIR) == 1) { dfd = load64(st + F_XP_DFD); }
+    var r = _f_run(argvp, dfd, 0);
+    if (k_spawn_dirfailed(r) == 1) { _f_fail(load64(st + F_XP_DKEY), k_spawn_errno(r)); }
+    else { _f_exec_outcome(r, name, 1); }
     ab_clear(b);
     return 0;
 }
 
-# `-execdir … +`: the batch is per directory, run in it, as GNU's is. A path from another
+# `-execdir … +`: the batch is per directory, run in it, as GNU's is; `_f_level` ends it. A path from another
 # directory runs the pending batch first. ⚠ The batch holds its OWN descriptor for the
 # directory — a CLOEXEC duplicate of the walk's — since the walk may have closed its one by
 # the time a later entry, or the end of the walk, runs the batch.
@@ -1276,14 +1191,13 @@ fn _f_execdirplus_add(st, ctx): i64 {
     if (load64(st + F_XP_DFD) < 0) {
         var dfd: i64 = 0;
         if (depth == 0) { dfd = _f_open_dir(key); }
-        else { dfd = _f_dup_cloexec(load64(ctx + 32)); }
-        if (dfd < 0) {
-            _f_report_path(key, 0 - dfd);
-            _f_any_failed = 1;
-            return 0;
+        else {
+            dfd = _f_dup_cloexec(load64(ctx + 32));
+            while (wk_made_room(dfd) == 1) { dfd = _f_dup_cloexec(load64(ctx + 32)); }
         }
+        if (dfd < 0) { return _f_fail(key, 0 - dfd); }
         store64(st + F_XP_DFD, dfd);
-        store64(st + F_XP_DKEY, key);
+        _fs_put(st + F_XP_DKEY, 0, key, strlen(key));
     }
     return _f_execplus_add(st, _f_execdir_name(path));
 }
@@ -1296,7 +1210,8 @@ fn _f_execdirplus_close(st): i64 {
 
 # The directory `-execdir` runs a starting point in, by GNU's rule: the path's directory part,
 # `.` when it has none (so `..` runs HERE, as `./..`), `/` for `/x`, and `/` for `/` itself.
-# Below a starting point it is the parent's path, which is the same rule.
+# Below a starting point it is the parent's path, which is the same rule. ⚠ Good until the next call.
+var _f_dirbuf[2];
 fn _f_start_dir(path): i64 {
     var end = strlen(path);
     var more: i64 = 1;
@@ -1316,14 +1231,13 @@ fn _f_start_dir(path): i64 {
     }
     if (slash < 0) { return "."; }
     if (slash == 0) { return "/"; }
-    var d = alloc(slash + 1);
-    memcpy(d, path, slash);
-    store8(d + slash, 0);
-    return d;
+    return _fs_put(&_f_dirbuf, 0, path, slash);
 }
 
 # `{}` under -execdir / -okdir, by GNU's rule: `./` and the last component, with ONE trailing
-# slash kept when the starting point had any (`t//` is `./t/`), and `/` for `/`.
+# slash kept when the starting point had any (`t//` is `./t/`), and `/` for `/`. ⚠ Good until the
+# next call.
+var _f_dotname[2];
 fn _f_execdir_name(path): i64 {
     var len = strlen(path);
     var end = len;
@@ -1342,15 +1256,9 @@ fn _f_execdir_name(path): i64 {
         if (load8(path + i) == 47) { start = i + 1; }
         i = i + 1;
     }
-    var keep: i64 = 0;
-    if (end < len) { keep = 1; }
-    var n = end - start;
-    var out = alloc(n + 4);
-    store8(out, 46); store8(out + 1, 47);
-    memcpy(out + 2, path + start, n);
-    if (keep == 1) { store8(out + 2 + n, 47); }
-    store8(out + 2 + n + keep, 0);
-    return out;
+    _fs_put(&_f_dotname, 0, "./", 2);
+    if (end < len) { end = end + 1; }
+    return _fs_put(&_f_dotname, 2, path + start, end - start);
 }
 
 fn _f_open_dir(dir): i64 {
@@ -1363,7 +1271,7 @@ fn _f_dup_cloexec(fd): i64 {
     return 0 - 38;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return sys_fcntl(fd, 1030, 0);                   # F_DUPFD_CLOEXEC
+    return sys_fcntl(fd, 1030, 3);                   # F_DUPFD_CLOEXEC
     #endif
 }
 
@@ -1373,25 +1281,11 @@ fn _f_dup_cloexec(fd): i64 {
 fn _f_ok_prompt(n, path): i64 {
     var cmd = load64(_f_argv_flat + load64(n + 8) * 8);
     k_write( 2, "< ", 2);
-    k_write( 2, cmd, strlen(cmd));
+    report_operand(cmd);
     k_write( 2, " ... ", 5);
-    k_write( 2, path, strlen(path));
+    report_operand(path);
     k_write( 2, " > ? ", 5);
-    var c[8];
-    var first: i64 = 0 - 1;
-    var reading: i64 = 1;
-    while (reading == 1) {
-        var r = k_read( 0, &c, 1);
-        if (r < 1) { reading = 0; }
-        else {
-            var ch = load8(&c);
-            if (first < 0) { first = ch; }
-            if (ch == 10) { reading = 0; }
-        }
-    }
-    if (first == 121) { return 1; }
-    if (first == 89) { return 1; }
-    return 0;
+    return ask_yes(0);
 }
 
 # -execdir / -ok / -okdir, the `;` forms. The `dir` forms run in the directory holding the
@@ -1405,23 +1299,22 @@ fn _f_run_execdir(k, n, ctx): i64 {
     if (k == F_N_OK || k == F_N_OKDIR) {
         if (_f_ok_prompt(n, path) == 0) { return 0; }
     }
+    var r: i64 = 0;
     if (k == F_N_OK) {
-        return _f_run_exec_in(load64(n + 8), load64(n + 16), path, 0 - 1, K_SPAWN_STDIN_NULL);
+        r = _f_spawn(n, path, 0 - 1, K_SPAWN_STDIN_NULL);
+        return _f_exec_outcome(r, load64(_f_xargv), 0);
     }
     var flags: i64 = 0;
     if (k == F_N_OKDIR) { flags = K_SPAWN_STDIN_NULL; }
     var dfd = load64(ctx + 32);
     if (depth == 0) {
         dfd = _f_open_dir(_f_start_dir(path));
-        if (dfd < 0) {
-            _f_report_path(_f_start_dir(path), 0 - dfd);
-            _f_any_failed = 1;
-            return 0;
-        }
+        if (dfd < 0) { return _f_fail(_f_start_dir(path), 0 - dfd); }
     }
-    var r = _f_run_exec_in(load64(n + 8), load64(n + 16), _f_execdir_name(path), dfd, flags);
+    r = _f_spawn(n, _f_execdir_name(path), dfd, flags);
     if (depth == 0) { fs_close(dfd); }
-    return r;
+    if (k_spawn_dirfailed(r) == 1) { return _f_fail(_f_start_dir(path), k_spawn_errno(r)); }
+    return _f_exec_outcome(r, load64(_f_xargv), 0);
 }
 
 # Add `path` to its batch, running the batch first when the path would not fit.
@@ -1429,10 +1322,7 @@ fn _f_execplus_add(st, path): i64 {
     var b = load64(st + F_XP_AB);
     var len = strlen(path) + 1;
     if (ab_fits(b, len) == 0) {
-        if (ab_pending(b) == 0) {
-            _f_report_usage("cannot fit single argument within argument list size limit");
-            syscall(SYS_EXIT, EXIT_FAILURE);
-        }
+        if (ab_pending(b) == 0) { _f_die("cannot fit single argument within argument list size limit"); }
         _f_execplus_run(st);
     }
     if (ab_argc(b) == ab_max_count(b)) { _f_execplus_run(st); }
@@ -1441,8 +1331,8 @@ fn _f_execplus_add(st, path): i64 {
     return 1;
 }
 
-# After the walk: every batch still holding paths runs, in expression order.
-fn _f_flush_execs(n): i64 {
+# Run every batch still holding paths, in expression order; with `dirs` 1 those of -execdir only.
+fn _f_flush_execs(n, dirs): i64 {
     var cur = n;
     var more: i64 = 1;
     while (more == 1) {
@@ -1450,12 +1340,14 @@ fn _f_flush_execs(n): i64 {
         else {
             var k = load64(cur);
             if (k == F_N_AND || k == F_N_OR || k == F_N_COMMA) {
-                _f_flush_execs(load64(cur + 8));
+                _f_flush_execs(load64(cur + 8), dirs);
                 cur = load64(cur + 16);
             } elif (k == F_N_NOT) { cur = load64(cur + 8); }
             elif (k == F_N_EXECPLUS) {
-                _f_execplus_run(load64(cur + 24));
-                _f_execdirplus_close(load64(cur + 24));
+                if (dirs == 0 || load64(load64(cur + 24) + F_XP_DIR) == 1) {
+                    _f_execplus_run(load64(cur + 24));
+                    _f_execdirplus_close(load64(cur + 24));
+                }
                 more = 0;
             }
             else { more = 0; }
@@ -1464,12 +1356,17 @@ fn _f_flush_execs(n): i64 {
     return 0;
 }
 
-# Thin wrapper over the shared resolver — see `fs_resolve_in_path` in
-# `src/lib/fs.cyr`, which is also what `xargs` uses. This file used to carry a
-# byte-identical 45-line copy of it, so the CWD-execution hole below had to be
-# found and fixed twice.
-# ⚠ Returns 0 when the command is not found. The caller MUST NOT pass that to
-# exec — it reports the failure instead.
+# The walk is at an entry `depth` levels down now, or at a directory it has just left. ⛔ GNU runs the
+# `-execdir … +` batches at every change of level, and so before a directory is tested under -depth (1.9.5):
+# `-type f -execdir rm {} + -o -type d -empty -delete` removed the files, and kept each directory
+# because its batch was still waiting. -1 stands for the end of a starting point.
+var _f_level_now: i64 = 0;
+fn _f_level(depth): i64 {
+    if (_f_has_execdir == 1 && depth != _f_level_now) { _f_flush_execs(_f_ast, 1); }
+    _f_level_now = depth;
+    return 0;
+}
+
 # GNU's -execdir PATH check: under it a command found through a relative PATH entry would run
 # from whichever directory the walk is in, which the tree's owner chooses. An empty entry
 # (a leading, trailing or doubled colon) or `.` is the current directory; any other entry
@@ -1489,16 +1386,14 @@ fn _f_path_insecure(pe): i64 {
                 if (load8(pe + seg) == 46) { cwd = 1; }
             }
             if (cwd == 1) {
-                _f_report_usage("The current directory is included in the PATH environment variable, which is insecure in combination with the -execdir action of find.  Please remove the current directory from your $PATH (that is, remove \".\", doubled colons, or leading or trailing colons)");  #skip-lint
+                report_usage("find", "The current directory is included in the PATH environment variable, which is insecure in combination with the -execdir action of find.  Please remove the current directory from your $PATH (that is, remove \".\", doubled colons, or leading or trailing colons)", 0);  #skip-lint
                 return 1;
             }
             if (load8(pe + seg) != 47) {
                 var rel = alloc(n + 1);
                 memcpy(rel, pe + seg, n);
                 store8(rel + n, 0);
-                k_write( 2, "kriya find: The relative path '", 31);
-                k_write( 2, rel, n);
-                k_write( 2, "' is included in the PATH environment variable, which is insecure in combination with the -execdir action of find.  Please remove that entry from $PATH\n", 152);  #skip-lint
+                report_usage("find", "The PATH environment variable has a relative entry, which is insecure in combination with the -execdir action of find.  Please remove", rel);  #skip-lint
                 return 1;
             }
             seg = i + 1;
@@ -1509,118 +1404,64 @@ fn _f_path_insecure(pe): i64 {
     return 0;
 }
 
-fn _f_resolve_exec(cmd): i64 {
-    return fs_resolve_in_path(cmd, _f_path_env);
-}
+# The command line of the last `-exec … ;`, written over by each: they allocated about 1 KiB per
+# command until 1.9.5, 100 MB for 100,000 files.
+var _f_xargv = 0;
+var _f_xbuf[2];
 
-# Run -exec for `path`, with argv tokens at argv_flat[arg_lo..arg_hi).
-# Returns 1 (exit 0) / 0 (anything else).
-fn _f_run_exec(arg_lo, arg_hi, path): i64 {
-    return _f_run_exec_in(arg_lo, arg_hi, path, 0 - 1, 0);
-}
-
-# The same, with `{}` standing for `path`, run in the directory `dirfd` when it is `>= 0`, and
-# `flags` for the spawn (1.8.2: -execdir, -ok, -okdir). ⚠ A command with a slash in it is passed
-# as written (`fs_resolve_in_path`), so under -execdir it resolves in the child's new directory.
-fn _f_run_exec_in(arg_lo, arg_hi, path, dirfd, flags): i64 {
-    var args = vec_new();
+# Run the command of the node `n`, `{}` standing for `path`, in the directory `dirfd` when it is
+# `>= 0`: `k_spawn`'s result, `flags` its flags. ⚠ A command with a slash in it is passed as written
+# (`k_execvp`), so under -execdir it resolves in the child's new directory.
+fn _f_spawn(n, path, dirfd, flags): i64 {
+    var arg_lo = load64(n + 8);
+    var arg_hi = load64(n + 16);
+    if (_f_xargv == 0) { _f_xargv = alloc((_f_argv_n + 1) * 8); }
+    var plen = strlen(path);
+    # ⛔ TWO PASSES, THE FIRST TO COUNT. The buffer was once sized for "at most four `{}`": a fifth in
+    # one token wrote past it, and `-exec echo '{}-{}-{}-{}-{}' \;` handed the child bytes of kriya's
+    # own heap. Each `{}` is two bytes standing for `plen`, so the sum below is exact, for a path
+    # shorter than two as well.
+    var need: i64 = 0;
     var i = arg_lo;
     while (i < arg_hi) {
         var tok = load64(_f_argv_flat + i * 8);
-        # Substitute `{}` literally → path.
-        var tlen = strlen(tok);
-        var has_braces: i64 = 0;
-        if (tlen == 2) {
-            if (load8(tok) == 123 && load8(tok + 1) == 125) { has_braces = 1; }
+        var k: i64 = 0;
+        while (load8(tok + k) != 0) {
+            if (load8(tok + k) == 123 && load8(tok + k + 1) == 125) { need = need + plen; k = k + 2; }
+            else { need = need + 1; k = k + 1; }
         }
-        if (has_braces == 1) {
-            vec_push(args, path);
-        } else {
-            # Substring substitution: any `{}` inside the token is replaced
-            # by the path. Common GNU idiom: `-exec sh -c 'foo {} bar' \;`.
-            # We scan + rebuild.
-            # ⛔ COUNT THE OCCURRENCES — DO NOT GUESS AT FOUR. The buffer used to be
-            # sized `tlen + plen * 4`, which silently assumed at most four `{}` in
-            # one token. A fifth ran the rebuild loop past the end of the
-            # allocation. Demonstrated with
-            # `find t -name f -exec echo '{}-{}-{}-{}-{}' \;`: kriya emitted four
-            # copies of the path, a truncated fifth, and then bytes from the
-            # ADJACENT HEAP OBJECT — its own cached PATH string — which went into
-            # the argument handed to `execve`. That is a heap disclosure straight
-            # into a child process's argv, plus corruption of kriya's own state.
-            #
-            # ⭐ The count makes the size EXACT, not merely bigger: each `{}` is two
-            # bytes standing in for `plen`, so the result is `tlen + count*(plen-2)`.
-            # That expression is also correct when `plen < 2` (a path like `.`),
-            # where the output is SHORTER than the token.
-            var count: i64 = 0;
-            var k: i64 = 0;
-            while (k + 1 < tlen) {
-                if (load8(tok + k) == 123 && load8(tok + k + 1) == 125) {
-                    count = count + 1;
-                    k = k + 2;
-                    continue;
-                }
-                k = k + 1;
-            }
-            if (count == 0) {
-                vec_push(args, tok);
-            } else {
-                var plen = strlen(path);
-                var out_cap = tlen + count * (plen - 2);
-                var out = alloc(out_cap + 1);
-                var oi: i64 = 0;
-                var ki: i64 = 0;
-                while (ki < tlen) {
-                    if (ki + 1 < tlen) {
-                        if (load8(tok + ki) == 123 && load8(tok + ki + 1) == 125) {
-                            memcpy(out + oi, path, plen);
-                            oi = oi + plen;
-                            ki = ki + 2;
-                            continue;
-                        }
-                    }
-                    store8(out + oi, load8(tok + ki));
-                    oi = oi + 1;
-                    ki = ki + 1;
-                }
-                store8(out + oi, 0);
-                vec_push(args, out);
-            }
-        }
+        need = need + 1;
         i = i + 1;
     }
-    # PATH-resolve argv[0] since execve doesn't do it for us.
-    # ⛔ A 0 here means NOT FOUND and must not reach execve: the kernel resolves a
-    # slash-free name against the CURRENT DIRECTORY, so passing it through would
-    # run whatever happens to sit in the tree being walked — an attacker-writable
-    # location in the common `find /shared -exec` shape.
-    var exec_path: i64 = 0;
-    if (vec_len(args) > 0) {
-        var first = vec_get(args, 0);
-        exec_path = _f_resolve_exec(first);
-        if (exec_path == 0) {
-            k_write( 2, "kriya find: ", 12);
-            k_write( 2, first, strlen(first));
-            k_write( 2, ": command not found\n", 20);
-            _f_any_failed = 1;
-            return 0;
+    var out = _fs_room(&_f_xbuf, 0, need);
+    if (out == 0) { return K_SPAWN_FORKFAIL + 12; }          # ENOMEM
+    var oi: i64 = 0;
+    i = arg_lo;
+    while (i < arg_hi) {
+        var t = load64(_f_argv_flat + i * 8);
+        store64(_f_xargv + (i - arg_lo) * 8, out + oi);
+        var q: i64 = 0;
+        while (load8(t + q) != 0) {
+            if (load8(t + q) == 123 && load8(t + q + 1) == 125) {
+                memcpy(out + oi, path, plen);
+                oi = oi + plen;
+                q = q + 2;
+            } else {
+                store8(out + oi, load8(t + q));
+                oi = oi + 1;
+                q = q + 1;
+            }
         }
-        # ⛔ DO NOT write `resolved` back into args[0]. It is the EXEC TARGET,
-        # not argv[0] — `execvp` resolves the name to decide what to run and
-        # hands the child argv[0] exactly as written. Overwriting made every
-        # child report itself by absolute path (`/usr/bin/rm:` where GNU says
-        # `rm:`); see `k_spawn_as` in src/lib/spawn.cyr.
+        store8(out + oi, 0);
+        oi = oi + 1;
+        i = i + 1;
     }
-    # ⛔ `k_spawn`, NOT stdlib `exec_env` — that one dup2s /dev/null onto fd 2, so
+    store64(_f_xargv + (arg_hi - arg_lo) * 8, 0);
+    # ⛔ `k_spawn`, NOT stdlib `exec_env`: that one dup2s /dev/null onto fd 2, so
     # the child could not report anything. `find rot -name '*.tmp' -exec rm {} \;`
     # on an unwritable directory printed NOTHING and exited 0 while deleting
     # nothing; GNU prints a "Permission denied" line per file.
-    var r = k_spawn_in(exec_path, args, ab_env(), dirfd, flags);
-    # POSIX: `-exec` is TRUE only when the utility exits 0.
-    # ⚠ A command that could not run or was killed also makes find exit 1 — a
-    # kriya decision: GNU says so and exits 0 in this `;` form.
-    return _f_exec_outcome(r, vec_get(args, 0), 0);
+    return _f_run(_f_xargv, dirfd, flags);
 }
 
 # Evaluate AST node `n` for the given entry context.
@@ -1629,6 +1470,9 @@ fn _f_run_exec_in(arg_lo, arg_hi, path, dirfd, flags): i64 {
 #   8  name (cstr)
 #   16 stat_buf ptr
 #   24 depth (i64)
+#   32 the parent's open directory (AT_FDCWD for a starting point)
+#   40 the entry's name in it (the starting point as written)
+#
 # The operators, in a loop down the right spine (see `_f_chain`), recursing only
 # into left children. A `!` on the way flips the value the rest produces: under
 # `-a` a false left side IS the value, under `-o` a true one is, and past either
@@ -1658,20 +1502,44 @@ fn _f_eval(n, ctx): i64 {
     return result;
 }
 
-# 1 for the tests that need the entry's stat: GNU's `need_stat` / `need_type`.
-# ⚠ -prune is one of them only without -depth, where it has to know a directory.
-fn _f_needs_stat(k): i64 {
-    if (k == F_N_TYPE || k == F_N_SIZE || k == F_N_MTIME || k == F_N_MMIN) { return 1; }
+# What the test `k` needs to know: 1 the stat, 2 the type alone, 0 neither (GNU's `need_stat` and
+# `need_type`, as `find -D opt` prints them). ⚠ -prune asks for the stat, as GNU's does, though the
+# type would do: in a directory that cannot be searched it is false, and `-prune -o -print` lists the
+# names. Under -depth it has no effect and needs nothing.
+fn _f_needs(k): i64 {
+    if (k == F_N_SIZE || k == F_N_MTIME || k == F_N_MMIN) { return 1; }
     if (k == F_N_EMPTY || k == F_N_NEWER || k == F_N_PERM) { return 1; }
     if (k == F_N_UID || k == F_N_GID || k == F_N_NOUSER || k == F_N_NOGROUP) { return 1; }
+    if (k == F_N_TYPE) { return 2; }
     # ⚠ -delete reads the type to choose AT_REMOVEDIR. An entry that could not be stat'd has had
     # its failure reported already, and the parent permissions that hid it would refuse the unlink.
-    if (k == F_N_DELETE) { return 1; }
+    if (k == F_N_DELETE) { return 2; }
     if (k == F_N_PRUNE) {
         if (_f_depth_first == 0) { return 1; }
     }
     return 0;
 }
+
+# Is what the test `k` needs known of this entry? ⭐ THE STAT IS MADE HERE, BY THE FIRST TEST THAT
+# ASKS FOR IT, when the directory gave the type (1.9.5): `find /usr -type f` made one for each of
+# 200,000 entries and used none. ⛔ And in a directory that can be read and not searched, where each
+# fails, `-type f` was false of every file and `! -type f` true, against the type in the directory.
+fn _f_knows(k, ctx): i64 {
+    var need = _f_needs(k);
+    if (need == 0) { return 1; }
+    if (_f_known == F_KNOWN_NOTHING) { return 0; }
+    if (need == 2) { return 1; }
+    if (_f_known == F_KNOWN_NO_MORE) { return 0; }
+    var r = fs_lstat_at(load64(ctx + 32), load64(ctx + 40), load64(ctx + 16));
+    if (r < 0) {
+        _f_known = F_KNOWN_NO_MORE;
+        return _f_fail(load64(ctx + 0), 0 - r);
+    }
+    _f_known = F_KNOWN_ALL;
+    return 1;
+}
+
+var _f_foldbuf[2];         # the path folded for `-iregex`
 
 fn _f_eval_leaf(n, ctx): i64 {
     var k = load64(n);
@@ -1684,8 +1552,8 @@ fn _f_eval_leaf(n, ctx): i64 {
     # FALSE — silently, since the walk already reported the failure — and one that
     # does not is answered as usual. GNU's FTS_NS; kriya skipped the entry, so
     # `find -L t` did not list a link into an unsearchable directory (1.7.1).
-    if (_f_nostat == 1) {
-        if (_f_needs_stat(k) == 1) { return 0; }
+    if (_f_known != F_KNOWN_ALL) {
+        if (_f_knows(k, ctx) == 0) { return 0; }
     }
 
     var path = load64(ctx + 0);
@@ -1696,7 +1564,7 @@ fn _f_eval_leaf(n, ctx): i64 {
     if (k == F_N_NAME) {
         var pat = load64(n + 8);
         var plen = load64(n + 16);
-        return _f_glob_match(pat, plen, name, strlen(name));
+        return glob_match(pat, plen, name, strlen(name));
     }
     if (k == F_N_REGEX) {
         # ⭐ Whole path, anchored at both ends. niyama's search finds an
@@ -1707,9 +1575,8 @@ fn _f_eval_leaf(n, ctx): i64 {
         var fold = load64(n + 16);
         if (fold == 1) {
             if (load64(n + 24) == F_RX_BRE) {
-                var fb = alloc(slen + 1);
-                _f_fold_bytes(subj, fb, slen);
-                subj = fb;
+                subj = _fs_room(&_f_foldbuf, 0, slen + 1);
+                icase_fold_bytes(path, subj, slen);
             }
         }
         var nfa = load64(n + 8);
@@ -1732,7 +1599,10 @@ fn _f_eval_leaf(n, ctx): i64 {
         if (niyama_bre_group_end(nfa, 0) != slen) { return 0; }
         return 1;
     }
-    if (k == F_N_TYPE)   { return _f_eval_type_predicate(load64(n + 8), st); }
+    if (k == F_N_TYPE)   {
+        if ((load64(st + 24) & FS_S_IFMT) == load64(n + 8)) { return 1; }
+        return 0;
+    }
     if (k == F_N_SIZE)   { return _f_eval_size_predicate(load64(n + 8), load64(n + 16), load64(n + 24),
           load64(st + 48)); }
     if (k == F_N_MTIME)  { return _f_eval_time(n, st); }
@@ -1771,29 +1641,66 @@ fn _f_eval_leaf(n, ctx): i64 {
         if (userdb_group_name(load64(st + 32) & 4294967295) == 0) { return 1; }
         return 0;
     }
-    if (k == F_N_PRINT) {
-        k_write( 1, path, strlen(path));
-        var nl[2]; store8(&nl, 10);
-        k_write( 1, &nl, 1);
-        return 1;
-    }
-    if (k == F_N_PRINT0) {
-        k_write( 1, path, strlen(path));
-        var nz[2]; store8(&nz, 0);
-        k_write( 1, &nz, 1);
-        return 1;
-    }
+    if (k == F_N_PRINT)  { return _f_print(path, 10); }
+    if (k == F_N_PRINT0) { return _f_print(path, 0); }
     if (k == F_N_EXECPLUS) {
         var xst = load64(n + 24);
         if (load64(xst + F_XP_DIR) == 1) { return _f_execdirplus_add(xst, ctx); }
         return _f_execplus_add(xst, path);
     }
     if (k == F_N_EXEC) {
-        return _f_run_exec(load64(n + 8), load64(n + 16), path);
+        # ⚠ A command that could not run or was killed also makes find exit 1 — a kriya decision: GNU
+        # says so and exits 0 in this `;` form.
+        var xr = _f_spawn(n, path, 0 - 1, 0);
+        return _f_exec_outcome(xr, load64(_f_xargv), 0);
     }
     if (k == F_N_EXECDIR || k == F_N_OK || k == F_N_OKDIR) { return _f_run_execdir(k, n, ctx); }
     if (k == F_N_DELETE) { return _f_delete(ctx); }
     return 0;
+}
+
+# -print and -print0. ⛔ THE PATH AND ITS TERMINATOR IN ONE WRITE (1.9.5): in two, a second `find` on
+# the same pipe or file could put its own path between them, and `-print0 | xargs -0 rm` then got a
+# name made of both. ⚠ `path` is the walk's buffer, so its NUL can stand aside for a moment.
+fn _f_print(path, term): i64 {
+    if (term == 10) {
+        if (quote_tty() == 1) { path = _f_tty_name(path); }
+    }
+    var len = strlen(path);
+    store8(path + len, term);
+    k_write( 1, path, len + 1);
+    store8(path + len, 0);
+    return 1;
+}
+
+# `path` as `-print` shows it on a TERMINAL: `?` for each byte sequence that is not a character to
+# print, a control character or bytes that are not UTF-8. ⛔ A name can hold an escape sequence, which
+# the terminal would carry out (1.9.5). As GNU in the UTF-8 locale a terminal is in, which hides also the
+# few characters its C library does not print (U+2028, unassigned ones). A pipe, a file and -print0 get the
+# bytes as they are.
+var _f_ttybuf[2];
+fn _f_tty_name(path): i64 {
+    var len = strlen(path);
+    var out = _fs_room(&_f_ttybuf, 0, len + 1);
+    var i: i64 = 0;
+    var o: i64 = 0;
+    var cp[8];
+    while (i < len) {
+        var c = load8(path + i);
+        var n: i64 = 1;
+        var show: i64 = 1;
+        if (c < 32 || c == 127) { show = 0; }
+        elif (c > 127) {
+            n = unicode_decode_utf8(path, i, len, &cp);
+            if (n < 0) { n = 0 - n; show = 0; }
+            elif (load64(&cp) < 160) { show = 0; }                 # U+0080 to U+009F: controls too
+        }
+        if (show == 1) { memcpy(out + o, path + i, n); o = o + n; }
+        else { store8(out + o, 63); o = o + 1; }
+        i = i + n;
+    }
+    store8(out + o, 0);
+    return out;
 }
 
 # -delete (ADR 0027). ⛔ `unlinkat(parent, name)` from the descriptor the walk opened the parent
@@ -1812,13 +1719,11 @@ fn _f_delete(ctx): i64 {
     if ((load64(st + 24) & FS_S_IFMT) == FS_S_IFDIR) { flags = 512; }    # AT_REMOVEDIR
     var r = fs_unlinkat(load64(ctx + 32), load64(ctx + 40), flags);
     if (r < 0) {
-        var m = "errno";
-        if (errmsg_is_known(0 - r) == 1) { m = errmsg_for(0 - r); }
-        var pre = "cannot delete: ";
-        var msg = alloc(strlen(pre) + strlen(m) + 1);
-        memcpy(msg, pre, strlen(pre));
-        memcpy(msg + strlen(pre), m, strlen(m) + 1);
-        report_note("find", path, msg);
+        _report_prefix("find");
+        report_operand(path);
+        k_write( 2, ": cannot delete: ", 17);
+        report_errno(0 - r);
+        k_write( 2, "\n", 1);
         _f_any_failed = 1;
         return 0;
     }
@@ -1893,14 +1798,15 @@ fn _f_visit(ctx, depth): i64 {
 # ⭐ `pdfd` / `rel` name the entry relative to its parent's open directory (ADR 0027), the starting
 # points relative to AT_FDCWD. Every stat and open of the walk goes through them, so an entry is
 # always the one inside the directory the walk actually opened. `path` is for printing and the tests.
-# ⚠ agnos has no open-relative-to-fd and no symlinks to race, so there it is AT_FDCWD and the path.
+# ⚠ agnos has no call that takes a descriptor and a name: fs.cyr joins the descriptor's noted path, so there
+# a directory swapped for a link during the walk can redirect it (ADR 0027).
 #
 # ⭐ THE WALK IS A LOOP SINCE 1.8.9, and its paths are ONE buffer. It was a recursion, and with
 # descriptors no longer the limit (1.8.6) the stack was: a guard stopped it at 15,701 levels under
 # 8 MiB, where GNU's has no limit. ⛔ And every entry's path and stat buffer were allocated and
 # never freed, so memory was the entry count times the depth: about 250 MB near the guard, 2.1 GB
 # for `find -depth -delete` reporting a failure at every level, and `find /usr -name none` 99 MB
-# against GNU's 8.5 (roadmap 1.10.6's memory half, moved here). Now the path is the walk's one
+# against GNU's 8.5. Now the path is the walk's one
 # buffer (`wk_path_push`), and an entry's stat and context record are one buffer per DEPTH: an
 # entry at depth d+1 is looked at only while no level d+1 is open, so they never collide.
 # A directory being read is a level of the shared walk (src/lib/walk.cyr), its slots:
@@ -1941,19 +1847,15 @@ fn _f_lv_buf(depth, kind): i64 {
 # The name `-name` tests. ⛔ Below a starting point it is the directory entry the walk read, not a
 # scan of the path: `_f_name_of` walks the whole path for its last `/`, so every entry cost its
 # depth, and `find -name f` over 100,000 levels took 21 s against GNU's 5 (1.8.9). Only a starting
-# point needs `_f_name_of`'s trailing-slash rule. ⚠ On agnos `rel` is the whole path.
+# point needs `_f_name_of`'s trailing-slash rule.
 fn _f_entry_name(path, rel, depth): i64 {
     if (depth == 0) { return _f_name_of(path); }
-    #ifdef CYRIUS_TARGET_AGNOS
-    return path_basename_ptr(path);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
     return rel;
-    #endif
 }
 
 # Open the directory `rel` in `pdfd`, whose path is the walk's (`plen` long) and whose stat is
-# `st_buf`, as level `depth`. 1 when it was entered; 0 when it could not be, already reported.
+# `st_buf`, as level `depth`. 1 when it was entered; 0 when it could not be, already reported; -1 when
+# it must not be, and is not to be evaluated either.
 fn _f_open_level(pdfd, rel, depth, st_buf, plen): i64 {
     var path = wk_path(_f_wk);
     # ⛔ FS_O_CLOEXEC since 1.8.2: without it every -exec child received one open descriptor
@@ -1963,10 +1865,23 @@ fn _f_open_level(pdfd, rel, depth, st_buf, plen): i64 {
     # ⭐ A level of the shared walk (src/lib/walk.cyr), which keeps at most 32 directories open
     # however deep the tree is.
     var dfd = wk_open(_f_wk, depth, pdfd, rel, open_flags);
-    if (dfd < 0) {
-        _f_report_path(path, 0 - dfd);
-        _f_any_failed = 1;
-        return 0;
+    if (dfd < 0) { return _f_fail(path, 0 - dfd); }
+    # ⛔ `/` CAN BE MOUNTED BELOW A STARTING POINT, and `-delete` went in and emptied it (1.9.5). The question
+    # is asked of the open directory, so nothing can take its place afterwards.
+    if (_f_has_delete == 1) {
+        var pst[144];
+        var pr = fs_fstatat(dfd, "", &pst, 4096);          # AT_EMPTY_PATH
+        var no: i64 = 0;
+        if (pr != 0) { _f_fail(path, 0 - pr); no = 1; }
+        elif (protected_is(&pst) == 1) {
+            report_note("find", path, "-delete refuses to operate on a protected path (ADR 0004)");
+            _f_any_failed = 1;
+            no = 1;
+        }
+        if (no == 1) {
+            wk_close(_f_wk, depth, path);
+            return 0 - 1;
+        }
     }
     # ⛔ A push that fails leaves the ancestor unrecorded, which is exactly what a
     # loop needs to go unnoticed — so do not descend (`fs_dirstack_push`).
@@ -1985,16 +1900,18 @@ fn _f_open_level(pdfd, rel, depth, st_buf, plen): i64 {
     return 1;
 }
 
-# Look at the entry `rel` in `pdfd` at `depth`, its path the walk's (`plen` long): stat it,
-# evaluate the expression (before its entries, or after them under -depth), and open it as a
-# level when the walk goes into it. 1 when it did; then `_f_leave` finishes it.
-fn _f_entry(pdfd, rel, depth, plen): i64 {
+# Look at the entry `rel` in `pdfd` at `depth`, its path the walk's (`plen` long) and its type
+# `dtype`, a DT_* or 0: stat it, evaluate the expression (before its entries, or after them under
+# -depth), and open it as a level when the walk goes into it. 1 when it did; then `_f_leave`
+# finishes it.
+fn _f_entry(pdfd, rel, depth, plen, dtype): i64 {
+    _f_level(depth);
     var path = wk_path(_f_wk);
     # The WALK's stat, which is fts's rather than the tests': a dangling link
     # (ENOENT) is the link itself, silently, and any other failure is reported.
     # ⛔ BELOW A STARTING POINT, AN ENTRY THAT CANNOT BE STAT'D IS STILL EVALUATED,
     # as GNU does (FTS_NS): reported once, exit 1, its name tested and its
-    # metadata unknown (`_f_nostat`). A link through a non-directory (ENOTDIR,
+    # metadata unknown (`_f_known`). A link through a non-directory (ENOTDIR,
     # `l -> file/x`) is the one exception to "unknown": GNU's tests fall back to
     # the link's own stat, so `-type l` is true of it. ELOOP is a loop and is not
     # evaluated; neither is a starting point. kriya skipped every such entry, so
@@ -2002,23 +1919,29 @@ fn _f_entry(pdfd, rel, depth, plen): i64 {
     var st_buf = _f_lv_buf(depth, 0);
     var r: i64 = 0;
     var follows = _f_follows(depth);
-    if (follows == 1) {
+    var known = F_KNOWN_ALL;
+    # A file whose type the directory gave waits for `_f_knows`. ⚠ Not a directory, which the walk
+    # goes into, nor a link it follows, whose target has the type that counts.
+    if (dtype != 0 && dtype != 4) {                            # DT_DIR
+        if (follows == 0 || dtype != 10) { known = F_KNOWN_TYPE; }    # DT_LNK
+    }
+    if (known == F_KNOWN_TYPE) {
+        store64(st_buf + 24, dtype << 12);                     # S_IFMT is DT_* moved up
+    } elif (follows == 1) {
         r = fs_fstatat(pdfd, rel, st_buf, 0);
         if (r == (0 - 2)) { r = fs_lstat_at(pdfd, rel, st_buf); }
     } else {
         r = fs_lstat_at(pdfd, rel, st_buf);
     }
-    var nostat: i64 = 0;
     if (r < 0) {
-        _f_report_path(path, 0 - r);
-        _f_any_failed = 1;
+        _f_fail(path, 0 - r);
         if (depth == 0) { return 0; }
         if (r == (0 - 40)) { return 0; }
         if (r == (0 - 20)) {
             if (follows == 1) { r = fs_lstat_at(pdfd, rel, st_buf); }
         }
         if (r < 0) {
-            nostat = 1;
+            known = F_KNOWN_NOTHING;
             var z: i64 = 0;
             while (z < 144) { store8(st_buf + z, 0); z = z + 1; }
         }
@@ -2054,11 +1977,11 @@ fn _f_entry(pdfd, rel, depth, plen): i64 {
         if (depth >= _f_maxdepth) { descend = 0; }
     }
 
-    if (nostat == 1) {
-        # Its type is unknown, so it is not entered — GNU's `state.type` of 0.
-        _f_nostat = 1;
+    if (known != F_KNOWN_ALL) {
+        # A file, or something of an unknown type, which is not entered: GNU's `state.type` of 0.
+        _f_known = known;
         _f_visit(ctx, depth);
-        _f_nostat = 0;
+        _f_known = F_KNOWN_ALL;
         return 0;
     }
     if (_f_depth_first == 0) {
@@ -2071,7 +1994,8 @@ fn _f_entry(pdfd, rel, depth, plen): i64 {
     # directory is still evaluated after its error, as GNU's -depth does; without -depth it
     # already was.
     if (descend == 1) {
-        if (_f_open_level(pdfd, rel, depth, st_buf, plen) == 1) { return 1; }
+        var went = _f_open_level(pdfd, rel, depth, st_buf, plen);
+        if (went != 0) { return went; }
     }
     _f_visit(ctx, depth);
     return 0;
@@ -2083,6 +2007,7 @@ fn _f_leave(depth): i64 {
     var path = wk_path(_f_wk);
     if (wk_u(_f_wk, depth, 1) == 1) { fs_dirstack_pop(_f_walk_path); }
     wk_close(_f_wk, depth, path);
+    _f_level(depth);
     if (_f_depth_first == 0) { return 0; }
     # ⛔ The way back up was not the way down: evaluate nothing more (`-delete` above all).
     if (wk_broken(_f_wk) == 1) { return 0; }
@@ -2095,13 +2020,8 @@ fn _f_leave(depth): i64 {
     if (depth == 0) { store64(ctx + 8, _f_name_of(path)); }
     if (depth > 0) {
         store64(ctx + 8, _f_entry_name(path, wk_cur_name(_f_wk, depth - 1), depth));
-        #ifndef CYRIUS_TARGET_AGNOS
         store64(ctx + 32, wk_fd(_f_wk, depth - 1));
         store64(ctx + 40, wk_cur_name(_f_wk, depth - 1));
-        #endif
-        #ifdef CYRIUS_TARGET_AGNOS
-        store64(ctx + 40, path);
-        #endif
     }
     _f_visit(ctx, depth);
     return 0;
@@ -2110,7 +2030,7 @@ fn _f_leave(depth): i64 {
 # One starting point `p`.
 fn _f_tree(p): i64 {
     var l0 = wk_path_set(_f_wk, p);
-    if (_f_entry(0 - 100, p, 0, l0) == 0) { return 0; }
+    if (_f_entry(0 - 100, p, 0, l0, 0) == 0) { return 0; }
     var depth: i64 = 0;
     var running: i64 = 1;
     while (running == 1) {
@@ -2118,8 +2038,7 @@ fn _f_tree(p): i64 {
         var ent = wk_next(_f_wk, depth);
         if (ent < 0) {
             wk_path_cut(_f_wk, plen);
-            _f_report_path(wk_path(_f_wk), 0 - ent);
-            _f_any_failed = 1;
+            _f_fail(wk_path(_f_wk), 0 - ent);
         }
         if (ent <= 0) {
             _f_leave(depth);
@@ -2138,13 +2057,11 @@ fn _f_tree(p): i64 {
         var clen = wk_path_push(_f_wk, plen, ename);
         # ⚠ `ename` is good until the next `wk_next` of this level, which is after this entry
         # and its whole subtree; `_f_leave` takes it again from the walk.
-        var cdfd = dfd;
-        var crel = ename;
+        var dtype = fs_dent_type(ent);
         #ifdef CYRIUS_TARGET_AGNOS
-        cdfd = 0 - 100;
-        crel = wk_path(_f_wk);
+        dtype = 0;                                             # its own numbers, not DT_*
         #endif
-        if (_f_entry(cdfd, crel, depth + 1, clen) == 1) {
+        if (_f_entry(dfd, ename, depth + 1, clen, dtype) == 1) {
             depth = depth + 1;
         } else {
             wk_path_cut(_f_wk, plen);
@@ -2169,14 +2086,13 @@ fn cmd_find(start: i64): i64 {
     _f_now_nsec = now_ns % 1000000000;
     _f_any_failed = 0;
     _f_err = 0;
-    _f_err_msg = 0;
     _f_follow_mode = 0;
     _f_maxdepth = 0 - 1;
     _f_mindepth = 0;
     _f_depth_first = 0;
     _f_prune_hit = 0;
     _f_walk_path = 0;
-    _f_nostat = 0;
+    _f_known = F_KNOWN_ALL;
     _f_nest = 0;
     _f_nest_cap = _f_nest_max();
     _f_has_delete = 0;
@@ -2273,14 +2189,8 @@ fn cmd_find(start: i64): i64 {
         _f_ast = _f_node_new(F_N_PRINT, 0, 0, 0);
     } else {
         _f_ast = _f_parse_list();
-        if (_f_err == 1) {
-            _f_report_usage(_f_err_msg);
-            return EXIT_USAGE;
-        }
-        if (_f_pos != _f_argv_n) {
-            _f_report_usage("trailing tokens after expression (missing operator?)");
-            return EXIT_USAGE;
-        }
+        if (_f_err == 1) { return report_usage("find", _f_err_msg, _f_err_val); }
+        if (_f_pos != _f_argv_n) { return report_usage("find", "unexpected", _f_tok()); }
         # If the user wrote no action, GNU implicitly appends -print
         # in an AND with the expression.
         if (_f_has_action(_f_ast) == 0) {
@@ -2293,16 +2203,12 @@ fn cmd_find(start: i64): i64 {
     # kriya refuses, as `rm -i` does, before anything runs.
     if (_f_ok_name != 0) {
         if (k_isatty(0) == 0) {
-            k_write( 2, "kriya find: error: ", 19);
-            k_write( 2, _f_ok_name, strlen(_f_ok_name));
-            k_write( 2, " requires stdin to be a terminal\n", 33);
-            return EXIT_USAGE;
+            return report_usage("find", _f_cat(_f_ok_name, " requires stdin to be a terminal"), 0);
         }
     }
     if (_f_has_execdir == 1) {
         #ifdef CYRIUS_TARGET_AGNOS
-        _f_report_usage("-execdir and -okdir need a working directory, which agnos does not have");
-        return EXIT_USAGE;
+        return report_usage("find", "-execdir and -okdir need a working directory, which agnos does not have", 0);
         #endif
         if (_f_path_insecure(_f_path_env) == 1) { return EXIT_USAGE; }
     }
@@ -2313,15 +2219,14 @@ fn cmd_find(start: i64): i64 {
     if (_f_has_delete == 1) {
         if (_f_has_prune == 1) {
             if (_f_depth_given == 0) {
-                _f_report_usage("The -delete action automatically turns on -depth, but -prune does nothing when -depth is in effect.  If you want to carry on anyway, just explicitly use the -depth option.");  #skip-lint
-                return EXIT_USAGE;
+                return report_usage("find", "The -delete action automatically turns on -depth, but -prune does nothing when -depth is in effect.  If you want to carry on anyway, just explicitly use the -depth option.", 0);  #skip-lint
             }
         }
         # -L: GNU follows a link inside the tree, deletes the TARGET's contents, then fails on the
         # link, which is ADR 0010's shape everywhere at once. rm never follows a link (ADR 0003).
         if (_f_follow_mode == 1) {
-            _f_report_usage("-delete refuses -L: it would delete through symlinks, outside the tree (ADR 0027)");
-            return EXIT_USAGE;
+            return report_usage("find",
+              "-delete refuses -L: it would delete through symlinks, outside the tree (ADR 0027)", 0);
         }
         _f_depth_first = 1;
         # ADR 0004: a protected starting point refuses the WHOLE invocation, as in rm.
@@ -2345,11 +2250,11 @@ fn cmd_find(start: i64): i64 {
         var p = vec_get(start_paths, pi);
         var walk_it: i64 = 1;
         if (_f_has_delete == 1) {
-            # ⛔ ADR 0010, per starting point as in rm: `link/` resolves to the target, so GNU empties
-            # it and then fails on `link/`. And -H follows a starting point that is a link, which is
-            # the same thing spelled differently.
-            if (protected_is_slashed_symlink(p) == 1) {
-                report_note("find", p, "is a symlink with a trailing slash: -delete refuses it (ADR 0010)");
+            # ⛔ ADR 0010, per starting point as in rm: `link/`, `link/.` and `link/sub/..` resolve to
+            # the target, so GNU empties it and then fails on the link. And -H follows a starting point
+            # that is a link, which is the same thing spelled differently.
+            if (protected_through_symlink(p) == 1) {
+                report_note("find", p, "names a directory through a symlink: -delete refuses it (ADR 0010)");
                 _f_any_failed = 1;
                 walk_it = 0;
             } elif (_f_follow_mode == 2) {
@@ -2366,13 +2271,14 @@ fn cmd_find(start: i64): i64 {
         if (walk_it == 1) {
             wk_reset(_f_wk);
             _f_tree(p);
+            _f_level(0 - 1);
             # ⛔ A walk stopped because its way back up had moved (src/lib/walk.cyr) reported it,
             # and is a failure: the first cut exited 0 here.
             if (wk_broken(_f_wk) == 1) { _f_any_failed = 1; }
         }
         pi = pi + 1;
     }
-    _f_flush_execs(_f_ast);
+    _f_flush_execs(_f_ast, 0);
 
     if (_f_any_failed == 1) { return EXIT_FAILURE; }
     return EXIT_SUCCESS;
@@ -2386,8 +2292,8 @@ fn find_help_declare(): i64 {
       "find [STARTPATH...] [EXPRESSION]");
     help_positional(0, HELP_POS_UNBOUNDED, "STARTPATH,EXPRESSION");
     help_destructive(1);
-    help_operands("Predicates combine with !, -a, -o and GNU's `,` (both sides run; the value is the right one's); parentheses group. The default action is -print. -maxdepth, -mindepth and -depth are global: they apply to the whole walk wherever they are written. -prune stops the walk entering a directory, and has no effect under -depth. -perm takes a mode as chmod does, octal or symbolic: MODE is exactly those bits, -MODE all of them, /MODE any of them. Numbers take +N (more than) and -N (less than). Symlinks are not followed unless -L is given; -H follows only the starting points (ADR 0003). ⚠ -regex/-iregex match the WHOLE PATH as written (leading `./` included) and default to POSIX BRE — GNU defaults to EMACS regex, where an unescaped `+` is a quantifier rather than a literal. Use -regextype posix-extended for `+`/`?`; -regextype emacs is refused by name (ADR 0005). `-exec CMD {} +` runs CMD once per batch of paths, as many as fit in 131,072 bytes, as GNU does; it is always true, and a CMD that fails makes find exit 1. -delete removes the entry (a directory once its entries are gone) and turns on -depth; it carries rm's refusals: -L is refused, a protected starting point refuses the whole run (ADR 0004), and a symlink starting point with a trailing slash, or one -H would follow, is refused (ADR 0010, ADR 0027). -execdir runs CMD in the directory holding the entry, with {} as ./NAME, `+` batching per directory; it is refused when PATH holds `.`, an empty or a relative entry, as in GNU. -ok and -okdir ask `< CMD ... PATH > ? ` first and run on an answer starting with y; ⚠ stdin must be a terminal (ADR 0002), and the command reads /dev/null.");  #skip-lint
-    help_exit(1, "an entry could not be read or deleted, -exec reported failure, -L found a loop, or -delete refused a starting point");  #skip-lint
+    help_operands("Predicates combine with !, -a, -o and GNU's `,` (both sides run; the value is the right one's); parentheses group. The default action is -print. -maxdepth, -mindepth and -depth are global: they apply to the whole walk wherever they are written. -prune stops the walk entering a directory, and has no effect under -depth. -perm takes a mode as chmod does, octal or symbolic: MODE is exactly those bits, -MODE all of them, /MODE any of them. Numbers take +N (more than) and -N (less than). Symlinks are not followed unless -L is given; -H follows only the starting points (ADR 0003). ⚠ -regex/-iregex match the WHOLE PATH as written (leading `./` included) and default to POSIX BRE — GNU defaults to EMACS regex, where an unescaped `+` is a quantifier rather than a literal. Use -regextype posix-extended for `+`/`?`; -regextype emacs is refused by name (ADR 0005). `-exec CMD {} +` runs CMD once per batch of paths, as many as fit in 131,072 bytes, as GNU does; it is always true, and a CMD that fails makes find exit 1. -delete removes the entry (a directory once its entries are gone) and turns on -depth; it carries rm's refusals: -L is refused, a protected starting point refuses the whole run (ADR 0004), and a starting point that names a directory through a symlink (`link/`, `link/.`, a `link/..` that leads elsewhere, or `link` under -H) is refused (ADR 0010, ADR 0027). -execdir runs CMD in the directory holding the entry, with {} as ./NAME, `+` batching per directory; it is refused when PATH holds `.`, an empty or a relative entry, as in GNU. -ok and -okdir ask `< CMD ... PATH > ? ` first and run on an answer starting with y; ⚠ stdin must be a terminal (ADR 0002), and the command reads /dev/null.");  #skip-lint
+    help_exit(1, "an entry could not be read or deleted, a command could not run or an -exec + reported failure, -L found a loop, -newer's FILE could not be read, or -delete refused a starting point");  #skip-lint
     help_example("find . -name '*.log'");
     help_example("find /var -type f -size +1M");
     help_example("find . -name .git -prune -o -type f -print");

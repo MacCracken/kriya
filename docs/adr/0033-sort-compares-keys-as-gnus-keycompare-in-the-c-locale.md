@@ -1,6 +1,6 @@
 # 0033 — `sort` compares keys as GNU's `keycompare` does, in the C locale
 
-**Status**: Accepted; amended at 1.9.2 (past memory: temporary runs, `-S`, `-T`)
+**Status**: Accepted; amended at 1.9.2 (past memory: temporary runs, `-S`, `-T`) and at 1.9.5 (how it uses memory)
 **Date**: 2026-11-04
 
 ## Context
@@ -24,8 +24,9 @@ choice between three specifications that disagree:
 ## Decision
 
 **kriya's `sort` orders lines with GNU's `keycompare` and `compare`, ported function for function,
-in the C locale.** Every key, letter and option GNU takes under `LC_ALL=C` gives GNU's order, and
-each comparator is the one GNU calls:
+in the C locale.** Every key and letter GNU takes under `LC_ALL=C` gives GNU's order, and
+each comparator is the one GNU calls. Of its options, `--files0-from`, `--compress-program`, `--debug` and the
+obsolescent `+POS -POS` are not taken.
 
 - **Fields and keys**: `begfield` and `limfield` as GNU writes them, with GNU's blanks (space, tab
   and, under `-z`, newline). Every `-k` is one more key, in command-line order. A field or offset too
@@ -74,15 +75,15 @@ file that could not be read exited 1, which under `-c` is the answer "not sorted
   - `-g` and `-R` cost more per key than a byte compare, a parse or a digest; kriya computes the
     first key's once per line, as GNU does.
 - **Neutral**
-  - The external sort for inputs past the 256 MiB buffer, with `-S` and `-T`, is still roadmap
-    1.9.2.
+  - The external sort for inputs past the 256 MiB buffer, with `-S` and `-T`, came one release later
+    (below).
 
 ## Amended at 1.9.2: past memory
 
 Until 1.9.2 an input past the 256 MiB buffer was truncated, with a warning, in every mode. Now:
 
 - **`-S SIZE` is a budget for the input's bytes and its line records together**, as GNU's buffer
-  is: 56 bytes a line, 72 under `-R`, 96 under `-g`. The default is 512 MiB. GNU's spellings are
+  is: 56 bytes a line, 72 under `-R`, 96 under `-g`. The default was 512 MiB (below). GNU's spellings are
   taken, measured on 9.4 to 9.12: K, M, G, T, P, E, Z, Y, R, Q (and `g`, `t`) in powers of 1024,
   `b` for bytes, `N%` of physical memory, KiB for a bare number, the largest of several, 2^64 and
   past refused. It changes how much is held, never the order.
@@ -92,7 +93,7 @@ Until 1.9.2 an input past the 256 MiB buffer was truncated, with a warning, in e
   for the next. A tie in a merge goes to the earlier run, so the output is the in-memory sort's.
 - **A run is created in the next `-T DIR`** (round robin, as GNU's), or `$TMPDIR`, or /tmp,
   opened twice, to write and to read from the start, and **unlinked at once**. Nothing is left
-  behind however `sort` ends, an interrupt included, and agnos needs no lseek to read a run back.
+  behind however `sort` ends, an interrupt included, and no run has to be rewound to be read back.
   A directory where no run can be made is GNU's exit 2.
 - ⚠ GNU's sixteen-way grouping cannot change the output, even for `-m -u` over unsorted files: a
   line from another group never lands between two equal lines of one. kriya groups as GNU does
@@ -100,9 +101,37 @@ Until 1.9.2 an input past the 256 MiB buffer was truncated, with a warning, in e
 
 Measured: 4 million lines (44 MB) sort in 8.79 s in memory, 5.97 s under `-S 10M` and 5.00 s under
 `-S 1M`, against GNU's 0.63 s on all its threads; `-S 10M` holds kriya to a 33 MB peak, where in
-memory takes 261. The runs are faster because each buffer's sort stays in cache (roadmap 1.10.8).
+memory takes 261. The runs were faster because each buffer's sort stayed in cache.
 `difffuzz-sort.py` gives a third of its cases a budget of a few KiB and a `-T` directory, and on
 1.9.2's final build 36,000 cases against 9.4, 9.7 and 9.12 differ in none.
+
+## Amended at 1.9.5: memory is taken as it is needed
+
+`sort` mapped its whole 512 MiB budget at the start, so it failed on a machine that could not give it, whatever
+the input; and one sort of a large buffer missed the cache throughout.
+
+- **Without `-S` the budget is an eighth of physical memory, 512 MiB at most.** At 512 MiB always, a 70 MB file
+  of nine million lines was killed on a machine of 512 MB. GNU takes what is free, or an eighth if that is more.
+  Neither looks at the limit of a container's control group; `-S` helps there.
+- **Lines are kept in chunks of about a mebibyte**, taken one by one up to the budget, each sorted when it is
+  full, with its records in the same chunk: 56 bytes a line, 64 under `-R`, 88 under `-g`, 48 under `-V`. When
+  the budget is spent, or the kernel gives no more, the chunks are merged into one run and used again.
+- **Everything ends in one merge**, over a tree of losers, of runs and chunks. Sixteen runs of one depth become
+  one of the next; `--batch-size` changes the sixteen. A descriptor is held in reserve, since only merging
+  gives descriptors back and merging needs one.
+- **`-m` reads its operands as it merges them.** Only one that is also the output is copied first. `-c` holds one
+  line.
+- **A run is opened once**, for both reading and writing, under a random name, unlinked, and rewound. ⚠ agnos has no `lseek`,
+  so there it is opened a second time by name before it is unlinked, as until now.
+- **The output file is opened before anything is read** and emptied when output starts, so a failed read leaves
+  an existing file as it was. On agnos, which has no `ftruncate`, it is opened again to be emptied.
+- **A record keeps a number that orders as its first key does**: eight bytes of text, `-n`'s value in millionths,
+  `-h`'s unit and value, the month. Most comparisons need nothing else.
+
+Measured in seconds of CPU: 4 million lines (43 MB) 3.54 (12.46 at 1.9.4; GNU on one thread 3.11), and 4.79 under
+`-S 1M` (10.42; 2.39). Peak memory at `-S 1M` is 8 MB, as GNU's; it was 19.
+
+GNU 9.4's `-h` takes the byte 0x80 for a thousands separator. 9.7 and 9.12 do not, nor does kriya.
 
 ## Alternatives considered
 

@@ -8,8 +8,15 @@ with ENOENT: the entry existed when the directory was read and is gone when it i
 EVERY time. A churning second process only makes that likely.
 
 ON is `stat` (newfstatat, statx, stat, lstat, readlinkat, readlink), `open` (openat, open) or
-`readlink` (readlinkat, readlink), optionally `:N` for the Nth such call instead of the first. Exits with CMD's status, and prints `vanish: fired` or
-`vanish: never fired` on stderr, so a case can tell a hook that missed from a rule that held.
+`readlink` (readlinkat, readlink), optionally `:N` for the Nth such call instead of the first; or
+`read` (getdents64), whose descriptor must be open on a directory called NAME. Exits with CMD's
+status, and prints `vanish: fired` or `vanish: never fired` on stderr, so a case can tell a hook that
+missed from a rule that held.
+
+VICTIM can also be the word `EIO`: nothing is removed, and the call itself fails with that error, as
+on a bad disk block. `read:2` is then the read after a small directory's entries. Or the word
+`UNTYPED`, with `read`: the call goes through, and every entry it returns loses its type, as on a file
+system that keeps none (DT_UNKNOWN).
 
 Two traps, found writing it: a `/proc/PID/mem` handle opened before the child's exec names the
 OLD address space, so every read from it is empty; and a read into an unmapped page comes back
@@ -19,6 +26,7 @@ import ctypes, os, shutil, signal, sys
 
 STAT = {262, 332, 4, 6, 267, 89}      # newfstatat statx stat lstat readlinkat readlink
 OPEN = {257, 2}                       # openat open
+READ = {217}                          # getdents64
 PATH_ARG = {262: "rsi", 332: "rsi", 267: "rsi", 257: "rsi", 4: "rdi", 6: "rdi", 2: "rdi", 89: "rdi"}
 
 class Regs(ctypes.Structure):
@@ -33,8 +41,9 @@ def main():
     nth = 1
     if ':' in on:
         on, nth = on.split(':')[0], int(on.split(':')[1])
-    want = {'stat': STAT, 'open': OPEN, 'readlink': {267, 89}}[on]
+    want = {'stat': STAT, 'open': OPEN, 'readlink': {267, 89}, 'read': READ}[on]
     seen = 0
+    change = None                          # what the call under way is to answer: EIO, UNTYPED
     libc = ctypes.CDLL(None, use_errno=True)
     libc.ptrace.restype = ctypes.c_long
     libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
@@ -62,13 +71,16 @@ def main():
             libc.ptrace(12, pid, None, ctypes.byref(r))   # PTRACE_GETREGS
             nr = r.orig_rax
             if nr in want:
-                addr = getattr(r, PATH_ARG[nr])
                 raw = b''
-                a = addr
+                a = 0
+                if nr in READ:
+                    raw = os.fsencode(os.readlink('/proc/%d/fd/%d' % (pid, r.rdi)))
+                else:
+                    a = getattr(r, PATH_ARG[nr])
                 # ⚠ Opened per read: a handle taken before the child's exec names the OLD address
                 # space, and every read from it comes back empty.
                 mem = open('/proc/%d/mem' % pid, 'rb', buffering=0)
-                while len(raw) < 4096:
+                while a != 0 and len(raw) < 4096:
                     n = 4096 - (a % 4096)          # never read across a page boundary
                     try:
                         mem.seek(a)
@@ -87,11 +99,32 @@ def main():
                     seen += 1
                 if seen == nth:
                     seen += 1
-                    if os.path.isdir(victim) and not os.path.islink(victim):
+                    if victim == 'EIO':
+                        r.orig_rax = 2**64 - 1             # no such call, so the kernel does nothing
+                        libc.ptrace(13, pid, None, ctypes.byref(r))   # PTRACE_SETREGS
+                        change = victim
+                    elif victim == 'UNTYPED':
+                        change = victim
+                    elif os.path.isdir(victim) and not os.path.islink(victim):
                         shutil.rmtree(victim)
                     else:
                         os.unlink(victim)
                     fired = True
+        elif change and not entering:
+            r = Regs()
+            libc.ptrace(12, pid, None, ctypes.byref(r))
+            if change == 'EIO':
+                r.rax = 2**64 - 5                          # -EIO
+                libc.ptrace(13, pid, None, ctypes.byref(r))
+            elif r.rax < 2**63:
+                with open('/proc/%d/mem' % pid, 'r+b', buffering=0) as mem:
+                    at = r.rsi
+                    while at < r.rsi + r.rax:              # d_reclen is at 16, d_type at 18
+                        mem.seek(at + 16)
+                        size = int.from_bytes(mem.read(2), 'little')
+                        mem.write(b'\0')
+                        at += size
+            change = None
         entering = not entering
     print('vanish: fired' if fired else 'vanish: never fired', file=sys.stderr)
     sys.exit(os.waitstatus_to_exitcode(st))

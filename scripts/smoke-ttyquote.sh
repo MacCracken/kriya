@@ -50,6 +50,10 @@ CASES = [
     (['basename', 'x/plain'],                 b'plain\n',                  b'plain\n'),
     (['basename', 'x/nl\nx'],                 b"'nl'$'\\n''x'\n",          b'nl\nx\n'),
     (['basename', "x/it's"],                  b'"it\'s"\n',                b"it's\n"),
+    # ⛔ An empty name is `''` there: kriya wrote an empty line until 1.9.5.
+    (['basename', ''],                        b"''\n",                     b'\n'),
+    (['basename', '-a', '', 'x'],             b"''\nx\n",                  b'\nx\n'),
+    (['basename', '-z', ''],                  b'\x00',                     b'\x00'),
     (['dirname', 'a b/x'],                    b"'a b'\n",                  b'a b\n'),
     (['dirname', '-z', 'a b/x'],              b'a b\x00',                  b'a b\x00'),
     (['dirname', 'plain/x'],                  b'plain\n',                  b'plain\n'),

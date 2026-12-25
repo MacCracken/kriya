@@ -28,6 +28,10 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+# Some cases take GNU's word for a listing: nothing in the runner's environment may change it.
+unset QUOTING_STYLE TIME_STYLE BLOCK_SIZE LS_BLOCK_SIZE LS_COLORS COLUMNS TABSIZE
+export TZ=UTC LC_ALL=C TERM=xterm
+
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
@@ -100,26 +104,63 @@ if [ "$HAVE_HOOK" = 1 ]; then
     gone "du -a, a directory gone at its open" open s d/s "$DU" -a d
     gone "du -a, a file below gone at its stat" stat x d/s/x "$DU" -a d
     gone "du -s, a directory gone at its open" open s d/s "$DU" -s d
-    # ⚠ `du` stats a subdirectory twice: in its parent's loop, and again as it enters it.
-    gone "du -a, a directory gone at its second stat" stat:2 s d/s "$DU" -a d
+    # ⭐ Gone once it is open: the read answers ENOENT, which is where the directory ends. It was
+    # there to be counted, so its line stands, as GNU's does.
+    mk; hook read s d/s "$(command -v du)" -a d; want="$FIRED $RC [$ERR] $(echo "$OUT" | sort)"
+    mk; hook read s d/s "$DU" -a d
+    expect_eq "du -a, a directory gone at its read" "$want" "$FIRED $RC [$ERR] $(echo "$OUT" | sort)"
+    expect_eq "...with its line" "1 0 1" "$FIRED $RC $(echo "$OUT" | grep -c 'd/s$')"
 
-    # --- ls: a format that needs no stat keeps the name the directory read returned ---
-    # GNU never stats here, so it lists the name; kriya stats every entry, and keeps it.
-    mk; hook stat v d/v "$LS" d
-    expect_eq "ls, gone at its stat: the name stands" "1 0 [] a b dang l s v" "$FIRED $RC [$ERR] $(echo $OUT)"
-    mk; hook stat v d/v "$LS" -1 d
-    expect_eq "ls -1, gone at its stat: the name stands" "1 0 [] a b dang l s v" "$FIRED $RC [$ERR] $(echo $OUT)"
-    # ⭐ 1.8.10: `-p` needs the type alone, which the read gives, so the slash stands too; and
-    # `-1L` stats nothing in GNU, so a target gone under kriya's stat is kept like any other.
-    mk; hook stat s d/s "$LS" -p d
-    expect_eq "ls -p, a directory gone at its stat: kept, with its /" "1 0 [] a b dang l s/ v" "$FIRED $RC [$ERR] $(echo $OUT)"
-    mk; hook stat v d/v "$LS" -1L d
-    expect_eq "ls -1L, gone at its stat: the name stands" "1 0 [] a b dang l s v" "$FIRED $RC [$ERR] $(echo $OUT)"
+    # --- ls: a format that needs no stat never looks ---------------------------------
+    # ⭐ So the hook does not fire, and every name stands (1.9.5; kriya looked at every entry before).
+    # `-p` and `-R` need the type alone, which the read gives.
+    # ⚠ What a listing SHOULD be is GNU's to say here: kriya's own would agree with nothing at all.
+    for _o in -1 -C -m -p -1L -R; do
+        mk; want=$(ls -w 80 $_o d)
+        hook stat v d/v "$LS" -w 80 $_o d
+        expect_eq "ls $_o asks nothing about an entry" "0 0 [] $want" "$FIRED $RC [$ERR] $OUT"
+    done
+    # And a link is not read to be named, only to be shown.
+    mk; want=$(ls -F d)
+    hook readlink l d/l "$LS" -F d
+    expect_eq "ls -F does not read a link" "0 0 [] $want" "$FIRED $RC [$ERR] $OUT"
     # -R: kept from the read, so it is entered, and gone: no section, nothing said.
-    mk; hook stat s d/s "$LS" -R d
-    expect_eq "ls -R, a directory gone at its stat" "1 0 [] d: a b dang l s v" "$FIRED $RC [$ERR] $(echo $OUT)"
     mk; hook open s d/s "$LS" -R d
     expect_eq "ls -R, a directory gone at its open" "1 0 [] d: a b dang l s v" "$FIRED $RC [$ERR] $(echo $OUT)"
+
+    # ⭐ A directory removed once it is open ends there, as `readdir` has it: nothing said (1.9.5).
+    mk; hook read s d/s "$LS" d/s
+    expect_eq "ls, a directory gone at its read" "1 0 []" "$FIRED $RC [$ERR]$OUT"
+    # ⛔ And a read that FAILS says so, after listing what was read before it (1.9.5): kriya listed
+    # nothing of a directory with one bad block. GNU does the same.
+    for _o in -1 -1f -l -R; do
+        mk; want=$("$LS" $_o d 2>&1)
+        hook read:2 d EIO "$LS" $_o d
+        expect_eq "ls $_o, a read error after the entries" \
+            "1 1 [kriya ls: reading directory d: input/output error] $want" "$FIRED $RC [$ERR] $OUT"
+    done
+
+    # ⭐ A file system that keeps no types (DT_UNKNOWN): what the format needs is asked for, and the
+    # listing is the same. `-R` has to find its directories, and `-p` its slashes (1.9.5).
+    for _o in -1 -p -F -R -l "-1 --color=always"; do
+        mk; want=$(ls $_o d)
+        hook read d UNTYPED "$LS" $_o d
+        expect_eq "ls $_o, with no types in the directory" "1 0 [] $want" "$FIRED $RC [$ERR] $OUT"
+    done
+    # ⛔ And one that cannot be asked about is a `?`, not the `-` of a regular file (1.9.5). GNU has the
+    # same letter for it. The dangling link is reported under -L, as ever.
+    mk; hook read d UNTYPED "$LS" -lL d
+    expect_eq "ls -lL, a dangling link of no known type" "1 1 ??????????" \
+        "$FIRED $RC $(echo "$OUT" | sed -n 's/ .* dang$//p')"
+    mk; chmod 444 d
+    if [ "$(id -u)" != 0 ]; then
+        hook read d UNTYPED "$LS" -go d
+        expect_eq "ls -l, entries of no known type" "1 1 6 total ??????????" \
+            "$FIRED $RC $(echo "$OUT" | grep -c '? \?? ') $(echo $(echo "$OUT" | cut -d' ' -f1 | uniq))"
+    else
+        SKIP=$((SKIP + 1))
+    fi
+    chmod 755 d
 
     # --- what still fails ----------------------------------------------------------
     # ⛔ An OPERAND that vanishes is an error, as in GNU: it is not an entry a read returned.
@@ -149,7 +190,7 @@ if [ "$HAVE_HOOK" = 1 ]; then
     fi
     chmod 755 d/s
 else
-    SKIP=$((SKIP + 23))
+    SKIP=$((SKIP + 42))
 fi
 
 # --- the churn: a second process keeps adding and removing entries ---------------
@@ -171,8 +212,9 @@ churn() { # churn KIND LABEL CMD...
     pid=$!
     bad=0; k=0
     while [ $k -lt 100 ]; do
-        rc=0; "$@" c >/dev/null 2>cerr || rc=$?
+        rc=0; "$@" c >cout 2>cerr || rc=$?
         if [ $rc -ne 0 ]; then bad=$((bad + 1)); fi
+        if ! grep -q k199 cout; then bad=$((bad + 1)); fi       # one that never went
         if [ -s cerr ]; then bad=$((bad + 1)); fi
         k=$((k + 1))
     done

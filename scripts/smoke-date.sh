@@ -122,10 +122,7 @@ check_parity "%n newline"       "before%nafter"
 check_parity "%t tab"           "before%tafter"
 check_parity "%% literal"       "100%%done"
 
-# --- Truly-unknown specifiers: both kriya and GNU emit as-is. ---
-# (Note: %V, %q, %c, %x, %X, %r, %G, %g are GNU-defined and deferred
-# at v0.7.0 — they currently fall through to passthrough. The test
-# uses %@ / %! which neither implementation defines.)
+# --- Unknown specifiers: both kriya and GNU emit as-is. ---
 check_parity "%@ unknown"       "%@"
 check_parity "%! unknown"       "%!"
 
@@ -172,80 +169,146 @@ expect_exit "unknown short"         2 "$BIN" date -X
 expect_exit "unknown long"          2 "$BIN" date --bogus
 expect_exit "lone dash"             2 "$BIN" date -
 
-# --- unimplemented vs unknown specifiers (v1.2.1) ---
-# ⛔ `date +%V` used to print the two bytes "%V" and exit 0. A specifier GNU
-# defines is a wrong answer when echoed back; one that is not a specifier at all
-# is passed through, which is exactly what GNU does (`date +%@` -> `%@` on both).
-# ⛔ `%C %k %l %U %W` joined at 1.8.5: GNU renders all five, and kriya echoed
-# them at exit 0 — found by the directive sweep below, not by any case here.
-for spec in %V %G %g %c %x %X %r %q %C %k %l %U %W; do
-    rc=0
-    out=$("$BIN" date -u "+$spec" 2>/dev/null) || rc=$?
-    expect_eq "deferred $spec exits 1"     "1" "$rc"
-    expect_eq "deferred $spec prints none" ""  "$out"
-done
-expect_eq "unknown %@ passes through (as GNU)" "$(date -u '+%@')" "$("$BIN" date -u '+%@')"
-expect_eq "%Y still works" "$(date -u +%Y)" "$("$BIN" date -u +%Y)"
-
-# --- decorated directives: flags, widths, E/O, colons (1.8.5) ---
-# ⛔ `date +%-d` PRINTED THE THREE BYTES `%-d` AT EXIT 0. The walker read one
-# byte after `%`, took the flag for an unknown specifier and echoed it, so every
-# flag, width and modifier GNU renders came back as text: 386 of the directives
-# below. kriya renders the bare forms and `%_d`; the rest are REFUSED by name,
-# the field left out and the rest printed, exit 1, until roadmap 1.9.5.
-rc=0; out=$("$BIN" date -u '+a%-db' 2>/dev/null) || rc=$?
-expect_eq "%-d is refused, exit 1"         "1"  "$rc"
-expect_eq "...the rest of the format prints" "ab" "$out"
-expect_eq "...and the diagnostic names it" \
-    "kriya date: %-d: flags, widths and modifiers are not implemented (see roadmap 1.9.5)" \
-    "$("$BIN" date -u '+a%-db' 2>&1 >/dev/null)"
-check_parity "%_d is still rendered (it is %e)" "%_d"
-# ⚠ GNU 9.12 CHANGED `%_D`: 9.4–9.11 pad the year too (`02/03/ 1` on 2001-02-03),
-# 9.12 does not (`02/03/01`). kriya refuses it on every version, so it is
-# asserted directly rather than against the local GNU.
-expect_exit "%_D is refused on every GNU version" 1 "$BIN" date -u '+%_D'
-# ⛔ `%_` AT THE END READ PAST THE FORMAT: the walker skipped three bytes, NUL
-# included, wrote the NUL into the output and went on into the NEXT ARGUMENT —
-# `date '+a%_' -u` printed `a%_`, a NUL, then `-u`. So the `-u` goes AFTER the
-# format here: with nothing behind it the bytes past the NUL were NUL too, and a
-# mutant that restored the overrun passed. A trailing directive is echoed, as
-# GNU does; a trailing width is refused, because GNU pads its echo.
-for _f in 'a%-' 'a%_' 'a%E' 'a%:' 'a%^'; do
-    expect_eq "trailing '$_f' echoes as GNU" "$(date "+$_f" -u | od -An -c)" \
-                                             "$("$BIN" date "+$_f" -u | od -An -c)"
-done
-expect_exit "trailing 'a%10' is refused (GNU pads it)" 1 "$BIN" date -u '+a%10'
-
-# ⭐ THE SWEEP: every byte after `%`, bare and under each flag, a width, E and O.
-# Two invariants, against whatever GNU is local, at a fixed instant:
-#   (1) where GNU RENDERS a directive, kriya renders or refuses it — never echoes;
-#   (2) where GNU ECHOES one, kriya echoes it too — except an E/O on a conversion
-#       letter, which kriya refuses on every version (the set GNU takes moved
-#       between 9.7 and 9.12: `%Oq` and `%OY`).
-# The `|` sentinel keeps a trailing space visible through `$(...)`.
-_echoed=""; _overref=""; _swept=0
-_convs='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ%+@!:;,.?'
-for _pre in '' _ - 0 '^' '#' + 10 E O; do
-    _s=$_convs
-    while [ -n "$_s" ]; do
-        _c=${_s%"${_s#?}"}; _s=${_s#?}
-        _d="%$_pre$_c"
-        _g=$(date -u -d @981173106 "+$_d|" 2>/dev/null)
-        _krc=0; _k=$("$BIN" date -u "+$_d|" 2>/dev/null) || _krc=$?
-        _swept=$((_swept + 1))
-        if [ "$_g" != "$_d|" ]; then
-            if [ "$_krc" = 0 ] && [ "$_k" = "$_d|" ]; then _echoed="$_echoed $_d"; fi
-        elif [ "$_k" != "$_d|" ]; then
-            case "$_pre$_c" in
-                [EO][a-zA-Z]) ;;
-                *) _overref="$_overref $_d" ;;
-            esac
-        fi
+# --- the format language (1.9.5) ---
+# ⭐ src/lib/strftime.cyr is GNU's formatter, so every directive is compared BYTE FOR BYTE: every
+# letter and some marks, under every flag, widths, modifiers and colons, at instants round a new
+# year, before year 0 and past 9999. Until 1.8.5 `date +%-d` printed `%-d` at exit 0, and until
+# 1.9.5 it was refused; scripts/difffuzz-strftime.py is the random half.
+_gv=$(date --version | sed -n '1s/.* \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+_new=1
+if [ "${_gv% *}" -eq 9 ] && [ "${_gv#* }" -lt 12 ]; then _new=0; fi
+# ⚠ GNU 9.12 CHANGED TWO THINGS: `O` stopped being the C library's (`%-Od` was `03`, `%Oq` was
+# text), and `%D` stopped handing `_` and `-` to its year (`02/03/ 1`). kriya answers as 9.12
+# does, so on an older GNU those lines are left out here and asserted outright below.
+_convs='a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z + @ ! : ; , . ?'
+_table() {   # _table TIME PREFIX COMMAND...: one line per directive, `%DIRECTIVE<tab>output|`
+    _t=$1; _p=$2; shift 2
+    set -f
+    _f=
+    for _c in $_convs; do _f="$_f%$_p$_c	%$_p$_c|
+"; done
+    # The first copy is named with its `%` doubled, so that it prints as text.
+    _f=$(printf '%s' "$_f" | sed 's/^%/%%/')
+    set +f
+    "$@" -d "@$_t" "+$_f" 2>&1 || echo "exit $?"
+}
+_older() { if [ "$_new" = 1 ]; then cat; else grep -avE '^%[^	]*O[A-Za-z]	|^%[^	]*[_-][^	]*D	'; fi; }
+_sweeps=0
+for _t in 981173106.120000000 1230768000 1262304000.000000001 -99999999999.5 -62200000000 253402300800; do
+    for _p in '' _ - 0 '^' '#' + 10 _10 -10 010 '^10' '#10' +10 +5 +6 3 _3 +3 1 00 E O _E -O 10E 10O '^E' \
+              '#O' '^#' '#^' _- -_ 0_ +^ :: : ::: 10: _10:: -::: +10::; do
+        _g=$(_table "$_t" "$_p" date | _older)
+        _k=$(_table "$_t" "$_p" "$BIN" date | _older)
+        expect_eq "every directive under '%$_p' at @$_t" "$_g" "$_k"
+        _sweeps=$((_sweeps + 1))
     done
 done
-expect_eq "sweep: $_swept directives, none GNU renders is echoed" "" "$_echoed"
-expect_eq "sweep: every one GNU echoes is echoed (bar E/O on a letter)" "" "$_overref"
-expect_eq "sweep: it covered what it claims (61 bytes x 10)" "610" "$_swept"
+expect_eq "the sweep covered what it claims" "252" "$_sweeps"
+# kriya's answers where the versions differ, at one instant.
+_at() { "$BIN" date -d @981173106.12 "+$1"; }
+expect_eq "%_D: the year keeps its zero (9.12)"  "02/03/01"   "$(_at %_D)"
+expect_eq "%-D: likewise"                        "02/03/01"   "$(_at %-D)"
+expect_eq "%-Od is %-d (9.12)"                   "3"          "$(_at %-Od)"
+expect_eq "%10Od pads with zeros (9.12)"         "0000000003" "$(_at %10Od)"
+expect_eq "%Oq %OY are numbers (9.12)"           "1 2001"     "$(_at '%Oq %OY')"
+# The answers a reader can check by eye, so that a sweep that compared nothing would not hide them.
+expect_eq "flags"         "3| 3|03|SAT|am|+0"         "$(_at '%-d|%_d|%0e|%^a|%#p|%-z')"
+expect_eq "widths"        "0003|   3|  2001-02-03|    AM" "$(_at '%4d|%4e|%_12F|%6p')"
+expect_eq "weeks"         "05|2001|01|04|05|6"        "$(_at '%V|%G|%g|%U|%W|%u')"
+expect_eq "colons"        "+00:00|+00:00:00|+00|%::d" "$(_at '%:z|%::z|%:::z|%::d')"
+expect_eq "nanoseconds"   "120000000|120|12       |120000000" "$(_at '%N|%3N|%_N|%-N')"
+expect_eq "locale forms"  "Sat Feb  3 04:05:06 2001|02/03/01|04:05:06|04:05:06 AM" "$(_at '%c|%x|%X|%r')"
+expect_eq "an ISO week in the year after" "2009-W01-1|2008" "$("$BIN" date -d 2008-12-29 '+%G-W%V-%u|%Y')"
+expect_eq "...and in the year before"     "2009-W53-5|2010" "$("$BIN" date -d 2010-01-01 '+%G-W%V-%u|%Y')"
+# A directive cut short by the end of the format. ⛔ `%_` AT THE END READ PAST THE FORMAT until
+# 1.8.5: `date '+a%_' -u` printed `a%_`, a NUL, then `-u`. So the `-u` goes AFTER the format here:
+# with nothing behind it the bytes past the NUL were NUL too, and the overrun did not show.
+for _f in % a%- a%_ a%E a%: a%^ a%10 a%_10 a%010 a%5% a%5%d %%%d %%-N %; do
+    expect_eq "cut short: '$_f'" "$(date -d @5 "+$_f" -u | od -An -c)" "$("$BIN" date -d @5 "+$_f" -u | od -An -c)"
+done
+# Wider than the 4,096 bytes padding is written in, either side of the 64 that a short one is, and a
+# field that starts near the end of a buffer.
+_long=$(printf '%4090s' '' | tr ' ' x)
+for _f in '%66d|%67d|%_66d|%_67d' %5000d %_9000F "$_long%F" "$_long%5000Y|" "$_long$_long"; do
+    expect_eq "wide output ($(printf %.12s "$_f")...)" "$(date -d @5 "+$_f" | cksum)" "$("$BIN" date -d @5 "+$_f" | cksum)"
+done
+# ⚠ A width that does not fit is GNU's `fprintftime error`: what came before it, a newline, exit 1.
+rc=0; out=$("$BIN" date -d @5 '+a%99999999999999999999d' 2>/dev/null) || rc=$?
+expect_eq "a width past 2^63 exits 1" "1 a" "$rc $out"
+# ...and one that fits, but not on the disk, ends at the first write that fails.
+rc=0; timeout 5 "$BIN" date -d @5 '+%9999999999999d' > /dev/full 2>/dev/null || rc=$?
+expect_eq "a ten-terabyte field stops with the disk" "1" "$rc"
+
+# --- 1.9.5: -I, -R, --rfc-3339 ---
+D195="2024-01-15 10:30:45.123456789"
+for _o in -I -Idate -Ihours -Iminutes -Iseconds -Ins -Is -Im --iso-8601 --iso-8601=ns --iso-8601=h -R \
+          --rfc-email --rfc-2822 --rfc-822 --uct --rfc-3339=date --rfc-3339=seconds --rfc-3339=ns --rfc-3339=s; do
+    expect_eq "date $_o" "$(date -d "$D195" "$_o")" "$("$BIN" date -d "$D195" "$_o")"
+done
+expect_eq "-uIseconds: a cluster ends at -I's value" "2024-01-15T10:30:45+00:00" "$("$BIN" date -uIseconds -d "$D195")"
+# ⚠ GNU through 9.7 refuses two ("multiple output formats specified"); 9.12 takes the last.
+expect_eq "the last of them wins"  "$(date -d "$D195" -Ih)" "$("$BIN" date -d "$D195" -R -Ih)"
+expect_eq "...whichever it is"     "$(date -d "$D195" -R)" "$("$BIN" date -d "$D195" -Ih -R)"
+# ⚠ -I's value is only ever attached: the next argument is its own.
+expect_eq "-I does not take the next argument" "2024-01-15" "$("$BIN" date -I -d "$D195")"
+expect_exit "-I with a bad FMT"            2 "$BIN" date -Ibogus
+# GNU takes any prefix; ADR 0002 wants the word, and `h`, `m`, `s` are words of their own here.
+expect_exit "-I with half a word"          2 "$BIN" date -Isec
+expect_exit "...even when a later one wins" 2 "$BIN" date -Ibogus -Idate
+expect_exit "--rfc-3339 with a bad FMT"    2 "$BIN" date --rfc-3339=hours
+expect_exit "--rfc-3339 needs one"         2 "$BIN" date --rfc-3339
+expect_exit "a named format and a +FORMAT" 2 "$BIN" date -R +%F
+expect_exit "two +FORMATs"                 2 "$BIN" date +%F +%T
+expect_eq "...and the second is named" "kriya date: error: extra operand '+%T'" "$("$BIN" date +%F +%T 2>&1 || true)"
+
+# --- 1.9.5: -r FILE ---
+DT195=$(mktemp -d)
+trap 'rm -rf "$DT195"' EXIT
+touch -d '1999-12-31 23:59:59.987654321' "$DT195/ref"
+ln -s ref "$DT195/link"
+for _o in "-r" "--reference"; do
+    expect_eq "date $_o FILE" "$(date $_o "$DT195/ref" +%F_%T.%N)" "$("$BIN" date $_o "$DT195/ref" +%F_%T.%N)"
+done
+expect_eq "-r follows a link" "1999" "$("$BIN" date -r "$DT195/link" +%Y)"
+expect_eq "-r with -R"        "$(date -Rr "$DT195/ref")" "$("$BIN" date -Rr "$DT195/ref")"
+expect_exit "-r of nothing"   1 "$BIN" date -r "$DT195/absent"
+expect_exit "-r and -d"       2 "$BIN" date -r "$DT195/ref" -d now
+expect_exit "-r and -f"       2 "$BIN" date -r "$DT195/ref" -f "$DT195/ref"
+
+# --- 1.9.5: -f FILE ---
+printf '2024-01-15\n\n@86400\nbogus\n1 Jan 2000 10:00\n@99999999999999999\n@7' > "$DT195/dates"
+_g=$(date -f "$DT195/dates" '+%F %T' 2>/dev/null) || true
+rc=0; _k=$("$BIN" date -f "$DT195/dates" '+%F %T' 2>/dev/null) || rc=$?
+# ⚠ GNU 9.4 writes no line for a time that is out of range; 9.6 and later end it.
+if [ "${_gv% *}" -gt 9 ] || [ "${_gv#* }" -ge 6 ]; then
+    expect_eq "-f: every line, bad ones apart, the last without a newline" "$_g" "$_k"
+else
+    expect_eq "-f: every line, bad ones apart, the last without a newline" "$_g" "$(printf '%s\n' "$_k" | sed '/^$/d')"
+fi
+expect_eq "-f: a bad line is exit 1" "1" "$rc"
+expect_eq "...and is named" "kriya date: bogus: invalid date" \
+    "$("$BIN" date -f "$DT195/dates" 2>&1 >/dev/null | head -1)"
+expect_eq "-f -" "1970-01-02" "$(echo @86400 | "$BIN" date -f - +%F)"
+expect_eq "-f of an empty file prints nothing" "0" "$("$BIN" date -f /dev/null | wc -c)"
+expect_exit "-f of an empty file"  0 "$BIN" date -f /dev/null
+expect_exit "-f of nothing"        1 "$BIN" date -f "$DT195/absent"
+expect_exit "-f of a directory"    1 "$BIN" date -f "$DT195"
+# A line longer than the 64 KiB read buffer, and lines that straddle it.
+{ printf '2024-01-15 ('; printf '%70000s' '' | tr ' ' c; printf ')\n@1\n'; } > "$DT195/long"
+expect_eq "-f: a 70,000-byte line" "$(date -f "$DT195/long" +%s)" "$("$BIN" date -f "$DT195/long" +%s)"
+awk 'BEGIN { for (i = 0; i < 20000; i++) printf "@%d\n", i * 86400 }' > "$DT195/many"
+expect_eq "-f: 20,000 lines" "$(date -f "$DT195/many" +%F | cksum)" "$("$BIN" date -f "$DT195/many" +%F | cksum)"
+# ⭐ An answer comes before more input is waited for, so a program can write a line and read one.
+mkfifo "$DT195/in" "$DT195/out"
+timeout 10 "$BIN" date -f "$DT195/in" +%F > "$DT195/out" &
+exec 8< "$DT195/out" 7> "$DT195/in"       # in this order: each open waits for the other side
+echo @86400 >&7
+_a1=; read -r _a1 <&8 || true
+echo @172800 >&7
+_a2=; read -r _a2 <&8 || true
+exec 7>&- 8<&-
+wait
+expect_eq "-f: line by line through a pipe" "1970-01-02 1970-01-03" "$_a1 $_a2"
 
 # --- 1.9.3: -d STRING, GNU's free-form dates -------------------------------------
 #
@@ -312,6 +375,25 @@ Jan -15 -9223372036854775808
 2024-01-15 1 sec -9223372036854775808 seconds ago -9223372036854775807 sec
 2024-01-15 -9223372036854775807 sec 1 sec ago
 2024-01-15 -9223372036854775807 sec 2 sec ago
+@-9223372036854775808
+@-9223372036854775808.0
+@-9223372036854775808.5
+@-9223372036854775807.5
+2024-01-15 -9223372036854775808.5 sec
+2024-01-15 -9223372036854775807.5 sec
+2024-01-15 10:00 +153722867280912930:7
+2024-01-15 10:00 +153722867280912930:8
+2024-01-15 10:00 -153722867280912930:8
+2024-01-15 10:00 -153722867280912930:9
+2024-01-15 10:00 +153722867280912930:9223372036854775807
+2024-01-15 10:00 -153722867280912930:9223372036854775807
+2024-01-15 -2147483650 days
+2024-01-15 -2147483649 days
+2024-01-15 +2147483647 days
+1960-01-01 +2147483649 days
+2024-01-15 2147483650 days ago
+2024-01-15 9223372036854775807 days
+2024-01-15 -4294967296 months
 2000-02-29
 1900-02-29
 2100-02-29
@@ -388,6 +470,9 @@ bogus
 10:30 11:30
 mon tue
 DATES
+# ⚠ Deliberately not GNU's: it keeps a minute or a second modulo 2^32, and reads this as 10:30 (ADR 0035).
+expect_exit "-d with a minute past 2^31" 2 "$BIN" date -d "10:4294967326 2024-01-15"
+expect_exit "-d with a second past 2^31" 2 "$BIN" date -d "10:30:4294967326 2024-01-15"
 # ⚠ GNU 9.11 began reading DD.MM.YYYY and DD.MM. dates (its NEWS); kriya follows it, and an
 # older GNU, which refuses them, has kriya's answer asserted instead.
 if date -d 15.01.2024 >/dev/null 2>&1; then
@@ -430,7 +515,6 @@ done
 # ...and still ends the output line, as GNU 9.6 and later do (`show_date_helper`); 9.4 wrote nothing.
 _out=$("$BIN" date -d @99999999999999999 +%s 2>/dev/null | od -An -c | tr -d ' ') || true
 expect_eq "out of range writes a newline (9.6+)" '\n' "$_out"
-_gv=$(date --version | sed -n '1s/.* \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
 if [ "${_gv% *}" -gt 9 ] || [ "${_gv#* }" -ge 6 ]; then
     _gout=$(date -d @99999999999999999 +%s 2>/dev/null | od -An -c | tr -d ' ') || true
     expect_eq "...as this GNU does" "$_gout" "$_out"
@@ -442,11 +526,22 @@ expect_eq "-dSTRING"             "2024-03-03" "$("$BIN" date -d2024-03-03 +%F)"
 expect_eq "-ud STRING"           "2024-03-03" "$("$BIN" date -ud 2024-03-03 +%F)"
 expect_eq "the last -d wins"     "2025-02-02" "$("$BIN" date -d 2024-01-01 -d 2025-02-02 +%F)"
 expect_eq "+FORMAT before -d"    "2024-05-05" "$("$BIN" date +%F -d 2024-05-05)"
+expect_eq "+FORMAT before -u"    "2024" "$("$BIN" date -d 2024-05-05 +%Y -u)"
+expect_eq "+FORMAT after --"     "2024" "$("$BIN" date -d 2024-05-05 -- +%Y)"
 expect_eq "-d with the default format" "$(date -d '2024-01-15 10:30:45')" "$("$BIN" date -d '2024-01-15 10:30:45')"
 # ⚠ Refusals are 2 here, where GNU exits 1: an invalid date is an invalid option value.
 expect_exit "-d invalid date"    2 "$BIN" date -d bogus
 expect_exit "-d with no STRING"  2 "$BIN" date -d
 expect_exit "-d and a non-+ operand" 2 "$BIN" date -d 2024-01-15 2024
+expect_eq "an option after -- is an operand" \
+    "kriya date: error: the operand must be a +FORMAT (the clock is never set), not '-u'" "$("$BIN" date -- -u 2>&1 || true)"
+# ⛔ Half a second before the least i64 wrapped to the greatest one, the LATEST time there is, and
+# `touch -d` wrote it (1.9.5). No date is exit 2; a time out of range is 1.
+expect_exit "-d half a second too early"  2 "$BIN" date -d @-9223372036854775808.5
+expect_exit "...and the last that is a time" 1 "$BIN" date -d @-9223372036854775807.5
+# ⛔ The least i64 stays negative when it is negated: its digits were bytes below `0` (1.9.5).
+expect_eq "the first second there is, in full" "kriya date: -9223372036854775808: time is out of range" \
+    "$("$BIN" date -d @-9223372036854775808 2>&1 >/dev/null || true)"
 # ⚠ A leading TZ="..." needs zone data, which kriya does not keep (ADR 0007): refused, exit 2.
 expect_exit "-d TZ=... refused"  2 "$BIN" date -d 'TZ="Europe/Paris" 2024-01-15 10:00'
 err=$("$BIN" date -d 'TZ="UTC" 2024-01-15' 2>&1 >/dev/null) || true

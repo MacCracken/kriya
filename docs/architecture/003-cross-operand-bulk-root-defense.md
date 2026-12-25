@@ -154,7 +154,8 @@ live is evidence about where you looked, not evidence of safety.**
 
 ## False positives already paid, and left alone
 
-- ⚠ **`kriya rm victim` from a working directory longer than 4095 bytes.** `getcwd` fails,
+- **`kriya rm victim` from a working directory longer than 4095 bytes** was one until 1.9.5, whose
+  `fs_getcwd` finds a path of any length. What follows is how it was. `getcwd` fails,
   `is_protected_path`'s fail-closed arm fires, and an ordinary local file is refused with exit `2`.
   A live false positive, inherited unchanged from 1.5.x. Correct in direction — without a cwd there
   is no way to know what a relative operand names — and not free.
@@ -167,8 +168,10 @@ live is evidence about where you looked, not evidence of safety.**
 
 Not into a cleverer aggregate. The measurements point elsewhere:
 
-- **`st_dev`/`st_ino` identity for protected paths**, which would close the `/proc/self/root`,
-  bind-mount and symlinked-prefix families at once — and which has to answer to ADR 0003 before it
-  can answer to this note.
-- **`find -delete` and `find -exec rm`**, already named at roadmap 1.8.2, which the table above shows
-  is the *more* destructive route and currently has no guard at all.
+- **`st_dev`/`st_ino` identity for protected paths.** ⭐ Done at 1.9.5: an operand that IS a protected
+  directory is refused under any name, which closes the bind-mount and `/proc/self/root/.` families
+  for that operand ([ADR 0004](../adr/0004-rm-refuses-root.md), amended). The expanded `…/*` forms
+  above stay open, as this note decided.
+- **`find -delete`.** ⭐ It carries `rm`'s refusals since 1.8.2
+  ([ADR 0027](../adr/0027-find-delete-carries-rms-refusals.md)). `find -exec rm` runs `rm`, whose own
+  guard sees each operand.

@@ -124,6 +124,41 @@ kriya rmdir: removed directory 'v/a'
 kriya rmdir: removed directory 'v'"
 expect_eq "verbose -p output" "$expected" "$out"
 
+# --- -p, as it was typed (1.9.5) -------------------------------------------------
+# ⛔ `link/..` IS THE PARENT OF WHAT THE LINK POINTS AT. The operand was normalised as text first,
+# where it is nothing, and the `b` here was removed instead of the one named.
+mkdir -p far/dir far/b b; ln -s far/dir lk
+expect_exit "rmdir -p link/../b"   1 "$BIN" rmdir -p lk/../b
+expect_gone "the one named goes"   far/b
+expect_present "...and not this one" b
+mkdir dot
+expect_exit "rmdir -p dot/."       1 "$BIN" rmdir -p dot/.
+expect_present "...removes nothing" dot
+mkdir -p s1/s2
+expect_exit "rmdir -p s1//s2//"    0 "$BIN" rmdir -p s1//s2//
+expect_gone "...both"              s1
+
+# --- --ignore-fail-on-non-empty stops there (1.9.5) -------------------------------
+if [ "$(id -u)" != 0 ]; then
+    # ⛔ It went on past the parent it had left in place, and failed on the one above.
+    mkdir -p top/p/q/a; : > top/p/q/keep; chmod 555 top
+    expect_exit "stops at the first parent that stays" 0 "$BIN" rmdir -p --ignore-fail-on-non-empty top/p/q/a
+    expect_gone "...having removed the operand" top/p/q/a
+    # The kernel looks at permissions before it looks inside.
+    expect_exit "not empty, and not ours to remove"    0 "$BIN" rmdir --ignore-fail-on-non-empty top/p
+    mkdir -p top2/e; chmod 555 top2
+    expect_exit "...but an empty one is a failure"     1 "$BIN" rmdir --ignore-fail-on-non-empty top2/e
+    chmod 755 top top2
+fi
+
+esc=$(printf 'e\033[2Jx')
+mkdir "$esc"
+expect_eq "-v quotes the name" "kriya rmdir: removed directory 'e'\$'\\033''[2Jx'" "$("$BIN" rmdir -v "$esc")"
+
+mkdir good
+expect_exit "the first operand fails, the last does not" 1 "$BIN" rmdir missing good
+expect_gone "...and the last goes"  good
+
 # --- summary ---
 TOTAL=$((PASS + FAIL))
 printf "%d passed, %d failed (%d total)\n" "$PASS" "$FAIL" "$TOTAL"

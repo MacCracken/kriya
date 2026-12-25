@@ -11,7 +11,7 @@
 # 9.11. ⛔ The shared parser used to read them: `-5` was *bad option*, exit 2,
 # and a `--` among the arguments was DELETED from the output.
 #
-# Conversions (this ship):
+# Conversions:
 #   %d / %i    signed decimal integer
 #   %u         unsigned decimal
 #   %o         unsigned octal
@@ -71,7 +71,7 @@
 #
 # ⛔ AN ARGUMENT IS READ AS GNU READS IT, AND WHAT IS NOT A NUMBER IS SAID
 # (1.6.17). `strtoimax` for `%d %i` and `*`, `strtoumax` for `%u %o %x %X`: blanks,
-# a sign, `0x` hex or `0` octal, or `'X` / `"X` for X's byte. POSIX then asks for
+# a sign, `0x` hex, `0b` binary (C23's, glibc's; 1.9.5) or `0` octal, or `'X` / `"X` for X's byte. POSIX then asks for
 # a diagnostic, the value read so far and a non-zero exit, and output carries on:
 #   `%d 99999999999999999999`   9223372036854775807, *numerical result out of range*
 #   `%u -1`                     18446744073709551615, and no diagnostic
@@ -91,7 +91,13 @@
 # directly, unlike most utilities where `\n` in arg is literal):
 #   \\  \a (07)  \b (08)  \e (1b)  \f (0c)  \n (0a)  \r (0d)  \t (09)
 #   \v (0b)  \"  \NNN (1-3 octal digits)  \xHH (1-2 hex digits)
+#   \uHHHH  \UHHHHHHHH   a code point, exactly four or eight hex digits (1.9.5)
 #   \c    cancel the rest of the output and exit 0
+#
+# ⚠ `\u00e9` IS UTF-8, `\303\251`, whatever the locale, as `cut -c` and `wc -m` read it. GNU's `printf`
+# writes that under a UTF-8 locale; in the C locale it prints the text `\u00E9` back. A surrogate is
+# *invalid universal character name*, exit 1, and past U+10FFFF there is no UTF-8: GNU prints the escape
+# back in upper case, and so does this.
 #
 # ⭐ The table itself lives in `src/lib/str.cyr` and is called from BOTH escape
 # paths here — see that file's header for the six divergences from GNU that two
@@ -146,10 +152,11 @@ fn printf_help_declare(): i64 {
     help_begin("printf", "Format and print arguments.",
       "printf FORMAT [ARGUMENT...]");
     help_positional(1, HELP_POS_UNBOUNDED, "FORMAT,ARGUMENT");
-    help_operands("Every argument is data, a leading - included (ADR 0025): --help and --version are options only as the sole argument, and a first -- is dropped. The FORMAT is reused until the arguments are exhausted. ⚠ Floating-point conversions and %q are not implemented and fail rather than printing the conversion letter.");  #skip-lint
+    help_operands("Every argument is data, a leading - included (ADR 0025): --help and --version are options only as the sole argument, and a first -- is dropped. The FORMAT is reused until the arguments are exhausted. Conversions: %d %i %u %o %x %X, %e %f %g %a as GNU's x86 long double (ADR 0032), %c %s, %b with escapes, %q quoted for the shell, and %N$ to pick an argument.");  #skip-lint
     help_exit(1, "a conversion or escape was invalid, or an argument was not entirely a number");
     help_example("printf '%s=%d\\n' a 1");
     help_example("printf '%d\\n' -5");
+    help_example("printf '%.2f\\n' 2.5");
     help_example("printf '%-10s|\\n' left");
     help_example("printf '\\x41\\n'");
     return 0;
@@ -177,28 +184,8 @@ fn _pf_cursor(fmt, i, pos): i64 {
     var arg: i64 = 0;
     var j = i;
     if (pos < 3) {
-        var c = load8(fmt + j);
-        if (c >= 48) {
-            if (c <= 57) {
-                var a: i64 = 0;
-                var over: i64 = 0;
-                var more: i64 = 1;
-                while (more == 1) {
-                    var d = load8(fmt + j);
-                    if (d < 48) { more = 0; }
-                    elif (d > 57) { more = 0; }
-                    else {
-                        a = a * 10 + (d - 48);
-                        if (a > 2147483647) { over = 1; a = 2147483647; }
-                        j = j + 1;
-                    }
-                }
-                if (load8(fmt + j) == 36) {
-                    arg = a;
-                    if (over == 1) { arg = 2147483647; }
-                }
-            }
-        }
+        j = str_field_digits(fmt, i, &arg);
+        if (load8(fmt + j) != 36) { arg = 0; }
     }
     if (arg > 0) {
         arg = arg - 1;
@@ -229,10 +216,7 @@ fn _pf_cur_arg(): i64 {
 
 # The value of digit `c` in `base`, or -1.
 fn _pf_digit(c, base): i64 {
-    var d: i64 = 0 - 1;
-    if (c >= 48) { if (c <= 57) { d = c - 48; } }
-    if (c >= 97) { if (c <= 102) { d = c - 87; } }
-    if (c >= 65) { if (c <= 70) { d = c - 55; } }
+    var d = str_hexval(c);
     if (d >= base) { return 0 - 1; }
     return d;
 }
@@ -261,35 +245,25 @@ fn _pf_num(s, uns): i64 {
         }
     }
     var i: i64 = 0;
-    var ws: i64 = 1;
-    while (ws == 1) {
-        var c = load8(s + i);
-        var sp: i64 = 0;
-        if (c == 32) { sp = 1; }
-        if (c >= 9) { if (c <= 13) { sp = 1; } }
-        if (sp == 1) { i = i + 1; } else { ws = 0; }
-    }
+    while (_xf_isspace(load8(s + i)) == 1) { i = i + 1; }
     var neg: i64 = 0;
     if (load8(s + i) == 45) { neg = 1; i = i + 1; }
     elif (load8(s + i) == 43) { i = i + 1; }
-    # Base 0: `0x` then a hex digit is hex, a leading `0` is octal — and is
-    # itself a digit, so `0x` alone and `08` are 0 with junk after it.
+    # Base 0: `0x` then a hex digit is hex, `0b` then a binary one is binary, a leading `0`
+    # is octal — and is itself a digit, so `0x` alone and `08` are 0 with junk after it.
     var base: i64 = 10;
     if (load8(s + i) == 48) {
         base = 8;
-        var x = load8(s + i + 1);
-        var hx: i64 = 0;
-        if (x == 120) { hx = 1; }
-        if (x == 88) { hx = 1; }
-        if (hx == 1) {
-            if (_pf_digit(load8(s + i + 2), 16) >= 0) { base = 16; i = i + 2; }
-        }
+        var x = load8(s + i + 1) | 32;                      # lower case
+        if (x == 120 && _pf_digit(load8(s + i + 2), 16) >= 0) { base = 16; i = i + 2; }
+        elif (x == 98 && _pf_digit(load8(s + i + 2), 2) >= 0) { base = 2; i = i + 2; }
     }
     # 2^64 - 1 is `limit * base + last`.
     var limit: i64 = 1844674407370955161;
     var last: i64 = 5;
     if (base == 16) { limit = 1152921504606846975; last = 15; }
     if (base == 8) { limit = 2305843009213693951; last = 7; }
+    if (base == 2) { limit = KRIYA_COUNT_MAX; last = 1; }
     var mag: i64 = 0;
     var nd: i64 = 0;
     var over: i64 = 0;
@@ -385,9 +359,8 @@ fn _pf_float(s): i64 {
 fn _pf_emit_q(s): i64 {
     var n = strlen(s);
     if (n == 0) { _pf_puts("''", 2); return 0; }
-    var buf = alloc(quote_bufsz(n));
-    var k = quote_shell(s, n, QUOTE_IF_NEEDED, buf);
-    _pf_puts(buf, k);
+    var k = _q_render(s, n, QUOTE_IF_NEEDED);
+    _pf_puts(_q_tbuf, k);
     return 0;
 }
 
@@ -516,9 +489,22 @@ fn _pf_emit_str(s, slen, left, width, prec): i64 {
 # escape paths is the octal rule — `\0101` is backspace-then-`1` in a FORMAT
 # string and `A` in a `%b` operand. GNU's own decoder is one function with one
 # `octal_0` flag for exactly this; kriya's is now the same shape.
-fn _pf_esc_mode_fmt(): i64 { return STR_ESC_ALLOW_C | STR_ESC_ALLOW_X | STR_ESC_DQUOTE; }
-fn _pf_esc_mode_b(): i64 {
-    return STR_ESC_ALLOW_C | STR_ESC_ALLOW_X | STR_ESC_DQUOTE | STR_ESC_OCTAL_PREFIX;
+fn _pf_esc_mode_fmt(): i64 { return STR_ESC_ALLOW_C | STR_ESC_ALLOW_X | STR_ESC_ALLOW_U | STR_ESC_DQUOTE; }
+fn _pf_esc_mode_b(): i64 { return _pf_esc_mode_fmt() | STR_ESC_OCTAL_PREFIX; }
+
+# The code point of a `\u` or `\U`, the escape at `s + i`, as UTF-8.
+fn _pf_emit_code(cp, s, i, len): i64 {
+    if (cp >= 0xD800 && cp <= 0xDFFF) {
+        _pf_fatal(_pf_text_of(s, i, i + len), "invalid universal character name");
+        return 0;
+    }
+    var u[24];
+    if (cp <= 0x10FFFF) { _pf_puts(&u, str_utf8_put(cp, &u)); return 0; }
+    var n = str_u64_digits(cp, 16, 1, &u);
+    _pf_puts("\\U", 2);
+    k_write_fill(1, 48, 8 - n);
+    _pf_puts(&u, n);
+    return 0;
 }
 
 # Emit one decoded escape. Returns 1 if `\c` was seen (caller stops output
@@ -533,9 +519,28 @@ fn _pf_emit_decoded(s, i, slen, mode, out_len_p): i64 {
         _pf_bad = 1;
         return 0;
     }
+    if (v == STR_ESC_CODE) { return _pf_emit_code(load64(&esc + STR_ESC_O_BYTE), s, i, load64(out_len_p)); }
     if (v == STR_ESC_LITERAL) { _pf_putc(92); }
     _pf_putc(load64(&esc + STR_ESC_O_BYTE));
     return 0;
+}
+
+# The bytes at `s + i` that are only text, up to the next `\`, or `%` too when `pct` is 1: written
+# in one piece. Returns the index after them.
+fn _pf_literal(s, i, slen, pct): i64 {
+    var j = i;
+    var more: i64 = 1;
+    while (more == 1) {
+        if (j >= slen) { more = 0; }
+        else {
+            var c = load8(s + j);
+            if (c == 92) { more = 0; }
+            elif (c == 37 && pct == 1) { more = 0; }
+            else { j = j + 1; }
+        }
+    }
+    _pf_puts(s + i, j - i);
+    return j;
 }
 
 # Process backslash escapes in a string for `%b`. Returns 1 if `\c`
@@ -547,11 +552,8 @@ fn _pf_emit_b(s): i64 {
     var stopped: i64 = 0;
     var i: i64 = 0;
     while (i < slen) {
-        var b = load8(s + i);
-        if (b != 92) {
-            _pf_putc(b);
-            i = i + 1;
-        } else {
+        i = _pf_literal(s, i, slen, 0);
+        if (i < slen) {
             var elen_box[8];
             var stop = _pf_emit_decoded(s, i, slen, mode, &elen_box);
             if (stop == 1) {
@@ -567,26 +569,6 @@ fn _pf_emit_b(s): i64 {
         }
     }
     return stopped;
-}
-
-# Process FORMAT-string escapes (always-on). Returns 1 if `\c` was seen —
-# GNU cancels the remaining output and exits 0. `out_len_p` receives the
-# escape's length, the backslash included.
-fn _pf_emit_escape(s, i, slen, out_len_p): i64 {
-    return _pf_emit_decoded(s, i, slen, _pf_esc_mode_fmt(), out_len_p);
-}
-
-# e E f F g G a A — the floating-point conversions.
-fn _pf_is_float_conv(c): i64 {
-    if (c == 101) { return 1; }   # e
-    if (c == 69)  { return 1; }   # E
-    if (c == 102) { return 1; }   # f
-    if (c == 70)  { return 1; }   # F
-    if (c == 103) { return 1; }   # g
-    if (c == 71)  { return 1; }   # G
-    if (c == 97)  { return 1; }   # a
-    if (c == 65)  { return 1; }   # A
-    return 0;
 }
 
 # l L h j t z — length modifiers, read past and ignored.
@@ -621,7 +603,7 @@ fn _pf_conv_ok(c, hash, zero, quote, dotted): i64 {
         if (dotted == 1) { return 0; }
         return 1 - quote;
     }
-    if (_pf_is_float_conv(c) == 1) {
+    if (xf_is_conv(c) == 1) {
         if (c == 97) { return 1 - quote; }       # a
         if (c == 65) { return 1 - quote; }       # A
         if (c == 101) { return 1 - quote; }      # e
@@ -631,13 +613,19 @@ fn _pf_conv_ok(c, hash, zero, quote, dotted): i64 {
     return 0;
 }
 
-# The directive's text, `%` through `fmt + end` exclusive, for a diagnostic.
-fn _pf_spec_text(fmt, start, end): i64 {
-    var n = end - start;
-    var t = alloc(n + 1);
-    memcpy(t, fmt + start, n);
-    store8(t + n, 0);
-    return t;
+# The text of a directive or an escape, `s + from` to `s + to` exclusive, for a diagnostic. ⚠ One
+# buffer, which the next call writes over.
+var _pf_tbuf = 0;
+var _pf_tcap = 0;
+fn _pf_text_of(s, from, to): i64 {
+    var n = to - from;
+    if (n + 1 > _pf_tcap) {
+        _pf_tcap = 2 * n + 64;
+        _pf_tbuf = alloc(_pf_tcap);
+    }
+    memcpy(_pf_tbuf, s + from, n);
+    store8(_pf_tbuf + n, 0);
+    return _pf_tbuf;
 }
 
 # A failure that STOPS printf, named by `what`.
@@ -645,28 +633,6 @@ fn _pf_fatal(what, message): i64 {
     report_note("printf", what, message);
     _pf_bad = 1;
     return 0;
-}
-
-# Digits at `fmt + i` as a width or precision, SATURATING just past INT_MAX —
-# every larger value gets the same answer. Stored at `out_p` only when there is
-# a digit; returns the index after them.
-fn _pf_field_digits(fmt, i, out_p): i64 {
-    var v: i64 = 0;
-    var any: i64 = 0;
-    var more: i64 = 1;
-    while (more == 1) {
-        var c = load8(fmt + i);
-        if (c < 48) { more = 0; }
-        elif (c > 57) { more = 0; }
-        else {
-            v = v * 10 + (c - 48);
-            if (v > 2147483647) { v = 2147483648; }
-            any = 1;
-            i = i + 1;
-        }
-    }
-    if (any == 1) { store64(out_p, v); }
-    return i;
 }
 
 # The directive at `fmt + i`, which is the `%`: read it, check it against GNU's
@@ -727,7 +693,7 @@ fn _pf_directive(fmt, i): i64 {
             if (wv < 0) { left = 1; width = 0 - wv; } else { width = wv; }
         }
     } else {
-        i = _pf_field_digits(fmt, i, &width);
+        i = str_field_digits(fmt, i, &width);
     }
     # Precision, the same way.
     var prec: i64 = 0 - 1;
@@ -749,7 +715,7 @@ fn _pf_directive(fmt, i): i64 {
             }
         } else {
             prec = 0;
-            i = _pf_field_digits(fmt, i, &prec);
+            i = str_field_digits(fmt, i, &prec);
         }
     }
     var lm: i64 = 1;
@@ -764,7 +730,7 @@ fn _pf_directive(fmt, i): i64 {
         # warning, emit the bare conversion letter (dropping the `%`) and exit 0
         # — so `printf '%f' 1.5` produced the text "f" and reported success. GNU
         # exits 1 on an invalid conversion and prints nothing for it.
-        _pf_fatal(_pf_spec_text(fmt, start, end), "invalid conversion specification");
+        _pf_fatal(_pf_text_of(fmt, start, end), "invalid conversion specification");
         return end;
     }
     i = end;
@@ -776,7 +742,7 @@ fn _pf_directive(fmt, i): i64 {
     if (conv == 105) { uns = 0; }
     if (conv == 99) { numeric = 0; }
     if (conv == 115) { numeric = 0; }
-    var isf = _pf_is_float_conv(conv);
+    var isf = xf_is_conv(conv);
     if (isf == 1) { numeric = 0; }
     var v: i64 = 0;
     var frec: i64 = 0;
@@ -795,13 +761,13 @@ fn _pf_directive(fmt, i): i64 {
         if (prec > 2147483647) { prec = 0 - 1; }
     }
     if (width > lim) {
-        if (wtext == 0) { wtext = _pf_spec_text(fmt, start, end); }
+        if (wtext == 0) { wtext = _pf_text_of(fmt, start, end); }
         report_note("printf", wtext, "invalid field width");
         _pf_failed = 1;
         return i;
     }
     if (prec > lim) {
-        if (ptext == 0) { ptext = _pf_spec_text(fmt, start, end); }
+        if (ptext == 0) { ptext = _pf_text_of(fmt, start, end); }
         report_note("printf", ptext, "invalid precision");
         _pf_failed = 1;
         return i;
@@ -861,13 +827,12 @@ fn _pf_process(fmt): i64 {
                     # ⚠ `\c` cancels the rest of the output HERE too, not just in
                     # `%b` — GNU exits on the spot, argument reuse included.
                     var elen_box[8];
-                    if (_pf_emit_escape(fmt, i, slen, &elen_box) == 1) { _pf_stop = 1; }
+                    if (_pf_emit_decoded(fmt, i, slen, _pf_esc_mode_fmt(), &elen_box) == 1) { _pf_stop = 1; }
                     i = i + load64(&elen_box);
                 } elif (b == 37) {
                     i = _pf_directive(fmt, i);
                 } else {
-                    _pf_putc(b);
-                    i = i + 1;
+                    i = _pf_literal(fmt, i, slen, 1);
                 }
             }
         }
@@ -905,8 +870,7 @@ fn cmd_printf(start: i64): i64 {
         if (streq(kriya_arg(first), "--") == 1) { first = first + 1; }
     }
     if (first >= n) {
-        k_write( 2, "kriya printf: error: missing FORMAT\n", 36);
-        return EXIT_USAGE;
+        return report_usage("printf", "missing operand (FORMAT)", 0);
     }
 
     # ⚠ FORMAT is NOT an argument: the arguments start one past it, and the

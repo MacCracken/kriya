@@ -15,6 +15,8 @@ jobs:
   build-and-test:
     name: Build & Test
     runs-on: ubuntu-latest
+    # The whole job takes a few minutes. A utility that hangs would otherwise cost GitHub's six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -62,25 +64,33 @@ jobs:
           cyrius deps --verify
           git diff --exit-code cyrius.lock
 
-      - name: Build (host + agnos)
-        # kriya is now agnos-capable; build BOTH targets so a PR can't break the
-        # CYRIUS_TARGET_AGNOS path undetected.
+      - name: Build (host + agnos + aarch64)
+        # Every target kriya claims: a PR cannot break one undetected. The agnos build is also RUN, by
+        # scripts/smoke-agnos.sh in the smoke suite below; the aarch64 one only has to compile here.
         run: |
           mkdir -p build
           cyrius build src/main.cyr build/kriya
           cyrius build --agnos src/main.cyr build/kriya_agnos
+          cyrius build --aarch64 src/main.cyr build/kriya_aarch64
 
       - name: Test
         # Explicit .tcyr paths — the version-stable form across the 6.0.x line
         # (bare `cyrius test` stopped auto-discovering; `cyrius tests` postdates
         # the pin). Add new tcyr files here when they land.
-        # ⚠ kriya-syscalls.tcyr landed at 1.7.2 and was not added until 1.7.4. On
-        # x86_64 it passes against the old layer too; what it pins is aarch64, so
-        # this run is a compile gate plus its x86 answers, not its aarch64 proof.
         run: |
           cyrius test tests/kriya.tcyr
           cyrius test tests/kriya-posix.tcyr
           cyrius test tests/kriya-syscalls.tcyr
+
+      - name: Syscall layer on aarch64
+        # The one run where kriya-syscalls.tcyr discriminates: aarch64 has other numbers and other
+        # structures. The rest of the aarch64 build is only compiled.
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          cyrius build --aarch64 tests/kriya-syscalls.tcyr build/syscalls_aarch64
+          qemu-aarch64 build/syscalls_aarch64
 
       - name: Bench
         # ⛔ Not a timing gate — a COMPILE gate. `tests/kriya.bcyr` declares its
@@ -102,10 +112,7 @@ jobs:
         # which meant "clean at the release cut" rather than "clean on every PR".
         #
         # ⚠ cyrlint takes ONE FILE and does not follow includes, so this covers
-        # `src/main.cyr` + `src/lib/` ONLY -- src/cmd/ is NOT linted here and a
-        # green check does not mean the tree is clean. Those 38 files currently
-        # carry 45 over-long lines and 59 untracked deferrals; bringing them in
-        # is its own release (see roadmap, 1.3.x).
+        # `src/main.cyr` + `src/lib/` ONLY; the next step covers src/cmd/ too.
         run: |
           set -e
           for f in src/main.cyr src/lib/*.cyr; do
@@ -127,6 +134,10 @@ jobs:
         # are one long string literal got marked.
         run: sh scripts/lint-deferrals.sh
 
+      - name: Compiler watchlist
+        # The shapes of code this compiler has got wrong before (docs/development/lessons.md).
+        run: python3 scripts/watchlist-scan.py
+
       - name: Lint the introspection interface
         # ⛔ The lint ADR 0002 promised. Checks that src/cmd/*.cyr, the
         # dispatcher table and `kriya --list` name the SAME utilities; that
@@ -144,19 +155,32 @@ jobs:
         # ⚠ Identity only; version differences are legitimate and unavoidable.
         run: sh scripts/check-oracles.sh
 
+      - name: Allow user namespaces
+        # ⛔ Ubuntu 24.04 and later refuse them to an ordinary user through AppArmor, and the suites then
+        # SKIP, green, every case that needs a mount: `/` mounted below an operand of `rm -r` and
+        # `find -delete` among them, the guard with the most to lose. The second line fails the job if
+        # they are still refused.
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          unshare -Urm true
+
       - name: Smoke suite
-        # ~3.5k behavioural cases across 37 scripts, ~11s. These are the tests
-        # that actually compare kriya against GNU coreutils cell-by-cell; they
+        # The tests that compare kriya against GNU cell by cell; they
         # were written from v0.2.0 onward and had never run in CI.
         # ⚠ Runs every script and reports ALL failures rather than stopping at
-        # the first, so one broken utility does not mask another.
+        # the first, so one broken utility does not mask another. A script that
+        # hangs is stopped and counted as failed. What was skipped for want of a
+        # user namespace, ptrace or a tool is listed at the end.
         run: |
           set -e
           failed=""
           for s in scripts/smoke-*.sh; do
             echo "--- $s"
-            if ! sh "$s"; then failed="$failed $s"; fi
+            if ! timeout 300 sh "$s" > smoke.log 2>&1; then failed="$failed $s"; fi
+            cat smoke.log
+            grep -i 'skip' smoke.log | sed "s|^|$s: |" >> skipped.log || true
           done
+          echo "=== skipped"; cat skipped.log 2>/dev/null || true
           if [ -n "$failed" ]; then
             echo "FAILED:$failed" >&2
             exit 1

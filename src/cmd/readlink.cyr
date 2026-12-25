@@ -1,12 +1,10 @@
 # readlink — POSIX `readlink(1)`: print the value of a symbolic link.
 #
-# Argument shape:
 #   readlink [opts] FILE...
 #
-# Flags:
 #   (no canonicalize flag)         POSIX read-link: print the symlink's
 #                                  raw target text. Error if FILE is
-#                                  not a symlink (sys_readlink → EINVAL).
+#                                  not a symlink (EINVAL).
 #   -f / --canonicalize            canonicalize: every component
 #                                  except the last must exist
 #                                  (FS_REALPATH_REQUIRE_PARENT).
@@ -14,12 +12,12 @@
 #                                  exist (FS_REALPATH_REQUIRE_ALL).
 #   -m / --canonicalize-missing    canonicalize: no component need
 #                                  exist (FS_REALPATH_ALLOW_MISSING).
-#   -n / --no-newline              suppress the trailing newline of
-#                                  the FINAL operand's output. Other
-#                                  operands still get their newlines.
-#   -z / --zero                    NUL-terminate each output (overrides -n).
-#   -q / --quiet                   suppress error messages; the exit
-#                                  code still reflects failure.
+#   -z / --zero                    end each output with NUL, not a newline.
+#   -n / --no-newline              end it with nothing, -z or not; ignored
+#                                  with more than one FILE.
+#   -v / --verbose                 say why a FILE failed. ⚠ The default is
+#                                  silence and exit 1 (ADR 0018), which
+#   -q / --quiet, -s / --silent    ask for, and beat -v.
 #
 # Canonicalize flags are mutually exclusive; if more than one is given
 # the LAST one on the command line wins, in any spelling. It is not a
@@ -45,7 +43,7 @@ fn _rl_init_spec(): i64 {
     _rl_f_idx = flags_add_bool(s, 102, "canonicalize",          0, "canonicalize (parent must exist)");
     _rl_e_idx = flags_add_bool(s, 101, "canonicalize-existing", 0, "canonicalize (all must exist)");
     _rl_m_idx = flags_add_bool(s, 109, "canonicalize-missing",  0, "canonicalize (nothing need exist)");
-    _rl_n_idx = flags_add_bool(s, 110, "no-newline",            0, "suppress trailing newline of final output");
+    _rl_n_idx = flags_add_bool(s, 110, "no-newline",            0, "no newline or NUL after it (with one FILE only)");
     _rl_z_idx = flags_add_bool(s, 122, "zero",                  0, "NUL-terminate each output");
     _rl_q_idx = flags_add_bool(s, 113, "quiet",                 0, "suppress error messages (default)");
     # ⚠ `readlink -s` IS NOT `realpath -s`. Here it is a synonym for `-q`; there
@@ -72,24 +70,14 @@ fn readlink_help_declare(): i64 {
     return 0;
 }
 
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
-fn _rl_report(operand, errno): i64 { return errmsg_report("readlink", operand, errno); }
-
 fn cmd_readlink(start: i64): i64 {
     _rl_init_spec();
     if (kriya_args_parse(_rl_spec, start) != 0) {
-        k_write( 2, "kriya readlink: error: bad option (see ADR 0002 for accepted syntax)\n", 69);
         return EXIT_USAGE;
     }
 
     var npos = flags_positional_count(_rl_spec);
-    if (npos < 1) {
-        k_write( 2, "kriya readlink: error: missing operand\n", 39);
-        return EXIT_USAGE;
-    }
+    if (npos < 1) { return report_usage("readlink", "missing operand", 0); }
 
     # ⛔ SILENT BY DEFAULT, WHICH IS A BREAKING CHANGE AND A DELIBERATE ONE.
     # GNU's `readlink` prints nothing on failure — `readlink plain` is exit 1
@@ -109,15 +97,7 @@ fn cmd_readlink(start: i64): i64 {
     if (flags_get_bool(_rl_spec, _rl_v_idx) == 1) { quiet = 0; }
     if (flags_get_bool(_rl_spec, _rl_q_idx) == 1) { quiet = 1; }
     if (flags_get_bool(_rl_spec, _rl_s_idx) == 1) { quiet = 1; }
-    var no_newline: i64 = 0;
-    if (flags_get_bool(_rl_spec, _rl_n_idx) == 1) { no_newline = 1; }
-    var zero: i64 = 0;
-    if (flags_get_bool(_rl_spec, _rl_z_idx) == 1) { zero = 1; }
 
-    # Determine canonicalize mode.
-    # 0 = no canonicalize (POSIX raw read-link).
-    # 1 = -f (REQUIRE_PARENT), 2 = -e (REQUIRE_ALL), 3 = -m (ALLOW_MISSING).
-    #
     # ⛔ THE THREE ARE LAST-WINS, AND A FIXED PRECEDENCE IS NOT A WAY TO SPELL
     # THAT. This block ranked them `m > e > f` under a comment that called the
     # ranking "matches GNU last-wins" — two incompatible rules in one line, and
@@ -134,86 +114,59 @@ fn cmd_readlink(start: i64): i64 {
     # ⭐ The order comes from the parser's expanded argv, so the cluster `-me`
     # answers exactly as the separated `-m -e` does, and each flag's long
     # spelling counts as its own occurrence.
-    var canon_mode: i64 = 0;
-    var canon_at: i64 = 0;
-    var seq_f = kriya_opt_seq(_rl_spec, 102, "canonicalize");
-    var seq_e = kriya_opt_seq(_rl_spec, 101, "canonicalize-existing");
-    var seq_m = kriya_opt_seq(_rl_spec, 109, "canonicalize-missing");
-    if (seq_f > canon_at) { canon_at = seq_f; canon_mode = 1; }
-    if (seq_e > canon_at) { canon_at = seq_e; canon_mode = 2; }
-    if (seq_m > canon_at) { canon_at = seq_m; canon_mode = 3; }
+    var mode: i64 = 0 - 1;                                 # the link's own text
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_rl_spec);
+    while (o >= 0) {
+        if (o == _rl_f_idx) { mode = FS_REALPATH_REQUIRE_PARENT; }
+        if (o == _rl_e_idx) { mode = FS_REALPATH_REQUIRE_ALL; }
+        if (o == _rl_m_idx) { mode = FS_REALPATH_ALLOW_MISSING; }
+        o = kriya_opt_next(_rl_spec);
+    }
 
-    # ⛔ `-z` DID NOT OVERRIDE `-n`, AND THE COMMENT SAYING SO WAS WRONG.
-    # Measured: `readlink -nz link` emits the target and NOTHING after it under
-    # GNU, in every order and spelling; kriya always wrote the NUL. `-z` chooses
-    # WHICH terminator, `-n` chooses WHETHER there is one, and they are not the
-    # same question.
-    var term_byte: i64 = 10;
-    if (zero == 1) { term_byte = 0; }
-    var term_buf[2];
-    store8(&term_buf, term_byte);
+    # ⛔ `-z` DOES NOT OVERRIDE `-n`. Measured: `readlink -nz link` emits the target and NOTHING
+    # after it under GNU, in every order and spelling. `-z` chooses WHICH terminator, `-n` chooses
+    # WHETHER there is one, and they are not the same question.
+    #
+    # ⛔ `-n` IS IGNORED WITH MORE THAN ONE OPERAND, and honouring it
+    # dropped the final newline from a multi-line stream at exit 0 —
+    # `readlink -n a b` handed a reader `targetA\ntargetB` with no
+    # terminator, so the last line arrives unterminated and a `while
+    # read` loop drops it. GNU ignores the flag outright there.
+    # ⚠ GNU also WARNS (*ignoring --no-newline with multiple
+    # arguments*); kriya does not, because
+    # [ADR 0018](../../docs/adr/0018-readlink-is-silent-by-default.md)
+    # made this utility silent and a warning nobody can turn off would
+    # undo that for the one case GNU happens to talk about.
+    var zero = flags_get_bool(_rl_spec, _rl_z_idx);
+    var ends: i64 = 1;
+    if (npos == 1 && flags_get_bool(_rl_spec, _rl_n_idx) == 1) { ends = 0; }
+    var end[2];
+    store8(&end, 10);
+    if (zero == 1) { store8(&end, 0); }
 
-    var BUFSZ: i64 = 16384;
-    var out_buf = alloc(BUFSZ);
-
+    var bufsz: i64 = 16384;
+    var buf = alloc(bufsz);
     var any_failed: i64 = 0;
     var i: i64 = 0;
     while (i < npos) {
         var p = flags_positional(_rl_spec, i);
-        var is_last: i64 = 0;
-        if (i == npos - 1) { is_last = 1; }
-
+        var out = buf;
         var n: i64 = 0;
-        if (canon_mode == 0) {
-            # POSIX raw read-link. Gated on K_HAVE_READLINK, NOT K_HAVE_SYMLINK: agnos
-            # can now CREATE links (symlink#63) while readlink#70 stays pin-blocked, so the
-            # two capabilities genuinely diverge. Emit a clear one-line message and
-            # mark failure rather than a bare errno. On Linux this
-            # branch is DCE'd and the native k_readlink path is taken.
-            if (K_HAVE_READLINK == 0) {
-                if (quiet == 0) {
-                    k_write( 2, "kriya readlink: readlink is not wired on this build\n", 52);
-                }
-                any_failed = 1;
-                i = i + 1;
-                continue;
-            }
-            n = k_readlink(p, out_buf, BUFSZ - 1);
+        if (mode < 0) {
+            n = k_readlink(p, buf, bufsz);
         } else {
-            var mode = FS_REALPATH_REQUIRE_PARENT;
-            if (canon_mode == 2) { mode = FS_REALPATH_REQUIRE_ALL; }
-            if (canon_mode == 3) { mode = FS_REALPATH_ALLOW_MISSING; }
-            n = fs_realpath(p, mode, out_buf, BUFSZ);
+            out = fs_realpath(p, mode);
+            n = out;
+            if (out > 0) { n = strlen(out); }
         }
-
         if (n < 0) {
-            if (quiet == 0) { _rl_report(p, 0 - n); }
+            if (quiet == 0) { errmsg_report("readlink", p, 0 - n); }
             any_failed = 1;
         } else {
             # ⭐ Quoted on a terminal (GNU 9.12), `-n` or not, never under -z.
-            var rl_raw: i64 = 0;
-            if (load8(&term_buf) == 0) { rl_raw = 1; }
-            quote_tty_write(out_buf, n, rl_raw);
-            # ⛔ `-n` IS IGNORED WITH MORE THAN ONE OPERAND, and honouring it
-            # dropped the final newline from a multi-line stream at exit 0 —
-            # `readlink -n a b` handed a reader `targetA\ntargetB` with no
-            # terminator, so the last line arrives unterminated and a `while
-            # read` loop drops it. GNU ignores the flag outright there.
-            #
-            # ⚠ GNU also WARNS (*ignoring --no-newline with multiple
-            # arguments*); kriya does not, because
-            # [ADR 0018](../../docs/adr/0018-readlink-is-silent-by-default.md)
-            # made this utility silent and a warning nobody can turn off would
-            # undo that for the one case GNU happens to talk about.
-            var emit: i64 = 1;
-            if (no_newline == 1) {
-                if (npos == 1) {
-                    if (is_last == 1) { emit = 0; }
-                }
-            }
-            if (emit == 1) {
-                k_write( 1, &term_buf, 1);
-            }
+            quote_tty_write(out, n, zero);
+            if (ends == 1) { k_write( 1, &end, 1); }
         }
         i = i + 1;
     }

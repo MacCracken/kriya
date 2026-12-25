@@ -1,8 +1,9 @@
-# src/lib/quote.cyr — GNU shell-escape quoting, shared by `ls` and `stat %N`.
+# src/lib/quote.cyr — GNU shell-escape quoting: `ls`, `stat %N`, every diagnostic that names a
+# file, and what a dozen utilities print on a terminal.
 #
 # ⭐ The output is re-consumable by a POSIX shell: pasting it back yields the
-# original bytes. That is the whole point — `ls` on a terminal and `stat %N`
-# both exist to show a name you can safely retype.
+# original bytes. That is the whole point: a name you can safely retype, and
+# one that cannot forge the line it stands in.
 #
 # ── The algorithm, derived byte by byte rather than read ──────────────
 #
@@ -88,6 +89,21 @@ var _q_colon_style = 0;
 var _q_comma = 0;
 var _q_comma_now = 0;
 
+# ⚠ 1 under `ls -F`: `=`, `>`, `@` and `|` in a name are quoted, or escaped by a backslash in `c`,
+# `escape` and `locale` (1.9.5). They are what `-F` writes after a name, so a file called `a@` and a
+# symlink called `a` were the same line. GNU's rule, `*` left out as GNU leaves it; for names only, as
+# the comma is, and not for `-p`. Set and read as `_q_comma` is.
+# ⚠ One answer is not GNU's: `a'@b` under `shell-always` is `"a'\@b"` there, and a shell reads that as
+# another name. Here it is `"a'@b"` (roadmap.md, § Non-goals).
+var _q_ind = 0;
+var _q_ind_now = 0;
+
+fn _q_is_ind(c): i64 {
+    if (_q_ind_now == 0) { return 0; }
+    if (c == 61 || c == 62 || c == 64 || c == 124) { return 1; }
+    return 0;
+}
+
 # ⚠ 1 while rendering `shell` / `shell-always`: control and high bytes are
 # copied raw instead of opening a `$'…'` run. Same reason as `_q_colon_style`.
 var _q_raw = 0;
@@ -114,6 +130,17 @@ fn _q_is_plain(c): i64 {
     return 1;
 }
 
+# 1 when every byte of `s` is one of those.
+fn _q_all_plain(s, n): i64 {
+    var i: i64 = 0;
+    while (i < n) {
+        var c = load8(s + i);
+        if (c < 32 || c > 126 || c == 39) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 # Does this byte force quoting? ⚠ `at_start` matters: TWO bytes are safe
 # mid-word and quoted as the FIRST byte of a name.
 #
@@ -133,9 +160,8 @@ fn _q_is_plain(c): i64 {
 # ⛔ `=` IS QUOTED, and that one is a correctness matter rather than cosmetics:
 # an unquoted `a=b` pasted into a shell is a variable ASSIGNMENT, not a
 # filename. kriya had `=` in its safe set and under-quoted it.
-# ⚠ This function is only reached by `ls` (QUOTE_IF_NEEDED); `stat %N` always
-# quotes, so a 3,000-name `%N` fuzz exercised none of it — which is how the
-# whole set went wrong unnoticed.
+# ⚠ `stat %N` always quotes and never comes here, so a 3,000-name `%N` fuzz exercised none of
+# this — which is how the whole set went wrong unnoticed.
 fn _q_needs_quote(c, at_start): i64 {
     if (c < 32) { return 1; }
     if (c > 126) { return 1; }
@@ -148,7 +174,7 @@ fn _q_needs_quote(c, at_start): i64 {
     if (c == 46) { return 0; }    # .
     # ⚠ `:` is bare for `ls` and QUOTED for a diagnostic — see QUOTE_DIAGNOSTIC.
     if (c == 58) { return _q_colon_style; }    # :
-    if (c == 64) { return 0; }    # @
+    if (c == 64) { return _q_ind_now; }    # @ (`ls -F` only, see `_q_ind`)
     if (c == 93) { return 0; }    # ]
     if (c == 95) { return 0; }    # _
     if (c == 123) { return 0; }   # {
@@ -171,8 +197,13 @@ fn _q_needs_quote(c, at_start): i64 {
 # style with `'\''`.
 # ⚠ It is NOT the same as "needs no quoting": SPACE and `]` are safe here while
 # `=` is not, and `[` forces single-quote style while its partner `]` does not.
-fn _q_dq_safe(c): i64 {
+# ⚠ `#` and `~` are safe ONLY as the first byte: `#a'b`, `#'` and `~'` take double quotes while
+# `a'b#` and `a~'b` are forced to single-quote style. It reads backwards — both are special at word
+# start, not mid-word — but it is what quotearg does.
+fn _q_dq_safe(c, at_start): i64 {
     if (c == 32) { return 1; }                       # space
+    if (c == 35) { return at_start; }                # #
+    if (c == 126) { return at_start; }               # ~
     if (c == 37) { return 1; }                       # %
     if (c >= 43) { if (c <= 46) { return 1; } }      # + , - .
     # ⛔ `/` too (1.6.12) — never measured before because an `ls` NAME cannot
@@ -220,12 +251,22 @@ fn _q_puts(out, n, s): i64 {
 # ⚠ `out` must hold at least `quote_bufsz(len)` bytes.
 fn quote_shell(src, len, style, out): i64 {
     _q_comma_now = 0;
-    if (_q_comma == 1) {
-        if (style != QUOTE_DIAGNOSTIC) {
-            if (_q_hdr == 0) { _q_comma_now = 1; }
-        }
+    _q_ind_now = 0;
+    if (style != QUOTE_DIAGNOSTIC && _q_hdr == 0) {
+        _q_comma_now = _q_comma;
+        _q_ind_now = _q_ind;
     }
     if (style >= QUOTE_C) { return _quote_c(src, len, style, out); }
+    if (style == QUOTE_ALWAYS) {
+        # ⭐ Nearly every name goes between its quotes as it is, in one block. Byte by byte, `rm -rv` of a
+        # tree 6,000 levels deep took 6.5 s, most of it here; now 0.6 s (1.9.5).
+        if (_q_all_plain(src, len) == 1) {
+            store8(out, 39);
+            memcpy(out + 1, src, len);
+            store8(out + 1 + len, 39);
+            return len + 2;
+        }
+    }
     # ⚠ QUOTE_DIAGNOSTIC is QUOTE_IF_NEEDED with two bytes reclassified, so it
     # sets the flag and then behaves as IF_NEEDED everywhere below.
     _q_colon_style = 0;
@@ -251,6 +292,9 @@ fn quote_shell(src, len, style, out): i64 {
     var has_dq: i64 = 0;        # contains `"`
     var has_esc: i64 = 0;       # contains a byte needing $'...'
     var dq_ok: i64 = 1;         # every non-`'` byte is safe inside double quotes
+    # ⛔ AN EMPTY STRING IS `''` IN EVERY SHELL STYLE, as quotearg has it. It was written as nothing until
+    # 1.9.5: `basename ''` was a blank line on a terminal.
+    if (len == 0) { any_special = 1; }
     var i: i64 = 0;
     while (i < len) {
         var c = load8(src + i);
@@ -288,21 +332,13 @@ fn quote_shell(src, len, style, out): i64 {
             }
         }
         if (c != 39) {
-            # ⚠ `#` is double-quote-safe ONLY at index 0. Measured and
-            # consistent across every probe: `#a'b` and `#'` take double quotes
-            # while `a'b#` and `a#'b` are forced to single-quote style. It reads
-            # backwards — `#` starts a comment at word start, not mid-word — but
-            # it is what quotearg does.
-            if (c == 35) {
-                if (i != 0) { dq_ok = 0; }
-            } elif (_q_dq_safe(c) == 0) {
-                dq_ok = 0;
-            }
+            if (_q_dq_safe(c, at_start) == 0) { dq_ok = 0; }
         }
         i = i + 1;
     }
     if (eff == QUOTE_IF_NEEDED) {
-        if (any_special == 0) {
+        # ⚠ An EMPTY name is `''` in this style too (1.9.5): bare, there is nothing to see.
+        if (any_special == 0 && len > 0) {
             # Nothing to do — copy the bytes through bare.
             i = 0;
             while (i < len) {
@@ -408,7 +444,7 @@ fn quote_shell(src, len, style, out): i64 {
     if (in_esc == 1) { n = _q_put(out, n, 39); }
     elif (in_sq == 1) { n = _q_put(out, n, 39); }
     else {
-        # An empty name in ALWAYS mode still renders as `''`.
+        # Nothing was written: an empty string.
         n = _q_put(out, n, 39);
         n = _q_put(out, n, 39);
     }
@@ -496,7 +532,10 @@ fn _quote_c(src, len, style, out): i64 {
                 }
             }
         }
-        if (done == 0) { n = _q_put(out, n, c); }
+        if (done == 0) {
+            if (_q_is_ind(c) == 1) { n = _q_put(out, n, 92); }
+            n = _q_put(out, n, c);
+        }
         i = i + 1;
     }
     if (q != 0) { n = _q_put(out, n, q); }
@@ -511,6 +550,7 @@ fn _quote_c(src, len, style, out): i64 {
 var _q_tty = 0 - 1;    # stdout a terminal: -1 until asked, then 0 or 1
 var _q_tbuf = 0;       # one buffer for every quoted write, grown as needed
 var _q_tcap = 0;
+var _q_tfirst[4112];   # the first one, enough for any path: `memory exhausted` names a file as well
 
 fn quote_tty(): i64 {
     if (_q_tty < 0) {
@@ -522,16 +562,28 @@ fn quote_tty(): i64 {
 
 # `len` bytes of `src` quoted where needed into the shared buffer; the count. ⚠ The buffer is
 # reused: write it before the next call.
-fn _q_tty_render(src, len): i64 {
+fn _q_tty_render(src, len): i64 { return _q_render(src, len, QUOTE_IF_NEEDED); }
+
+fn _q_render(src, len, style): i64 { return quote_shell(src, len, style, quote_room(len)); }
+
+# The shared buffer, with room for `len` bytes quoted.
+fn quote_room(len): i64 {
     var need = quote_bufsz(len);
+    if (_q_tcap == 0) {
+        _q_tbuf = &_q_tfirst;
+        _q_tcap = 32896;
+    }
     if (need > _q_tcap) {
         var ncap = _q_tcap * 2;
-        if (ncap < 256) { ncap = 256; }
         while (ncap < need) { ncap = ncap * 2; }
         _q_tbuf = alloc(ncap);
+        if (_q_tbuf == 0) {                                # behind the `kriya UTIL: ` of a message, as a rule
+            k_write( 2, "memory exhausted\n", 17);
+            k_exit(EXIT_FAILURE);
+        }
         _q_tcap = ncap;
     }
-    return quote_shell(src, len, QUOTE_IF_NEEDED, _q_tbuf);
+    return _q_tbuf;
 }
 
 # Write `len` bytes of `src` to stdout: quoted where needed when stdout is a terminal and `raw`
@@ -545,6 +597,17 @@ fn quote_tty_write(src, len, raw): i64 {
         }
     }
     k_write( 1, src, len);
+    return 0;
+}
+
+# The string `s` in quotes to `fd`, control bytes escaped: a name inside a prompt or a `-v` line,
+# where GNU always quotes. ⛔ Never write a file's name raw to a terminal (1.9.5): one can hold an
+# escape sequence that hides or forges the line it stands in.
+fn quote_put(fd, s): i64 { return quote_put_n(fd, s, strlen(s)); }
+
+fn quote_put_n(fd, s, n): i64 {
+    var qn = _q_render(s, n, QUOTE_ALWAYS);
+    k_write( fd, _q_tbuf, qn);
     return 0;
 }
 

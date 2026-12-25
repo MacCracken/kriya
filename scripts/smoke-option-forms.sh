@@ -157,7 +157,7 @@ expect_exit "rm --force=x refused"      2 "$BIN" rm --force=x nosuchfile
 # The message names the offending option, as GNU's does.
 err=$("$BIN" sort --reverse=x nums 2>&1 >/dev/null | head -1)
 case "$err" in
-    *"'--reverse'"*"doesn't allow an argument"*) PASS=$((PASS + 1)) ;;
+    *"'--reverse'"*"does not take a value"*) PASS=$((PASS + 1)) ;;
     *) FAIL=$((FAIL + 1)); printf "FAIL bool= message: %s\n" "$err" >&2 ;;
 esac
 # Bare bools and genuine value-taking longs are untouched.
@@ -214,6 +214,34 @@ expect_eq "rm -f over 100,000 missing operands" "0" "$rc"
 n=$(timeout 10 "$BIN" basename -a $(seq 100000) | wc -l)
 expect_eq "basename -a over 100,000 operands" "100000" "$n"
 cd ..
+
+# --- one wording for an operand too few or too many (ADR 0002, Appendix B) ------------------------
+# usage COMMAND MESSAGE — run with those words and nothing else
+usage() {
+    rc=0; err=$("$BIN" $1 2>&1 < /dev/null) || rc=$?
+    expect_eq "$1" "2:kriya ${1%% *}: error: $2" "$rc:$err"
+}
+for u in basename dirname ln mkdir readlink realpath rm rmdir sleep stat touch which; do
+    usage "$u" "missing operand"
+done
+usage "printf"         "missing operand (FORMAT)"
+usage "grep"           "missing operand (PATTERN, or -e or -f)"
+usage "seq"            "missing operand (LAST)"
+usage "cp"             "missing operand (SRC and DST)"
+usage "mv a"           "missing operand (DST)"
+usage "ln -T a"        "missing operand (LINK_NAME)"
+usage "tr"             "missing operand (SET1)"
+usage "tr a"           "missing operand (SET2)"
+usage "tr -ds a"       "missing operand (SET2)"
+usage "tr -d a b"      "extra operand 'b'"
+usage "tr -ds a b c"   "extra operand 'c'"
+usage "tr -s a b c"    "extra operand 'c'"
+usage "seq 1 2 3 4"    "extra operand '4'"
+usage "uniq a b c"     "extra operand 'c'"
+usage "basename a b c" "extra operand 'c'"
+usage "pwd a"          "extra operand 'a'"
+usage "date +%F +%T"   "extra operand '+%T'"
+usage "ln -T a b c"    "extra operand 'c'"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

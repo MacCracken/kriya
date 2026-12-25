@@ -89,6 +89,60 @@ psame() {
 }
 psame "ignores a valid \$PWD"    PWD="$WORK/sym"
 
+# ⛔ GIVEN BOTH, THE LAST ONE APPLIES (POSIX; 1.9.5). -P won wherever it stood, so `alias pwd='pwd -P'`
+# could not be undone by a -L after it.
+for o in "-P -L" "-L -P" "-PL" "-LP" "-L -P -L" "-P -L -P" "--physical --logical" "--logical --physical"; do
+    # shellcheck disable=SC2086
+    g=$(cd "$WORK/sym" && env PWD="$WORK/sym" "$GNU" $o 2>&1)
+    # shellcheck disable=SC2086
+    k=$(cd "$WORK/sym" && env PWD="$WORK/sym" "$BIN" pwd $o 2>&1)
+    expect_eq "pwd $o" "$g" "$k"
+done
+
+# $PWD spellings that name the directory and are, or are not, a plain path of it.
+for v in "$WORK/sym/." "$WORK/./sym" "$WORK/sym/.." "$WORK//sym" "$WORK/sym/" "$WORK/sym/..." "/../$WORK/sym" ""; do
+    lsame "\$PWD=$v" PWD="$v"
+done
+
+# The page names the default it has.
+expect_eq "pwd --help: -P is the default" "1" "$("$BIN" pwd --help | grep -c -- '-P, --physical .*(default)')"
+expect_eq "pwd --help: and only -P" "1" "$("$BIN" pwd --help | grep -c '(default)')"
+
+# ⛔ A DIRECTORY WHOSE PATH IS PAST 4,096 BYTES, which the kernel will not print (1.9.5: `pwd` failed).
+if command -v python3 >/dev/null; then
+    out=$(BIN="$BIN" GNU="$GNU" python3 - 2>&1 <<'PY'
+import os, subprocess
+top = os.getcwd()
+os.mkdir("deep"); os.chdir("deep")
+for _ in range(20):
+    os.mkdir("d" * 250); os.chdir("d" * 250)
+g = subprocess.run([os.environ["GNU"]], capture_output=True)
+k = subprocess.run([os.environ["BIN"], "pwd"], capture_output=True)
+print(g.returncode, k.returncode, g.stdout == k.stdout, len(k.stdout) > 5000, k.stderr.decode())
+for _ in range(20):
+    os.chdir(".."); os.rmdir("d" * 250)
+os.chdir(top); os.rmdir("deep")
+PY
+)
+    expect_eq "pwd below 4096 bytes of path" "0 0 True True " "$out"
+fi
+
+# ⛔ A DIRECTORY THE ROOT DOES NOT REACH: the kernel answers `(unreachable)/a`, which is no path, and
+# `pwd` printed it at exit 0 (1.9.5; glibc's CVE-2018-1000001). It takes a user namespace.
+cat > unreach.sh <<'SH'
+mkdir m && mount -t tmpfs none m && mkdir m/a && cd m/a && umount -l ../../m || exit 77
+"$BIN" pwd; echo "rc $?"
+"$BIN" pwd -L; echo "rc $?"
+SH
+rc=0
+out=$(BIN="$BIN" unshare -Urm sh "$WORK/unreach.sh" 2>/dev/null) || rc=$?
+if [ "$rc" = "0" ]; then
+    expect_eq "pwd in an unreachable directory" "rc 1
+rc 1" "$out"
+else
+    echo "skip: no user namespace for the unreachable directory"
+fi
+
 # ⚠ -L and -P must actually DIFFER here, or every assertion above would pass for
 # an implementation that ignored both flags.
 lv=$(cd "$WORK/sym" && PWD="$WORK/sym" "$BIN" pwd -L)
@@ -102,6 +156,7 @@ fi
 # Operands are a usage error.
 rc=0; "$BIN" pwd extra >/dev/null 2>&1 || rc=$?
 expect_eq "pwd: an operand is a usage error" "2" "$rc"
+expect_eq "pwd: and is named" "kriya pwd: error: extra operand 'extra'" "$("$BIN" pwd extra 2>&1 || true)"
 
 TOTAL=$((PASS + FAIL))
 printf "%d passed, %d failed (%d total)\n" "$PASS" "$FAIL" "$TOTAL"

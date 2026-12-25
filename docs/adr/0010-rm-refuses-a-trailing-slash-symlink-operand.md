@@ -1,6 +1,6 @@
 # 0010 — `rm -r link/` is refused rather than half-completed
 
-**Status**: Accepted
+**Status**: Accepted — amended at 1.9.5 (every spelling that ends in a link, and `find -delete`)
 **Date**: 2026-08-25
 
 ## Context
@@ -43,6 +43,11 @@ The refusal is not conditional on `-r`, `-f` or `-i`. There is no flag that opts
 as ADR 0004's root refusal, and for the same reason: an escape hatch on a destructive verb
 propagates by copy-paste.
 
+**Amended at 1.9.5.** The slash is one spelling of several. `link/.` and `link/sub/..` reach the target the same way,
+and `find link/. -delete` emptied it. `src/lib/protected.cyr` now asks whether the operand goes through a link that its
+own text ends in (`protected_through_symlink`), and `rm` and `find -delete` refuse it. `link/..` is refused where that is not
+the directory the link is in, which is what the text says; where it is, the text is right. A link in the middle of a path that ends in a real name (`link/file`) is followed, as always.
+
 ## Consequences
 
 - **Positive** — the half-completed destruction is gone. `rm -r link/` now either does nothing and
@@ -58,6 +63,12 @@ propagates by copy-paste.
 - **Neutral** — creates a small asymmetry with `cp -R link/` and `ls link/`, which still follow. That
   is intended: ADR 0003 scopes the no-follow rule to *destructive* operations, and `cp`/`ls` do not
   destroy the target.
+
+**On agnos (1.9.5).** The kernel cleans a RELATIVE name as text before it looks at the disk, by design (agnos's
+`docs/architecture/working-directory.md`), so `link/../x` is `x` beside the link for every program there, and a relative
+`link/..` is the directory its text names. kriya means the same file as the rest of the system does, in `rm` too, and
+`realpath` and `ln -r` say so. An absolute name is walked on disk, as on Linux. `f/` and `f/.`, which the kernel takes for
+the file `f`, are refused by kriya as POSIX has it.
 
 ## Alternatives considered
 

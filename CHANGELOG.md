@@ -6,6 +6,246 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 This file is **released items only**. Deferred follow-ups (post-1.0 GNU-parity features, Cyrius proposal sweeps, perf optimizations, the boot-burn signal) live in [`docs/development/roadmap.md`](docs/development/roadmap.md) under **Post-1.0 milestones**.
 
+## [1.9.5] - 2026-12-24 — hardening pass, and `date` output
+
+A full P(-1) pass over the project, and the roadmap's 1.9.5 slot. Twenty-two auditors read 1.9.4 and
+reported 657 findings; each was reproduced by a second reader and checked against kriya's decisions by a
+third. The repairs rewrote large parts of `cp`, `mv`, `find`, `grep`, `sort`, `ls` and the shared library, and
+every area was then reviewed again by someone who had not written it. The report, with every serious
+defect and what became of it, is
+[`docs/audit/2026-12-24-hardening.md`](docs/audit/2026-12-24-hardening.md). It also corrects fifteen rows of
+the 2026-05-18 security audit, some wrong when they were written and some since.
+
+⚠ **1.9.4 and earlier can lose files at exit 0**, in ordinary commands: `cp -Rf` onto a `cp -al` snapshot of the
+source, `cp -b f~ f`, `mv a/f b/f DIR`, `mv` across file systems onto a hard link, `find -name '[^x]*' -delete`.
+See *Fixed: files that were lost*.
+
+### Added: `date` output (the roadmap slot)
+
+- ⭐ **`date +FORMAT` takes everything GNU's does**: every conversion, the flags `_ - 0 ^ # +`, widths, `E` and `O`,
+  and `%:z` to `%:::z`. One formatter, gnulib's `nstrftime` ported into `src/lib/strftime.cyr`, now writes every
+  date in `date`, `ls` and `stat` ([ADR 0036](docs/adr/0036-one-formatter-is-gnus-strftime-in-utc.md)).
+- **`date -I[FMT]`, `-R`, `--rfc-3339=FMT`, `-r FILE` and `-f FILE`** (one `-d` string a line).
+- **`ls --time-style=+FORMAT`**, with GNU's two-line form for older and recent files, and **`$TIME_STYLE`**.
+
+### Breaking
+
+Words and options:
+
+- **An option value that is a word is matched whole**: `sort --sort=`, `sort --check=`, `tail --follow=`. They took a
+  prefix from 1.9.1 to 1.9.4 (`--check=qui`), against [ADR 0002](docs/adr/0002-option-parsing-humans-and-agents.md)'s
+  rule 1. Write the word out.
+- **A value that a later one overrides must still be valid** in `ls`, `uniq`, `tee`, `cut`, `head`, `tail`, `nl`, `touch -t`, `date -I` and
+  `date --rfc-3339`. As in GNU, it need not be for `date -d` and `ls --time-style`.
+- **`ls --color` takes its value only after `=`**, as in GNU. `ls --color auto` lists a file named `auto`.
+- **`cut` takes one list**: a second `-b`, `-c` or `-f`, and `-d` or `-s` without `-f`, are usage errors. `cut -d ''` is NUL, and
+  `--output-delimiter` works with `-b` and `-c`.
+- **`basename -s ''` implies `-a`**, so every operand is a path.
+- **`rm`: the last of `-f` and `-i` wins** (POSIX): `rm -f -i` asks.
+- **`stat`: the last of `-c` and `--printf` wins**, and an empty format prints empty lines or nothing.
+- `pwd -P -L` follows the same rule.
+- **`tail`: a `+` in one count stays for the ones after it**, as in GNU. `tail -n +11 -n 2` starts at line 2; it printed the last two.
+- **`nl -b pBRE`** reads the pattern as `grep` does, by POSIX: a backslash in brackets is a backslash, and `\t` is a `t`. What `grep`
+  refuses it refuses, `[z-a]` and `x\>*` ([ADR 0022](docs/adr/0022-grep-refuses-a-repetition-of-nothing.md)).
+- **`yes -- -n`** prints `-n`, and `yes -n` is a usage error. `false --help` exits 1, as GNU's.
+- **`-` is standard input or output**, as in GNU, for `wc`, `stat`, `touch` and `uniq`'s OUTPUT. For a file of that name write `./-`.
+- `find -type F`, `mkdir -m ''`, `touch -t` with a date that does not exist, `env -0 COMMAND`, `du -s -d 2` and others like them
+  are refused, exit 2. They ran, and did something else.
+
+Exit statuses:
+
+- **Lost output is an error everywhere**: `grep` and `sort` exit 2, `env` 125, the others 1. `grep` gave 1, *no match*, and a
+  failed `close` was ignored.
+- **`grep -L`** exits 0 when a line was selected and 1 when none was, as GNU 3.12.
+- **`cp -p` exits 1 when it could not keep the mode or the times.** It said so and exited 0.
+- **A command that is there and cannot be run is 126** from `env`, `xargs` and `find -exec`; it could be 127.
+- **`xargs`** exits 123, 124 or 125 when a command had failed before a fatal error of its own; that failure was lost.
+- **`find -newer FILE`** with a FILE that cannot be read exits 1, and `du` exits 1 for a directory it could not read to its end.
+- **`tail -n 0 missing`** exits 0, as GNU's: nothing is opened. The same for `tail -c 0`.
+
+Output:
+
+- **`[^x]` in a glob is a negation**, as `[!x]` is: `find -name`, `grep --include` and `--exclude`, `du --exclude`. It matched a `^`.
+- **`grep` says that a binary file matches** and does not print its lines. `-a` prints them.
+- **`grep '\t'` is the letter `t`**, with a warning, and `[\t]` is a backslash or a `t` (POSIX). Put the byte itself in the pattern.
+- **`grep -E` no longer reads RE2's syntax** (`\A`, `\pL`, `(?i)`, `a+?`), against
+  [ADR 0005](docs/adr/0005-regex-engine-niyama.md)'s own rule. `grep 'x\>*'` is refused
+  ([ADR 0022](docs/adr/0022-grep-refuses-a-repetition-of-nothing.md)).
+- **`tr` refuses what GNU refuses**: an empty SET2, a reversed range, a bad repeat or class. They gave wrong output, exit 0.
+- **`df -h` and `du -h` write sizes as GNU does** (`1.0M`, not `1024K`), `df` has GNU's columns and `df -P` POSIX's header.
+- **`wc`** has GNU's column widths, counts `-L` as a display width (one column for each character past ASCII), and prints a total for several operands even when all but
+  one failed.
+- **`ls -l` puts a `+` after the mode** of a file with an access control list (POSIX), so the mode can be eleven characters.
+- **`dirname a//b`** is `a`, and `dirname ///a` is `/` (POSIX).
+- **A missing or an extra operand has one wording everywhere**, `missing operand (WHAT)` and `extra operand 'X'` ([ADR 0002](docs/adr/0002-option-parsing-humans-and-agents.md), Appendix B), and a name in any
+  message is quoted when it has to be.
+
+Files:
+
+- **`mv a/f b/f DIR` refuses the second move**. `--backup=numbered` allows it.
+- **`cp -b FILE DIR`** where DIR holds a directory named FILE exits 1; it moved that directory aside.
+- **`ln` refuses a link to itself** (`ln -sf a a` and `ln -sf a d/a`, which replaced the file; GNU still does the second:
+  [ADR 0003](docs/adr/0003-symlink-follow-policy.md)) and a backup that would remove the source. `ln -n -t LINK` does not follow LINK.
+- **`ln -b a/f b/f DIR` refuses the second link**, and `--backup=simple` in `cp`, `mv` and `ln` a backup that would replace a file the same
+  command has just put there. `-b` alone gives that backup a number. GNU loses a file in both.
+- **`rm -r`, `find -delete` and `mv` across file systems will not enter a protected directory mounted below an operand.**
+- **`rm` on a terminal asks** before it removes what you may not write to, and `mv` before it replaces it, without `-f` (POSIX).
+- **`mkdir -p link/../x`** makes `x` where the kernel resolves the path, not where its text does.
+- **`tail -F` does not follow a symbolic link put in place of the file.**
+- **`sort -o FILE` opens FILE before it reads anything**, so a FILE that cannot be written fails at once.
+- On agnos, `touch -t`, `mkdir -m`, `cp -p` and `cp -a` exit 1 where the kernel has no call for a time or a mode. They exited 0 and kept
+  neither.
+
+### Security
+
+- **`rm`, `find -delete` and `mv` recognise a protected directory by device and inode**, and through any path that ends in a
+  symlink. `rm -rf /mnt` with `/` mounted there, and `find conf/.. -delete` with `conf -> /etc`, emptied the system
+  ([ADR 0004](docs/adr/0004-rm-refuses-root.md), [ADR 0027](docs/adr/0027-find-delete-carries-rms-refusals.md)).
+- **`cp` and `mv` create a destination with `O_EXCL | O_NOFOLLOW`** and check that the source they opened is the file they
+  examined. What has an owner to keep is private to the caller until its owner is right.
+- `mv` across file systems wrote THROUGH a symlink, a hard link, a FIFO or a device at the destination. It copies to a new
+  name beside it and renames that into place.
+- `cp -R DIR/.. DST` wrote into the parent of DST, and a backup suffix with a `/` in it named a file in another directory.
+- `mkdir -m` never leaves the directory open to others first. `touch` no longer opens the file it stamps. The temporary
+  names of `ln -f` and `sort` are random.
+- **`tr` wrote past a 1,024-byte buffer** when a SET expanded to more, and `seq -w` past an 8 KiB one.
+- A program started with descriptor 0, 1 or 2 closed wrote its output or its messages into the user's file.
+- A control character in a file name reached the terminal through the messages of `df`, `du`, `env`, `find`, `grep` and `sleep`, and through
+  `find -print`.
+
+### Fixed: files that were lost
+
+- `cp -Rf` and `cp -af` onto a tree that shares inodes with the source, such as a `cp -al` snapshot, emptied every file in both.
+- `cp -Rf a/k b/k DIR`, with `a/k` a symlink, wrote `b/k` through the link it had just made, into a file outside DIR.
+- `cp -R a link` with `link -> a/sub`, and the same by `mv`, copied until the disk was full.
+- `cp -b f~ f` and `mv -b f~ f`, which restore a backup, destroyed the backup and said nothing.
+- `cp -Pf link target` and `mv link target` replaced the target by a link to itself.
+- A symlink source ignored `-n` and `-i`, and made no backup of what it replaced.
+- `mv a/f b/f DIR` lost `a/f`.
+- `mv -b a/x~ a/x DIR`, and `cp` and `ln` the same, put the backup of `DIR/x` over the `x~` just moved. `ln -b a/f b/f DIR` lost what `DIR/f`
+  had been, and `ln -srb d/f~ d/f` the backup that the link was to name.
+- `cp -b n f`, and `mv -b` across file systems, lost what `f` had been when `f~` was another hard link of it, and `mv -b a a/x`, which cannot
+  work, the older backup `a/x~`.
+- `ln -Pf link target` with `link -> target` replaced the file by a link to itself.
+- `mv` across file systems merged into a directory it could not list, and deleted the source after a failed `close`.
+- A copy that failed removed the destination, whoever had made it, and with `-b` left the old file under its backup's name.
+- `cp -af new/. current/` rewrote every other name of a hard-linked file, older snapshots included.
+- **An answer to an `-i` prompt longer than eight bytes answered the next prompt too**, in `rm`, `cp` and `mv`: `no, not yet` kept
+  one file and deleted the next.
+- `find … ! -exec grep -q KEEP {} \; -delete` deleted what it was told to keep when SIGCHLD was ignored, or when no process
+  could be started. `find -nouser -delete` did when `/etc/passwd` could not be opened during the walk.
+- `ln -b` left the old file under its backup's name when the link could not be made.
+- `grep PAT f >> f` grew until the disk was full. It is skipped, with a message, exit 2.
+
+### Fixed: wrong answers
+
+- **Long lines and long inputs**: `grep`, `cut`, `nl` and `uniq` cut a line at 64 KiB, `tail` a file at 16 MiB, with a warning and
+  exit 0, and `yes` printed nothing for an operand of 8 KiB. None has a limit now.
+- **`sort` failed on any machine that could not map 512 MiB**, whatever the input, and on more merge files than descriptors.
+  Without `-S` it takes an eighth of memory, 512 MiB at most
+  ([ADR 0033](docs/adr/0033-sort-compares-keys-as-gnus-keycompare-in-the-c-locale.md)).
+- **Endless input** ended nothing: `seq inf`, `cut`, `nl` and `grep` went on after their output had failed.
+- `grep -f EMPTY FILE` took FILE for the pattern. Every `-f` counts, and a newline separates patterns.
+- `grep -e --version f` printed a version, and `grep a -- -e b` took the file `-e` for an option. One reader decides for all
+  utilities what is an option, a value and an operand.
+- `du` counted a tree again when a parent directory is mounted inside it, skipped what a mount hides, and printed 0 or −2 for
+  totals past 2^63.
+- `stat` printed the time `-1.500` as `-2.500` and the year 10000 as 0000. `ls -i` printed nothing for an inode past 2^63.
+- `find -depth -type f -execdir rm {} + -o -type d -empty -delete` left every directory: a batch waited for the walk to reach
+  another directory. It runs as the walk leaves each one.
+- `du --exclude=` and `grep --exclude=`, `--include=` and `--exclude-dir=` treat a pattern without a wildcard as a text, as GNU does, and
+  the names below an operand `a//` are `a/b` in `du`, `rm` and `grep -r`.
+- `sleep 0.0009` did not sleep.
+- `ls` reported every link in a directory it could read, and could not list one that was not searchable.
+- `ls` differed from GNU in colour, padding and quoting in many small ways, all found by comparing whole random trees.
+- `find -print` and a message write a whole line at once, so programs that share a pipe or a log no longer mix inside one.
+- `realpath`, `which`, `readlink -f`, `tail` and `rm` kept memory for every operand: 20,000 names took 631 MB in `realpath`.
+- Paths longer than 4,096 bytes work in `pwd`, `realpath` and `ln -s -r`.
+- A file or directory that another process removes while it is read has ended, with no error, in every walk.
+- `env -u NAME` removes every entry of the name. A script without `#!` runs by `/bin/sh` (POSIX), from `env`, `xargs` and `find`.
+
+### Fixed on agnos
+
+agnos 1.58.2 gained calls that kriya still worked around. ⚠ Checked under an emulator of its system calls, which CI runs, and
+by hand on the kernel in QEMU.
+
+- `rm`, `find -delete`, `mv` and `cp -R` on trees: the kernel has no call that takes a directory descriptor and a name, so they failed or
+  followed links. Trees of any depth work now.
+- `xargs` and `find -exec … +` pass arguments: they started the program with none. `env COMMAND` refused, and works.
+- `df` lists the mounted file systems. `pwd`, `ls` and `realpath` know the working directory. `tail` follows, seeks and ends.
+- `rm f/`, `mv s f/` and `cp -f s f/` removed or replaced the file `f`, and `rmdir d/.` removed `d`: the kernel ignores the end of such a name.
+- `realpath link/../x` and `ln -r` name the file that the kernel opens by a relative name, which is `x` beside the link
+  ([ADR 0010](docs/adr/0010-rm-refuses-a-trailing-slash-symlink-operand.md)).
+- `tee -a` overwrote the start of the file. `ln -s`, `readlink` and `lstat` tell a link from its target.
+- Every failure there is a bare −1, so kriya finds the likely reason itself (filed upstream, with two more gaps).
+
+### Added
+
+- `grep`: `-a`, `-I`, `--binary-files=`; `\<`, `\>`, back-references, `{,n}` and more than nine groups under `-E`; `[[=a=]]` and `[[.a.]]`.
+- `cp -R` and `-a` copy FIFOs, sockets and devices, and `cp` and `mv` keep the holes of a sparse file. `mv` across file systems
+  keeps hard links together.
+- `mkdir -m` takes symbolic modes, equal to GNU's over 5,592 cases (the roadmap's 1.9.6 slot).
+- `cut -n`, by POSIX's rule ([ADR 0037](docs/adr/0037-cut-nl-and-tail-keep-posixs-rule-where-gnu-leaves-it.md)), `tr -C`, `ln -L`, `touch -f` and `--time=`, `du -H`, `-D` and `--apparent-size`, `sort --batch-size` and `--parallel`.
+- `printf`: `\uHHHH`, `\UHHHHHHHH` and binary numbers (`0b101`).
+- `--backup` alone is `-b` in `cp`, `mv` and `ln`; it took the next operand for its CONTROL.
+- `--help=json` says for each option whether it takes a value: `none`, `optional` or `required`.
+
+### Performance
+
+CPU milliseconds (user and system), minimum of five runs in memory, on a busy 16-core box, `LC_ALL=C`. Every utility writes through one
+64 KiB buffer now, and most of the rest is no longer asking the kernel a question for every line or name.
+[`docs/benchmarks.md`](docs/benchmarks.md) has the full table.
+
+| Workload | 1.9.4 | 1.9.5 | GNU |
+|---|---:|---:|---:|
+| `cut -c2-9 F` | 1245 | 19 | 6.1 |
+| `uniq -c W` | 807 | 20 | 12 |
+| `nl -ba F` | 695 | 42 | 33 |
+| `cut -d' ' -f2,4 W` | 342 | 28 | 10 |
+| `grep fixture F` | 293 | 30 | 15 |
+| `grep -c -F -f P W` | 415 | 33 | 8.5 |
+| `wc -m B` | 57 | 5.7 | 1.0 |
+| `sort -h N` | 705 | 99 | 170 |
+| `sort -n N` | 356 | 73 | 92 |
+| `find T` | 53 | 7.4 | 8.3 |
+| `ls -R T` | 55 | 9.8 | 7.6 |
+| `ls -lR T` | 213 | 76 | 53 |
+| `sort W` | 103 | 52 | 30 |
+| `seq 1000000` | 66 | 22 | 17 |
+| `cp -R T T2` | 284 | 261 | 259 |
+
+Slower than 1.9.4: `sort -c` on lines of a byte or two (3,000,000 of them: 90 ms to 209), `mkdir -m 700` (212 ms to 344 over 20,000), `cp -Rf` onto files
+that are there (85 ms to 93 over 3,000), and `seq -w` and `-s` (6 to 13 ns a number).
+
+### Changed (internal)
+
+- **One of each**: line reader (`src/lib/lines.cyr`), output buffer, option iterator, message frame, size printer (`human.cyr`),
+  directory walk (`walk.cyr`, for `mv`'s removal too), backup, command starter. `src/lib/regex.cyr` reads a POSIX pattern and
+  writes niyama's; `litset.cyr` finds many fixed strings at once.
+- Architecture note [004](docs/architecture/004-output-is-held-back-until-it-has-to-go.md): standard output is one buffer, and what has to flush it.
+- Twenty-one functions that nothing called are gone.
+
+### Changed (tests)
+
+- **15,118 smoke cases in 53 scripts** on GNU 9.7 (10,124 in 45), and all of them on 9.12 and 9.4 too; 1,601 unit tests (1,065) and 114 of the
+  system call layer (72). No failures. The aarch64 build ran 35 of the scripts under qemu: what failed there was qemu's memory and the wrapper's
+  environment.
+- **Eight new smoke scripts**: `backup`, `cp-dest`, `cp-faults`, `faults` (any system call failing), `fds` (descriptors 0 to 2 closed),
+  `read-errors`, `shared` and `agnos`.
+- **`scripts/agnos-run.py` runs the agnos build on Linux**, answering the kernel's calls. CI compiled that target since 1.3 and never ran it.
+- **Eight new fuzzers against GNU** (`cp`, `cut`, `find`, `tr`, `uniq`, `wc`, dates' formats, and `difffuzz-options.py` for whole command lines).
+- **Tools that make a rare thing happen every time**: `fault-run.py`, `interfere.py`, `fusefs.py`, and `guard-build.py`, which puts an unmapped page after every buffer.
+- 275 mutants of 1.9.4 and 620 of 1.9.5 were run against the suites, and what survived for want of a case has one.
+- `bench-cpu.py` replaces `bench-throughput.sh`: CPU time against GNU and an earlier build.
+
+### Filed upstream
+
+- cyrius: [`env_block` on agnos, `renameat2`, `umask`](https://github.com/MacCracken/cyrius/blob/main/docs/development/issues/2026-12-24-kriya-env-block-is-empty-on-agnos-and-linux-has-no-renameat2.md).
+- agnos: [stat has no device number, and fails on FAT](https://github.com/MacCracken/agnos/blob/main/docs/development/issues/2026-12-24-kriya-stat-names-no-filesystem-and-fails-on-fat.md);
+  [every failure is −1](https://github.com/MacCracken/agnos/blob/main/docs/development/issues/2026-12-24-kriya-every-failure-is-minus-one.md);
+  [a directory open follows a link](https://github.com/MacCracken/agnos/blob/main/docs/development/issues/2026-12-24-kriya-a-directory-open-follows-a-link.md).
+- niyama: [nine groups, repeats above 1,000, `x\{0\}*`](https://github.com/MacCracken/niyama/blob/main/docs/development/issues/2026-12-24-niyama-bre-group-and-repeat-limits.md).
+
 ## [1.9.4] - 2026-12-24 — cyrius 6.7.24, and regular expressions that agree with GNU
 
 The toolchain pin moves from 6.7.18 to **6.7.24**, shipped out of plan: `date` output, the roadmap's old

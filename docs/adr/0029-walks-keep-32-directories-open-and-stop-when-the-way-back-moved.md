@@ -49,7 +49,8 @@ walk stops if that is not the directory it closed.**
 4. **Out of descriptors.** An open that fails with EMFILE or ENFILE asks every walk for a
    descriptor back, never its current level's, and retries. File opens use the same path. `cp -R`
    needs seven descriptors in all: the three standard streams, a source and a destination
-   directory, and a file of each.
+   directory, and a file of each. Since 1.9.5 so does the pipe of a command that `find` starts, and the
+   directory `-execdir … +` keeps: `find -exec` finishes a deep tree from `ulimit -n 6` on.
 5. **The stack.** The recursive walks (`find`, `du`, `cp -R`, `grep -r`) do not enter a
    directory once they have used the soft RLIMIT_STACK, less a quarter for the arguments and
    environment, less 256 KiB for the deepest call's own frames. Such a directory is reported,
@@ -59,8 +60,9 @@ walk stops if that is not the directory it closed.**
      recursion. A walker keeps each directory's state in its level's four slots (`wk_u`) and its
      paths in the walk's one buffer (`wk_path_push`). Depth is bounded by memory alone: 100,000
      levels in 21–53 MB for each walk, measured at 1.8.9.
-6. **agnos** has no open-relative-to-a-descriptor, so its walks open by path and nothing is
-   closed early there.
+6. **agnos** has no open-relative-to-a-descriptor, so its walks open by path. ⚠ Amended at 1.9.5:
+   a process has 32 descriptors there, and a walk keeps 12 directories open and closes early past
+   that. Before, it closed nothing, and `cp -R` ran out at 15 levels.
 
 ⛔ **The rule this puts on every walker:** a descriptor, or an entry's name, fetched before a
 descent is stale after it. The level may have been closed and reopened under a different

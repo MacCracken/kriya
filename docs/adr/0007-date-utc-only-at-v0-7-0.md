@@ -1,6 +1,6 @@
 # 0007 — date defaults to UTC at v0.7.0; local-time tzfile parsing is a named follow-up
 
-**Status**: Accepted; amended at 1.9.3 (date strings: `-d` reads in UTC, and a `TZ="…"` in the string is refused)
+**Status**: Accepted; amended at 1.9.3 (date strings: `-d` reads in UTC, and a `TZ="…"` in the string is refused) and at 1.9.5 (the new output forms are in UTC too)
 **Date**: 2026-05-18
 
 ## Context
@@ -68,6 +68,13 @@ tzdata. kriya reads no tzdata, so **that form is refused**, exit 2, with a messa
 rather than skipped, which would print a wrong time at exit 0. It is accepted when local time
 lands (roadmap 1.9.7). A zone *name* or offset GNU knows without tzdata (`EST`, `CET`,
 `+0530`, the military letters) is read, since its offset is fixed.
+
+## Amended at 1.9.5: output forms
+
+`date -r FILE`, `-I[FMT]`, `-R` and `--rfc-3339=FMT`, `date -f FILE`, and `ls --time-style=+FORMAT` with `TIME_STYLE`
+arrived, and all of them are in UTC. The forms that carry an offset write `+00:00` or `+0000`, `%z` is `+0000` and
+`%Z` is `UTC` ([ADR 0036](0036-one-formatter-is-gnus-strftime-in-utc.md)). So a stamp kriya writes with an offset names
+the right instant everywhere, and only its spelling differs from GNU's on a host in another zone.
 
 ## Note — 2026-12-24 (kriya 1.9.4): the trigger has fired
 

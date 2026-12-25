@@ -3,7 +3,8 @@
 #
 # Compares output cell-by-cell against GNU `uniq` for every shipped
 # flag combination, plus the comparison-key permutations (-f field
-# skip, -s char skip, -w width cap, -i case fold).
+# skip, -s char skip, -w width cap, -i case fold). `difffuzz-uniq.py`
+# draws combinations of all of it.
 
 set -e
 
@@ -230,6 +231,95 @@ for _o in -f -s -w; do
 done
 err=$("$BIN" uniq -f 1x d16_u 2>&1 >/dev/null || true)
 expect_eq "uniq -f 1x diagnostic" "kriya uniq: 1x: invalid number of fields to skip" "$err"
+
+# --- 1.9.5: lines of any length, and which lines are written ----------------
+#
+# ⛔ A LINE WAS CUT AT 65,535 BYTES, so two that differ after that were one. A reader's own block
+# size is 65,536, so the lengths go across it.
+u_same() {   # u_same <label> <input file> <uniq args...>
+    _l=$1; _in=$2; shift 2
+    _grc=0; LC_ALL=C uniq "$@" < "$_in" > u_g.out 2>/dev/null || _grc=$?
+    _krc=0; "$BIN" uniq "$@" < "$_in" > u_k.out 2>/dev/null || _krc=$?
+    if cmp -s u_g.out u_k.out && [ "$_grc" = "$_krc" ]; then PASS=$((PASS + 1))
+    else FAIL=$((FAIL + 1)); printf 'FAIL %s: GNU exit %s, kriya exit %s\n' "$_l" "$_grc" "$_krc" >&2; fi
+}
+for _n in 65535 65536 65537 70000 200000; do
+    _s=$(head -c "$_n" /dev/zero | tr '\0' q)
+    printf 'a\n%sx\n%sx\n%sy\n%s\nz\nz\n' "$_s" "$_s" "$_s" "$_s" > long.txt
+    u_same "uniq, a $_n-byte line"     long.txt
+    u_same "uniq -u, a $_n-byte line"  long.txt -u
+    u_same "uniq -D, a $_n-byte line"  long.txt -D
+    u_same "uniq -cz, a $_n-byte line" long.txt -cz
+done
+LC_ALL=C uniq long.txt u_g.out
+"$BIN" uniq long.txt u_k.out
+expect_eq "long lines to an OUTPUT" "same" "$(cmp -s u_g.out u_k.out && echo same || echo different)"
+
+# ⛔ `-D -u` LEAVES OUT THE LAST LINE of each group; it left out the first. Lines that are the same
+# byte for byte cannot tell the two apart, so these differ outside the key.
+printf 'x a\ny a\nz a\nz b\nz c\nw c\n' > du.txt
+printf 'A\na\nb\nC\nc\n'                > dui.txt
+for _m in "" =none =separate =prepend; do
+    u_same "-D -u, --all-repeated$_m"  du.txt  -f1 --all-repeated$_m -u
+    u_same "-u before --all$_m"        du.txt  -u -f1 --all-repeated$_m
+    u_same "-iu --all-repeated$_m"     dui.txt -iu --all-repeated$_m
+    u_same "--all-repeated$_m"         du.txt  -f1 --all-repeated$_m
+done
+u_same "-D -u"                         du.txt  -D -u -f1
+u_same "-D -u -d"                      du.txt  -D -u -d -f1
+
+# -D is --all-repeated without a METHOD, and the last one given decides.
+u_same "--all-repeated=separate -D"        grp.txt --all-repeated=separate -D
+u_same "-D --all-repeated=separate"        grp.txt -D --all-repeated=separate
+u_same "=separate then bare"               grp.txt --all-repeated=separate --all-repeated
+u_same "--group=both, then --group"        grp.txt --group=both --group
+u_same "--group, then --group=both"        grp.txt --group --group=both
+expect_exit "a bad METHOD before a good one" 2 "$BIN" uniq --group=bogus --group grp.txt
+# ⛔ So does the last count, but a bad one before it was taken without a word.
+for _a in "-f x -f1" "-s x -s1" "-w x -w 1" "--skip-fields=-1 -f 1" "-f 1 -f x"; do
+    # shellcheck disable=SC2086
+    expect_exit "uniq $_a" 2 "$BIN" uniq $_a fielded
+done
+for _a in "-f 9 -f1" "-s 9 -s 0" "-w 1 -w 9 -f 1"; do
+    # shellcheck disable=SC2086
+    u_same "uniq $_a" fielded $_a
+done
+
+# A newline separates fields, and under -z a line can hold one.
+printf 'a\nx\0b\nx\0c\ny\0' > fnl.txt
+u_same "-z -f1, fields parted by a newline" fnl.txt -z -f1
+
+# ⛔ NOTHING IS OPENED UNTIL THE OPTIONS ARE KNOWN TO BE GOOD: each of these left OUTPUT empty.
+for _bad in --group=bogus --group= --all-repeated=append "--group -c" "-c -D" "-f x" "-w ''"; do
+    printf 'precious\n' > keep.out
+    rc=0; eval "\"\$BIN\" uniq $_bad dups keep.out" >/dev/null 2>&1 || rc=$?
+    expect_eq "uniq $_bad leaves OUTPUT alone" "2 precious" "$rc $(cat keep.out)"
+done
+
+# ⛔ `-` AS OUTPUT IS STANDARD OUTPUT: it was a file named `-`.
+expect_eq "uniq IN -"            "$(uniq dups)" "$("$BIN" uniq dups -)"
+expect_eq "uniq - - < IN"        "$(uniq dups)" "$("$BIN" uniq - - < dups)"
+expect_eq "no file named -"      "no" "$([ -e ./- ] && echo yes || echo no)"
+"$BIN" uniq dups ./-
+expect_eq "./- is a file"        "$(uniq dups)" "$(cat ./-)"
+rm -f ./-
+
+# ⛔ A FAILED WRITE ENDS THE RUN, whatever is left to read, and names the OUTPUT it was for.
+if [ -w /dev/full ]; then
+    # Groups of two and of one, so that every form has something to write.
+    for _o in "" -c -d -u -D --group; do
+        rc=0; err=$(timeout 10 sh -c 'yes "$0" | "$@" >/dev/full' "$(printf 'a\na\nb')" "$BIN" uniq $_o 2>&1) || rc=$?
+        expect_eq "uniq $_o to a full disk" "1 kriya uniq: write error: no space left on device" "$rc $err"
+    done
+    rc=0; err=$(seq 200000 | timeout 10 "$BIN" uniq - /dev/full 2>&1) || rc=$?
+    expect_eq "uniq to a full OUTPUT" "1 kriya uniq: /dev/full: no space left on device" "$rc $err"
+fi
+
+# A read error names what was read.
+rc=0; err=$("$BIN" uniq "$WORK" 2>&1) || rc=$?
+expect_eq "uniq DIR" "1 kriya uniq: $WORK: is a directory" "$rc $err"
+rc=0; err=$("$BIN" uniq < "$WORK" 2>&1) || rc=$?
+expect_eq "uniq < DIR" "1 kriya uniq: '(stdin)': is a directory" "$rc $err"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

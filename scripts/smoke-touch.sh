@@ -30,6 +30,10 @@ expect_eq() {
     fi
 }
 
+# The exit status of a command. ⛔ NOT `$(cmd; echo $?)`: under `set -e` that ends at a failing `cmd`,
+# before the echo, so both sides of a comparison were empty and equal whatever the statuses were.
+rc_of() { _r=0; "$@" >/dev/null 2>&1 || _r=$?; echo "$_r"; }
+
 expect_exit() {
     name=$1
     expected=$2
@@ -111,8 +115,8 @@ if [ "$NM" -gt "$OM" ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "
 # ⚠ The differential below is the part that keeps it fixed: asserting a bare 0
 # would have been just as assertable as the bare 1 that was wrong for years.
 expect_exit "touch -c missing exits 0"   0 "$BIN" touch -c gone
-expect_eq "...as GNU does"               "$(touch -c gone2 2>/dev/null; echo $?)" \
-                                         "$("$BIN" touch -c gone3 2>/dev/null; echo $?)"
+expect_eq "...as GNU does"               "$(rc_of touch -c gone2)" \
+                                         "$(rc_of "$BIN" touch -c gone3)"
 expect_eq "...and says nothing"          "" "$("$BIN" touch -c gone4 2>&1)"
 expect_eq "...and creates nothing"       "no" "$([ -e gone ] && echo yes || echo no)"
 # ⚠ ONLY THE ABSENCE IS EXCUSED — the condition POSIX forgives is the missing
@@ -121,13 +125,15 @@ expect_eq "...and creates nothing"       "no" "$([ -e gone ] && echo yes || echo
 # excused exactly as it should be: it asserted the opposite of what it meant and
 # failed. An UNSEARCHABLE directory gives EACCES on a file that does exist,
 # which is the distinction under test.
-mkdir -p nox && echo x > nox/f && chmod 000 nox
-expect_exit "touch -c does NOT excuse EACCES"  1 "$BIN" touch -c -t 202001010000 nox/f
-expect_eq "...as GNU does"                     "$(touch -c -t 202001010000 nox/f 2>/dev/null; echo $?)" \
-                                               "$("$BIN" touch -c -t 202001010000 nox/f 2>/dev/null; echo $?)"
-expect_eq "...and says so"                     "1" \
-                                               "$("$BIN" touch -c -t 202001010000 nox/f 2>&1 | grep -c 'permission denied')"
-chmod 700 nox
+if [ "$(id -u)" != 0 ]; then                    # root is refused nothing
+    mkdir -p nox && echo x > nox/f && chmod 000 nox
+    expect_exit "touch -c does NOT excuse EACCES"  1 "$BIN" touch -c -t 202001010000 nox/f
+    expect_eq "...as GNU does"                     "$(rc_of touch -c -t 202001010000 nox/f)" \
+                                                   "$(rc_of "$BIN" touch -c -t 202001010000 nox/f)"
+    expect_eq "...and says so"                     "1" \
+                                                   "$("$BIN" touch -c -t 202001010000 nox/f 2>&1 | grep -c 'permission denied')"
+    chmod 700 nox
+fi
 expect_absent "gone not created"    gone
 
 # Existing file: -c works normally, bumps times.
@@ -183,7 +189,7 @@ else
 fi
 
 # Malformed stamps are refused, not silently coerced.
-for bad in "" abc 20260101120 202613011200 202601321200 202601012500 202601011260 202601011200.6a; do
+for bad in 202001010000.A0 202001010000.0A 202001010000./0 "" abc 20260101120 202613011200 202601321200 202601012500 202601011260 202601011200.6a; do
     expect_exit "-t rejects [$bad]" 2 "$BIN" touch -t "$bad" tbad
 done
 
@@ -234,8 +240,8 @@ expect_eq "...and leaves the target alone"  "$BEFORE" "$(stat -c %Y real)"
 # silent only when `-c` is also given — measured on both.
 expect_exit "touch -h on a missing path fails" 1 "$BIN" touch -h -t 202001010000 brandnew
 expect_eq "...and creates nothing"           "no" "$([ -e brandnew ] && echo yes || echo no)"
-expect_eq "...matching GNU's exit"           "$(touch -h -t 202001010000 gnew 2>/dev/null; echo $?)" \
-                                             "$("$BIN" touch -h -t 202001010000 knew 2>/dev/null; echo $?)"
+expect_eq "...matching GNU's exit"           "$(rc_of touch -h -t 202001010000 gnew)" \
+                                             "$(rc_of "$BIN" touch -h -t 202001010000 knew)"
 expect_exit "touch -h -c on a missing path"  0 "$BIN" touch -h -c brandnew2
 expect_eq "...and still creates nothing"     "no" "$([ -e brandnew2 ] && echo yes || echo no)"
 cd ..
@@ -280,7 +286,7 @@ expect_eq "...matching GNU"                      "$(stat -c %Y gflink)" "$(stat 
 ln -s nowhere dangref
 ln -s f flink4
 expect_exit "touch -h -r with a DANGLING reference" 0 "$BIN" touch -h -r dangref flink4
-expect_eq "...matching GNU's exit"               "$(ln -s f flink5; touch -h -r dangref flink5 2>/dev/null; echo $?)" "0"
+expect_eq "...matching GNU's exit"               "$(ln -s f flink5; rc_of touch -h -r dangref flink5)" "0"
 cd ..
 
 # ⛔ `-r` COPIES BOTH TIMES, and it copied the mtime into both. A single stamp
@@ -349,6 +355,75 @@ _y=$(TZ=UTC stat -c %Y dt_now 2>/dev/null) || _y=0
 _n=$(date +%s)
 _d=$((_n - _y))
 if [ "$_d" -ge 0 ] && [ "$_d" -le 2 ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL touch -d now: $_y vs $_n" >&2; fi
+
+# --- 1.9.5: what is there is stamped, and not opened ----------------------------
+# `<exit status> <all it wrote>` of one command.
+said() { _rc=0; _said=$("$@" 2>&1) || _rc=$?; printf "%s %s\n" "$_rc" "$_said"; }
+
+# ⛔ EVERY OPERAND WAS OPENED FOR WRITING FIRST, which fails for a directory, a read-only file and a
+# program that is running, and waits for ever for a reader on a FIFO.
+mkdir adir; mkfifo pipe; echo x > ronly; chmod 444 ronly
+for f in adir pipe ronly; do
+    expect_eq "touch $f" "0 " "$(said timeout 10 "$BIN" touch -t 200001010000 "$f")"
+    expect_eq "...stamps it" "946684800 946684800" "$(stat -c '%X %Y' "$f")"
+    expect_eq "...and again, with the time now" "0 " "$(said timeout 10 "$BIN" touch "$f")"
+    expect_eq "...which it gets" "yes" "$([ "$(stat -c %Y "$f")" -gt 946684800 ] && echo yes || echo no)"
+done
+cp "$BIN" kriya
+if ./kriya touch -c kriya 2>/dev/null; then
+    ./kriya sleep 20 & sleeper=$!
+    expect_eq "touch of a running program" "0 " "$(said "$BIN" touch kriya)"
+    kill "$sleeper"
+fi
+echo keep > full; "$BIN" touch full
+expect_eq "nothing is truncated" "keep" "$(cat full)"
+ln -s made_by_touch dl
+expect_exit "touch through a dangling link" 0 "$BIN" touch dl
+expect_present "...makes what it names" made_by_touch
+expect_eq "a missing name/ is not made" "1 kriya touch: absent/: no such file or directory" "$(said "$BIN" touch absent/)"
+if [ "$(id -u)" != 0 ]; then
+    mkdir shut; chmod 555 shut
+    expect_eq "a directory it may not write to is what it says" "1 kriya touch: shut/x: permission denied" \
+        "$(said "$BIN" touch shut/x)"
+fi
+
+# --- 1.9.5: `-` is standard output, as in GNU --------------------------------------
+"$BIN" touch -t 200001010000 - > onstdout || true
+expect_eq "touch - stamps standard output" "946684800" "$(stat -c %Y onstdout)"
+expect_absent "...and makes no file of that name" ./-
+expect_exit "...closed, it is an error"     1 sh -c "'$BIN' touch - >&-"
+expect_exit "...and not with -c"            0 sh -c "'$BIN' touch -c - >&-"
+expect_exit "touch ./- is a file"           0 "$BIN" touch ./-
+expect_present "...named -"                 ./-
+expect_exit "touch ''"                      1 "$BIN" touch ''
+expect_exit "touch -c '' is a missing file" 0 "$BIN" touch -c ''
+
+# --- 1.9.5: a -t date that does not exist ---------------------------------------------
+# ⛔ THE 30TH OF FEBRUARY WAS THE 2ND OF MARCH, exit 0.
+for t in 202302300000 202302290000 210002290000 202404310000 202400100000 202401000000; do
+    expect_exit "touch -t $t is refused"    2 "$BIN" touch -t "$t" nodate
+done
+expect_exit "...before a good one too"      2 "$BIN" touch -t 202302300000 -t 202301010000 nodate
+expect_absent "...and makes nothing"        nodate
+"$BIN" touch -t 202402291200 leap; "$BIN" touch -t 200002291200 leap2
+expect_eq "the 29th of February, in leap years" "1709208000 951825600" "$(stat -c %Y leap leap2 | tr '\n' ' ' | sed 's/ $//')"
+
+# --- 1.9.5: GNU's -f and --time ---------------------------------------------------------
+expect_exit "touch -f"                      0 "$BIN" touch -f adir
+for w in atime access use; do
+    "$BIN" touch -t 200001010000 tw; "$BIN" touch -t 201001010000 --time=$w tw || true
+    expect_eq "--time=$w is the access time" "1262304000 946684800" "$(stat -c '%X %Y' tw)"
+done
+for w in mtime modify; do
+    "$BIN" touch -t 200001010000 tw; "$BIN" touch -t 201001010000 --time=$w tw || true
+    expect_eq "--time=$w is the modification time" "946684800 1262304000" "$(stat -c '%X %Y' tw)"
+done
+expect_exit "--time=bogus"                  2 "$BIN" touch --time=bogus tw
+expect_exit "a prefix is no word (ADR 0002)" 2 "$BIN" touch --time=acc tw
+expect_exit "-t has no empty long name"     2 "$BIN" touch --=200001010000 tw
+
+expect_exit "the first operand fails, the last does not" 1 "$BIN" touch absent/x lastone
+expect_present "...and the last is made"    lastone
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

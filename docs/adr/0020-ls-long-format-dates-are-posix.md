@@ -53,12 +53,12 @@ The other renderings are flags, as GNU's are:
 - An unknown style under `-l` is a usage error, exit 2. Without `-l` the style is not read at all,
   as GNU's is not.
 
-**Not in scope, and refused rather than approximated**: `--time-style=+FORMAT` and the
-`TIME_STYLE` variable. Both need a strftime renderer, which `date` already half-has; they belong
-with `date`'s own specifier work at roadmap 1.8.4. `+FORMAT` exits 2 with a message naming that
-slot, and `TIME_STYLE` is not read. ⚠ When it lands, `TIME_STYLE` passes
+**Added at 1.9.5**: `--time-style=+FORMAT` and the `TIME_STYLE` variable, both refused until `date`
+had GNU's whole format language ([ADR 0036](0036-one-formatter-is-gnus-strftime-in-utc.md)).
+`+FORMAT` takes every directive `date` does, or two formats on two lines, for older and recent
+files. `TIME_STYLE` passes
 [ADR 0017](0017-environment-variables-configure-features-the-caller-turned-on.md)'s test: it changes
-nothing without `-l`.
+nothing without `-l`, and an option overrides it.
 
 ## Consequences
 

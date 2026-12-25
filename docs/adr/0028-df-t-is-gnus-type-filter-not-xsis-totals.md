@@ -42,8 +42,8 @@ it would pass `-t` with no TYPE, which kriya refuses as a usage error rather tha
   scripts, package hooks) need not special-case kriya.
 - **Negative**: kriya does not offer XSI's `-t`. A strictly XSI-conforming `df` script gets a usage
   error, not totals.
-- **Neutral**: if XSI totals are ever wanted, the GNU-compatible spelling is `--total`, which is a
-  separate, listed deferral.
+- **Neutral**: if XSI totals are ever wanted, the GNU-compatible spelling is `--total`, which
+  the roadmap lists with GNU's other `df` options.
 
 ## Alternatives considered
 

@@ -7,9 +7,10 @@
 # examples — is declared per utility next to the flags.
 #
 # ⚠ `-h` IS NOT HELP and must never become it: ADR 0002 reassigns `-h` per
-# utility (`du -h`, `ls -h`, `sort -h` all mean human-readable). That is pinned
+# utility (`du -h`, `df -h`, `ls -h` and `sort -h` mean human-readable sizes, and
+# `grep -h`, `nl -h` and `touch -h` something else again). That is pinned
 # below, because "add -h as an alias" is the obvious-looking change that would
-# silently break three utilities.
+# silently break seven utilities.
 
 set -e
 
@@ -45,7 +46,9 @@ ALL="true false echo pwd yes sleep mkdir rmdir touch ln cp rm mv basename dirnam
 for u in $ALL; do
     rc=0
     out=$("$BIN" "$u" --help 2>&1) || rc=$?
-    expect_eq "$u --help exits 0" "0" "$rc"
+    want=0
+    [ "$u" = false ] && want=1                             # as GNU's: false fails, always (1.9.5)
+    expect_eq "$u --help exits $want" "$want" "$rc"
     expect_eq "$u --help starts at NAME" "NAME" "$(printf '%s\n' "$out" | head -1)"
     # NAME must carry the utility's own name, not a stale copy from elsewhere.
     case "$(printf '%s\n' "$out" | sed -n 2p)" in
@@ -79,6 +82,9 @@ case "$help_ls" in
     *) FAIL=$((FAIL + 1)); printf "FAIL ls: value option not marked\n" >&2 ;;
 esac
 
+# ...directly after the letter when that is all the option has (1.9.5: `-t   VALUE`).
+expect_eq "touch -t VALUE, with one blank" "1" "$("$BIN" touch --help | grep -c '^  -t VALUE  ')"
+
 # --- -h keeps its per-utility meaning (ADR 0002) -----------------------
 printf 'x\n' > small.txt
 # ⚠ `rc=0; cmd || rc=$?` rather than `$(cmd; echo $?)`: under `set -e` the
@@ -94,6 +100,32 @@ case "$("$BIN" du -h . 2>&1 | head -1)" in
     NAME*) FAIL=$((FAIL + 1)); printf "FAIL du -h printed help\n" >&2 ;;
     *) PASS=$((PASS + 1)) ;;
 esac
+
+# ⭐ An option whose value is optional shows it (1.9.5): `--check` looked like one that takes none.
+for o in "sort --check" "tail --follow" "cp --preserve" "uniq --group" "date --iso-8601"; do
+    expect_eq "$o[=VALUE] is marked" "1" "$("$BIN" "${o% *}" --help | grep -cF -- "${o#* }[=VALUE] ")"
+done
+
+# --- one page, a few writes ---------------------------------------------
+# ⛔ `ls --help` was 1,110 write(2) calls and `kriya --list` 1,749 (1.9.5): a call for each fragment.
+# A pipe in packet mode hands back one write at a time.
+if command -v python3 >/dev/null; then
+    out=$(BIN="$BIN" python3 - 2>&1 <<'PY'
+import os, subprocess
+for a in (["ls", "--help"], ["ls", "--help=json"], ["--list"], ["--help"], ["ls", "--version"]):
+    r, w = os.pipe2(os.O_DIRECT)
+    p = subprocess.Popen([os.environ["BIN"]] + a, stdout=w); os.close(w)
+    n = size = 0
+    while True:
+        b = os.read(r, 65536)
+        if not b: break
+        n += 1; size += len(b)
+    p.wait(); os.close(r)
+    if n > size // 4096 + 2: print("%s: %d writes for %d bytes" % (" ".join(a), n, size))
+PY
+)
+    expect_eq "the pages go out in blocks" "" "$out"
+fi
 
 # --- no ANSI when stdout is not a tty ----------------------------------
 # ⚠ Styling a redirected stream puts escapes into whatever consumes it — the
@@ -115,9 +147,29 @@ expect_eq "find -exec ... --help passes through" "--help ./target" \
     "$("$BIN" find . -name target -exec echo --help {} ';' 2>&1)"
 expect_eq "find --help is find's"       "NAME" "$("$BIN" find --help 2>&1 | head -1)"
 
+# ⭐ Anywhere an option may stand, not only first (1.9.5): `du -s --help` was an unknown option.
+# ⚠ `env A=1` and `seq 1` are kriya's own: options stand among the operands of both (ADR 0002), where
+# GNU's end at the first one, and `--help` is then a command to run and a bad number.
+for c in "du -s" "du -d 1" "df -h" "date -u" "date +%F" "env -i" "env -u X" "env A=1" "seq -w" "seq -s x" "seq 1" \
+         "ls -l" "sort -n"; do
+    # shellcheck disable=SC2086
+    expect_eq "$c --help is the page" "NAME" "$("$BIN" $c --help 2>&1 | head -1)"
+    # shellcheck disable=SC2086
+    expect_eq "$c --version" "${c%% *} (kriya) $(cat "$ROOT/VERSION")" "$("$BIN" $c --version 2>&1)"
+done
+# ⚠ As an option's value, after `--`, or in another command's arguments, it is that word.
+expect_eq "env CMD --help goes to CMD" "--help" "$("$BIN" env -i A=1 "$BIN" printf '%s\n' --help 2>&1)"
+expect_eq "seq -s --help is a separator" "1--help2" "$("$BIN" seq -s --help 2 2>&1)"
+rc=0; "$BIN" date -d --help >/dev/null 2>&1 || rc=$?
+expect_eq "date -d --help is a date, and not a good one" "2" "$rc"
+rc=0; "$BIN" date -- --help >/dev/null 2>&1 || rc=$?
+expect_eq "date -- --help is an operand" "2" "$rc"
+rc=0; "$BIN" env -- --help >/dev/null 2>&1 || rc=$?
+expect_eq "env -- --help is a command to run" "127" "$rc"
+
 # --- `--` still terminates option recognition --------------------------
 expect_eq "-- guards a literal --help operand" "0" \
-    "$(touch -- '--help' 2>/dev/null && "$BIN" ls -- --help >/dev/null 2>&1; echo $?)"
+    "$(touch -- '--help' 2>/dev/null && "$BIN" ls -- --help >/dev/null 2>&1 && echo 0 || echo $?)"
 
 # --- the two forms are distinct and both answer ------------------------
 # `--help=json` shipped in 1.3.1; it is covered in full by
@@ -147,7 +199,7 @@ esac
 # `--version` the command to run. Both are pinned below.
 VER=$(cat "$ROOT/VERSION")
 for u in $ALL; do
-    out=$(timeout 5 "$BIN" "$u" --version </dev/null 2>&1)
+    out=$(timeout 5 "$BIN" "$u" --version </dev/null 2>&1) || [ "$u" = false ]
     expect_eq "$u --version" "$u (kriya) $VER" "$out"
 done
 
@@ -187,6 +239,17 @@ for u in echo printf true false; do
         k=0; "$BIN" $u "$a" foo > k.out 2>/dev/null || k=$?
         expect_eq "$u $a foo" "$g|$(cat g.out)" "$k|$(cat k.out)"
     done
+done
+# ⚠ Alone they are answered, and under `false` exit 1 all the same, as GNU's do (1.9.5). The JSON is
+# kriya's own, for a caller that asks every utility, and exits 0 for all of them.
+for u in true false; do
+    for a in --help --version; do
+        g=0; /usr/bin/$u "$a" > /dev/null 2>&1 || g=$?
+        k=0; "$BIN" $u "$a" > /dev/null 2>&1 || k=$?
+        expect_eq "$u $a exits as GNU's" "$g" "$k"
+    done
+    k=0; "$BIN" $u --help=json > /dev/null 2>&1 || k=$?
+    expect_eq "$u --help=json exits 0" "0" "$k"
 done
 
 # --- summary ---

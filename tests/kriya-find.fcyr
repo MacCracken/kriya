@@ -1,10 +1,14 @@
 # kriya-find — fuzz harness for find's predicate-AST parser.
 #
-# Drives `build/kriya find` with random argv tokens drawn from
-# find's lexicon (predicates, operators, glob bytes). Each fork
-# executes a finite computation: even pathological argv must
-# terminate with a sane exit code (0, 1, or 2). The harness fails
-# if any child crashes (exit > 128, SIGSEGV class) or hangs.
+# Drives `build/kriya find` with random argv: three times in four an
+# expression, built from primaries with an argument each takes and
+# operators where one can stand, and else tokens of find's lexicon in
+# any order. Each fork executes a finite computation: even pathological
+# argv must terminate with a sane exit code (0, 1, or 2). The harness
+# fails if any child crashes (exit > 128, SIGSEGV class) or hangs, and
+# if fewer than half of the command lines get past the parser: with
+# tokens alone 161 of the 200 were usage errors, and the evaluator was
+# hardly run. `scripts/difffuzz-find.py` compares the answers with GNU's.
 #
 # Deterministic xorshift seeded with a fixed constant — replayable.
 
@@ -34,8 +38,8 @@ fn _ff_rng_range(state_ptr, lo, hi): i64 {
 # should reject cleanly). Each entry is a cstr* slot.
 fn _ff_lexicon(): i64 {
     var v = vec_new();
-    vec_push(v, "/tmp");
-    vec_push(v, ".");
+    vec_push(v, "tests");
+    vec_push(v, "docs/adr");
     vec_push(v, "-name");
     vec_push(v, "*.txt");
     vec_push(v, "-type");
@@ -91,6 +95,73 @@ fn _ff_lexicon(): i64 {
     return v;
 }
 
+# Primaries with their arguments, a blank between the words.
+fn _ff_primaries(): i64 {
+    var v = vec_new();
+    vec_push(v, "-name *.cyr");
+    vec_push(v, "-name [!a-k]*");
+    vec_push(v, "-type f");
+    vec_push(v, "-type d");
+    vec_push(v, "-size +1k");
+    vec_push(v, "-size -100c");
+    vec_push(v, "-size 3w");
+    vec_push(v, "-mtime -1.5");
+    vec_push(v, "-mmin +60");
+    vec_push(v, "-empty");
+    vec_push(v, "-newer VERSION");
+    vec_push(v, "-maxdepth 2");
+    vec_push(v, "-mindepth 1");
+    vec_push(v, "-print");
+    vec_push(v, "-print0");
+    vec_push(v, "-prune");
+    vec_push(v, "-depth");
+    vec_push(v, "-perm -644");
+    vec_push(v, "-perm /u+w,g=u");
+    vec_push(v, "-uid +0");
+    vec_push(v, "-user root");
+    vec_push(v, "-nogroup");
+    vec_push(v, "-regex .*[0-9]\\{3\\}.*");
+    vec_push(v, "-regextype posix-extended -iregex .*(FUZZ|TEST)?");
+    vec_push(v, "-exec echo {} {} ;");
+    vec_push(v, "-exec echo {} +");
+    vec_push(v, "-execdir echo x{}x ;");
+    vec_push(v, "-execdir echo {} +");
+    return v;
+}
+
+# Push the words of `s` on `args`.
+fn _ff_push_words(args, s): i64 {
+    var copy = alloc(strlen(s) + 1);
+    memcpy(copy, s, strlen(s) + 1);
+    var at = copy;
+    while (load8(at) != 0) {
+        vec_push(args, at);
+        while (load8(at) != 0 && load8(at) != 32) { at = at + 1; }
+        if (load8(at) == 32) { store8(at, 0); at = at + 1; }
+    }
+    return 0;
+}
+
+# An expression of `n` primaries.
+fn _ff_expression(state_ptr, args, prims, n): i64 {
+    var open: i64 = 0;
+    while (n > 0) {
+        var k = _ff_rng_range(state_ptr, 0, 6);
+        if (k == 0) { vec_push(args, "!"); }
+        if (k == 1) { vec_push(args, "("); open = open + 1; }
+        _ff_push_words(args, vec_get(prims, _ff_rng_range(state_ptr, 0, vec_len(prims))));
+        n = n - 1;
+        if (open > 0 && k == 2) { vec_push(args, ")"); open = open - 1; }
+        if (n > 0) {
+            if (k == 3) { vec_push(args, "-o"); }
+            if (k == 4) { vec_push(args, "-a"); }
+            if (k == 5) { vec_push(args, ","); }
+        }
+    }
+    while (open > 0) { vec_push(args, ")"); open = open - 1; }
+    return 0;
+}
+
 # Fork + execve build/kriya with the given argv vec, wait, return
 # exit status. Discards stdout/stderr to /dev/null.
 fn _ff_run(args): i64 {
@@ -118,7 +189,7 @@ fn _ff_run(args): i64 {
         sys_execve(cmd, argv, envp);
         sys_exit(127);
     }
-    var stbuf[1];
+    var stbuf[4];
     sys_waitpid(pid, &stbuf, 0);
     var st = load32(&stbuf);
     if (WIFEXITED(st) == 1) { return WEXITSTATUS(st); }
@@ -131,9 +202,11 @@ fn main() {
     var seed[8];
     store64(&seed, _FF_SEED);
 
-    test_group("fuzz: find with random argv from lexicon");
+    test_group("fuzz: find with random expressions and tokens");
     var lex = _ff_lexicon();
     var lex_n = vec_len(lex);
+    var prims = _ff_primaries();
+    var ran: i64 = 0;
 
     var i: i64 = 0;
     while (i < _FF_NITER) {
@@ -142,6 +215,11 @@ fn main() {
         vec_push(args, "find");
         var argc = _ff_rng_range(&seed, 1, 8);
         var j: i64 = 0;
+        if (_ff_rng_range(&seed, 0, 4) > 0) {
+            vec_push(args, "tests");
+            _ff_expression(&seed, args, prims, argc);
+            j = argc;
+        }
         while (j < argc) {
             var idx = _ff_rng_range(&seed, 0, lex_n);
             vec_push(args, vec_get(lex, idx));
@@ -152,6 +230,7 @@ fn main() {
         # Unacceptable: any code from a signal kill (we encode as -2)
         # or > 128 (signal+128 convention).
         assert_neq(rc, 0 - 2, "find did not exit cleanly under fuzz");
+        if (rc != 2) { ran = ran + 1; }
         if (rc >= 0) {
             if (rc > 128) {
                 assert_lt(rc, 129, "find did not crash (no SIG-derived exit)");
@@ -159,7 +238,7 @@ fn main() {
         }
         i = i + 1;
     }
-    assert_eq(1, 1, "find survived 200 random argv inputs");
+    assert_gt(ran, _FF_NITER / 2, "more than half of the command lines ran");
 
     return assert_summary();
 }

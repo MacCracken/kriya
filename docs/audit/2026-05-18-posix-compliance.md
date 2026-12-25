@@ -227,6 +227,7 @@ A utility marked *Conforms* matches POSIX for every shipped flag. *Conforms with
 - **POSIX-required**: `-b`, `-c`, `-d`, `-f`, `-n`, `-s`.
 - **kriya**: `-b`, `-c`, `-f`, `-d`, `-s`, `--complement`, `--output-delimiter`, `-z` (GNU). Multibyte `-c` deferred (needs UTF-8 decoder).
 - **Verdict**: Conforms with extensions.
+  ⚠ Corrected 2026-12-24: it did not. `-n` is in the line above and was missing until 1.9.5 (ADR 0037).
 
 ### tr
 
@@ -293,6 +294,8 @@ A utility marked *Conforms* matches POSIX for every shipped flag. *Conforms with
 
 - **POSIX status**: Required.
 - **POSIX-required**: `-name`, `-type`, `-size`, `-mtime`, `-newer`, `-perm`, `-user`, `-group`, `-print`, `-exec`, `-prune`, `-depth`, plus operators `!`, `-a`, `-o`, `()`.
+  ⚠ Corrected 2026-12-24: also `-path`, `-xdev`, `-links`, `-atime`, `-ctime`, `-nouser`, `-nogroup` and
+  `-ok`, which this list left out, so what kriya lacks of them was never recorded.
 - **kriya**: `-name`, `-type`, `-size`, `-mtime`, `-mmin` (GNU), `-empty` (GNU), `-newer`, `-maxdepth` (GNU), `-mindepth` (GNU), `-print`, `-print0` (GNU), `-exec ... \;`. Full boolean grammar. `-P` default + `-L` follow per ADR 0003.
 - **Deviations**:
   - **Missing**: `-perm`, `-user`, `-group`, `-prune`, `-depth`, `-exec ... +`, `-regex` — deferred together (CHANGELOG).
@@ -366,7 +369,7 @@ POSIX defines per-utility exit codes. The kriya convention captured in `src/lib/
 - `EXIT_USAGE` = 2 — usage error (bad option, missing arg, invalid value).
 
 Plus utility-specific codes that POSIX names:
-- `grep`: 0 (any match), 1 (no match), 2 (error). Shipped. `-s` suppresses to 1 — shipped.
+- `grep`: 0 (any match), 1 (no match), 2 (error). Shipped. (`-s` suppressed it to 1 then, which was a defect, fixed at 1.8.6.)
 - `xargs`: 0 / 123 (any child non-zero) / 124 (child exit 255) / 125 (xargs killed) / 126 (child cannot execute) / 127 (child not found). Shipped (except 124's "child 255" path verified at smoke level).
 - `env`: child's exit on success, 126 (cannot execute), 127 (not found). Shipped.
 

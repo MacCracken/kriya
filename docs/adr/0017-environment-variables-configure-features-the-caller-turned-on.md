@@ -72,7 +72,8 @@ $ ls -C | cat              columns          <- -C is what forces them
 
 `$COLUMNS` is now read only when stdout is a terminal. ⚠ `-w` still forces columns, which GNU does
 not, because kriya has no `-C` and removing `-w`'s behaviour without adding one would delete the
-capability. Both are named at roadmap 1.6.8 and the divergence is asserted rather than incidental.
+capability. Both changed later: `-C` exists, and `-w` is only a width
+([ADR 0019](0019-the-line-width-is-a-number-not-a-format.md)).
 
 ### What the rule does NOT license
 
@@ -99,7 +100,7 @@ capability. Both are named at roadmap 1.6.8 and the divergence is asserted rathe
   ⚠ The smoke suites for the affected utilities carry the inertness assertion instead, which is where
   it would go red.
 - **Neutral** — `PATH` sits outside the rule. It is not a behaviour switch; POSIX requires it to
-  locate an executable at all, and `fs_resolve_in_path` already documents its own handling.
+  locate an executable at all, and `which` and `k_execvp` document their own handling.
 
 ## Alternatives considered
 

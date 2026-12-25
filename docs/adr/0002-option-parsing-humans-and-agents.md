@@ -27,9 +27,20 @@ POSIX gives a floor: short flags, `--` terminator, exit 2 on usage error. GNU ad
    accepts any unambiguous prefix (`uniq --group=sep`, `--group=b`), and kriya does not — a prefix
    that is unambiguous today becomes ambiguous the day a method is added, which is the same
    silent-drift argument that rules out prefix names. ⛔ An **empty** value (`--group=`) is an error
-   rather than the default, as it is in GNU: the caller wrote `=` and meant something. Long names are spelled in full or the parse fails with exit 2. (GNU getopt-long permits abbreviation; we reject it: silent drift across releases.)
+   rather than the default, as it is in GNU: the caller wrote `=` and meant something.
+   ⚠ `sort --sort=`, `sort --check=` and `tail --follow=` broke this rule from 1.9.1 to 1.9.4, taking
+   prefixes as GNU does; since 1.9.5 one matcher, `kriya_argmatch`, serves them and compares whole words.
+   A short form worth having is a word of its own, listed as such: `date -Is`, `-Im`, `-Ih`.
+   Long names are spelled in full or the parse fails with exit 2. (GNU getopt-long permits abbreviation; we reject it: silent drift across releases.)
 2. **No libc-style `getopt` reordering.** `kriya cp src -r dst` is parsed left-to-right with `-r` as a flag and `src`/`dst` as positionals — flags can interleave with positionals — but the relative order of positionals is preserved as written. No silent re-shuffle.
 3. **No optional flag values.** `--color` with no value is a boolean; `--color=auto` carries a value. A flag is either a boolean or it requires a value — never both. (Ambiguity here is the single biggest source of agent miscalls.)
+   ⚠ Amended at 1.9.5, for what had shipped since: **a GNU option whose value is optional may have
+   one, attached only.** `cp --preserve`, `ls --color`, `uniq --group` and `--all-repeated`, `sort
+   --check`, `tail --follow`, `--backup` and `date --iso-8601` take `=VALUE` or none, and `date` has
+   `-I` and `-IFMT`. Nothing takes the next argument for an optional value, so no command line reads
+   two ways. `xargs --replace`, `--max-lines` and `--eof` and `tee --output-error` are optional-value options in
+   GNU and require theirs here ([ADR 0016](0016-tee-signal-dispositions.md),
+   [ADR 0026](0026-batched-exec-counts-a-command-line-as-gnu-does.md)).
 4. **No interactive prompts when stdin is not a tty.** Destructive `-i` (interactive) on a pipe is a usage error, not a hang. Detected via `isatty(STDIN_FILENO)` before any prompt.
 5. **No prompts in `--dry-run` mode under any circumstance.** Dry-run prints what would happen, exits 0, touches nothing.
 6. **No silent option deprecation.** A flag that's been retired must either still parse (with a one-line stderr deprecation note) or fail loudly. Never silently mean something else.
@@ -47,13 +58,13 @@ POSIX gives a floor: short flags, `--` terminator, exit 2 on usage error. GNU ad
 | Long with value (separate) | `--count 10` | |
 | Long with value (attached) | `--count=10` | **Canonical agent form.** |
 | Positional terminator | `--` | Everything after is positional, even `-x`. |
-| Negative-number positional | `cmd -- -5` | Use the terminator. Raw `-5` is rejected as an unknown short flag. ⚠ Two exemptions, each owning its reason: `seq`'s grammar takes a negative operand, and `printf` has no options at all ([ADR 0025](0025-printf-takes-every-argument-as-data.md)). |
+| Negative-number positional | `cmd -- -5` | Use the terminator. Raw `-5` is rejected as an unknown short flag. ⚠ Two exemptions, each owning its reason: `seq` takes `-5` and `-.5` anywhere, and `-inf` and `-nan` after its first operand (through the shared parser since 1.9.5), and `printf` has no options at all ([ADR 0025](0025-printf-takes-every-argument-as-data.md)). |
 
 ### Help and capability discovery
 
 Every utility supports two help forms with the same content, different shape:
 
-- **`--help`** — human form. ⚠ **Not `-h`**: see the `-h` note under *Consequences → Neutral*. `-h` is reassigned per utility (`du -h`, `ls -h`, `sort -h` all mean human-readable) and `--help` carries help duty alone. Sections in fixed order: `NAME`, `SYNOPSIS`, `DESCRIPTION`, `OPTIONS`, `EXIT CODES`, `EXAMPLES`. Wrapped at 80 columns. ANSI styling only when stdout is a tty.
+- **`--help`** — human form. ⚠ **Not `-h`**: see the `-h` note under *Consequences → Neutral*. `-h` is reassigned per utility (`du -h`, `df -h`, `ls -h` and `sort -h` mean human-readable; `grep -h`, `nl -h` and `touch -h` something else again) and `--help` carries help duty alone. Sections in fixed order: `NAME`, `SYNOPSIS`, `DESCRIPTION`, `OPTIONS`, `EXIT CODES`, `EXAMPLES`. Prose is wrapped at 80 columns; an option's description stays on its line, and may be longer. ANSI styling only on a terminal.
 - **`--version`** — `NAME (kriya) VERSION` for a utility, bare `kriya VERSION` for the dispatcher.
   Accepted by every utility, as GNU does, so a caller need not know whether the thing it is talking to
   is a symlink or the dispatcher. ⚠ **Not `-V`**: GNU gives that to `sort`'s version-string sort and
@@ -105,7 +116,7 @@ The spec is built at startup (gvar bump-allocated, no `gvar_toks` cost — the s
   - **Agents can introspect.** `--help=json` + `kriya --list` give an LLM enough to call any utility correctly without baked-in knowledge of the kriya API.
   - **No silent ambiguity.** Prefix matching, optional values, and silent option reordering — the three GNU features most likely to bite agents — are off.
   - **Interactive correctness.** `cp -i < /dev/null` fails fast instead of hanging in a non-interactive pipeline.
-  - **Dry-run is universal.** Every destructive utility has the same dry-run behavior; agents can preview without per-utility logic.
+  - **Dry-run is universal**, once it is there (*Implementation status*): every destructive utility has the same dry-run behavior, and agents can preview without per-utility logic.
   - **Stable across releases.** The "no silent deprecation" rule means agents written against v0.5 still parse correctly under v1.0, or fail loudly enough to notice.
 
 - **Negative**
@@ -116,7 +127,7 @@ The spec is built at startup (gvar bump-allocated, no `gvar_toks` cost — the s
 
 - **Neutral**
   - **POSIX vs GNU labeling.** kriya does not claim POSIX-strict on flag handling: `--key=value` is GNU, not POSIX. Each utility's `--help` lists its non-POSIX flags so a strict POSIX consumer sees the boundary.
-  - **`-h` collides with `head -h` (human sizes) and `du -h`.** Per-utility, `-h` is reassigned to the utility's meaning and `--help` carries help duty alone. Documented in each utility's `--help`. ADR captures the principle; per-utility deviations don't need separate ADRs.
+  - **`-h` collides with `du -h`, `df -h` and `ls -h` (human sizes) and with `sort -h`.** Per-utility, `-h` is reassigned to the utility's meaning and `--help` carries help duty alone. Documented in each utility's `--help`. ADR captures the principle; per-utility deviations don't need separate ADRs.
 
 ## Alternatives considered
 
@@ -143,9 +154,9 @@ The spec is built at startup (gvar bump-allocated, no `gvar_toks` cost — the s
   "notes": "⚠ cp under -R does not follow symlinks unless -L or -H says so (ADR 0003).",
   "destructive": true,
   "options": [
-    { "long": "recursive", "short": "r", "kind": "bool", "description": "Copy directories recursively." },
-    { "long": "force", "short": "f", "kind": "bool", "description": "Overwrite destination without prompting." },
-    { "long": "dry-run", "short": null, "kind": "bool", "description": "Print actions; do not modify the filesystem." }
+    { "long": "recursive", "short": "r", "kind": "bool", "value": "none", "description": "Copy directories recursively." },
+    { "long": "force", "short": "f", "kind": "bool", "value": "none", "description": "Overwrite destination without prompting." },
+    { "long": "dry-run", "short": null, "kind": "bool", "value": "none", "description": "Print actions; do not modify the filesystem." }
   ],
   "positional": { "min": 2, "max": null, "names": ["SOURCE", "DEST"] },
   "exit_codes": {
@@ -168,6 +179,10 @@ Fields are required unless explicitly nullable. Unknown fields are reserved
 - **`schema`** — `"kriya-help/v" + KRIYA_HELP_SCHEMA_VERSION`. The renderer
   builds this from the constant rather than writing a literal, so the tag cannot
   drift from the version it claims.
+
+- **`options[].value`** — `none`, `optional` or `required` (since 1.9.5, additive): whether the option takes a
+  value. An optional one is attached only, `--color=always` (rule 3). `kind` keeps its first meaning, and an
+  option whose value is optional is a `bool` there.
 
 - **`notes`** — nullable. The second DESCRIPTION paragraph: per-utility operand
   semantics and safety caveats, with ADR references. ⛔ **This is where the
@@ -199,7 +214,7 @@ Fields are required unless explicitly nullable. Unknown fields are reserved
     `null` into `[]` would tell an agent that `du` has no `-h`, which would be
     false. `null` means "read the human form".
     ⭐ **As of 1.3.7 no utility renders `null`.** The seven that did — `find`,
-    `date`, `du`, `df`, `env`, `echo`, `seq` — still hand-roll their argv walks,
+    `date`, `du`, `df`, `env`, `echo`, `seq` — hand-rolled their argv walks then,
     because their operand grammars are irregular (`+FORMAT`, a bare `-DIGIT`
     negative operand, POSIX echo's passthrough, find's expression). But each now
     declares a spec that **its own parser consults as the acceptance gate**: the
@@ -235,27 +250,18 @@ and needs no bump. Removing or retyping one is a break: bump
 they are enforced.** A schema that lies about operand counts is worse than no
 schema, because an agent trusts it.
 
-## Implementation status (as of v0.2.0 cut)
+## Implementation status (as of 1.9.5)
 
-The first consumer (`src/lib/args.cyr`, used by `pwd` and any future flag-taking utility) wraps stdlib `lib/flags.cyr`. Stdlib `flags.cyr` covers the bulk of this ADR: long flags, `--key=value`, the `--` terminator, positional collection, bool / int / str kinds, error reporting. The following ADR commitments are **not yet implemented** because stdlib `flags.cyr` does not yet support them:
+One parser, `src/lib/args.cyr`, reads every utility's options against its spec, clusters and attached
+values included. It has one iterator, `kriya_opt_next`, and every utility whose options depend on
+their order uses it; until 1.9.5 nine of them walked `argv` again by hand, and five parsed long
+options themselves. `find`'s expression, `printf` and `echo` have grammars of their own.
 
-- **Short flag clustering** (`-rfv` = `-r -f -v`). Each short flag must currently be a separate token.
-- **Attached short values** (`-n10` = `-n 10`). Short value-taking flags require a separated token.
-- ~~**`--help` (human form)** auto-rendered from the spec.~~ **Closed in 1.3.0**
-  (`src/lib/help.cyr`), all 38 utilities.
-- ~~**`--help=json`** schema emission per Appendix A.~~ **Closed in 1.3.1**, all
-  38 utilities, with the amendments recorded in Appendix A above.
-- ~~**`kriya --list`** top-level utility enumeration.~~ **Closed in 1.3.2.** ⭐ Driven by the same
-  dispatcher table that routes `argv[0]`, so a utility cannot be reachable but unlisted.
-- ~~The CI lint this ADR promises (*"Missing entries fail CI"*).~~ **Closed in 1.3.2**:
-  `scripts/lint-help-schema.sh`, wired into `.github/workflows/ci.yml`. ⚠ CI previously ran neither
-  the lint nor the smoke suite, so this commitment needed the workflow fixed as well as the check
-  written. ⚠ Still scoped to `src/main.cyr` + `src/lib/` for `cyrlint` itself; `src/cmd/` is a
-  separate roadmap item.
-- **`--dry-run` cross-utility enforcement** (lands when the first destructive utility ships in M2).
-- **`isatty(0)` check for `-i` flags** (lands with M2 cp/mv/rm).
+`--help`, `--help=json` and `kriya --list` come from the same specs, and `scripts/lint-help-schema.sh`
+keeps them complete.
 
-Each of the above is a separate, named follow-up — not a vague "TBD". The path to closing them: upstream the short-cluster and attached-value features into stdlib `lib/flags.cyr` (one PR against `cyrius`), then re-fit `src/lib/args.cyr` to expose `--help` / `--help=json` rendering on top of the spec.
+**Not implemented: `--dry-run`.** No utility has it, so rule 5 and *Destructive-operation rules*
+describe an intention. It is roadmap 1.9.9.
 
 ## Appendix B — error message shape
 
@@ -273,7 +279,10 @@ kriya <util>: error: <message>
 - `option '-<c>' requires a value`
 - `option '--<long>' does not take a value`
 - `option '--<long>' value '<v>' is not a valid <kind>`
-- `expected <N> positional argument(s), got <M>`
+- `missing operand`, followed by ` (<WHAT>)` where which one is not plain
+- `extra operand '<operand>'`
 - `-i requires stdin to be a terminal`
 
-Agents can pattern-match these without parsing free-form prose.
+Agents can pattern-match these without parsing free-form prose. Mistakes that only one utility can make have
+messages of their own, and a value that cannot be used is reported by name, `kriya <util>: <value>: <message>`
+([architecture 001](../architecture/001-errno-message-policy.md)). Exit status 2 is what they all share.

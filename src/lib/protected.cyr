@@ -1,9 +1,8 @@
 # protected.cyr — ADR 0004 protected-paths refusal mechanism.
 #
-# Hard floor for `kriya rm`: every operand is absolute-path-resolved
-# and textually canonicalized (no symlink resolution); if the result
-# matches any entry in the protected list, the entire `rm` invocation
-# is refused with exit 2. There is no `--no-preserve-root` flag, no
+# Hard floor for `kriya rm` and `find -delete`: an operand that is an entry of
+# the protected list, under whatever name, refuses the entire invocation
+# with exit 2. There is no `--no-preserve-root` flag, no
 # `KRIYA_*` env var, and no build-time bypass — the table is the
 # only place to add or remove an entry, and any future expansion is
 # strictly tightening.
@@ -13,17 +12,19 @@
 # a new ADR — strictly tightening the policy is in-charter. REMOVING
 # `/` requires a successor ADR and a major version bump.
 #
-# Mechanism (path-text only — no `realpath`, no symlink resolution):
-#   1. Convert operand to absolute by joining against `getcwd()` if
-#      relative.
-#   2. `path_normalize` to collapse `.`, `..`, duplicate slashes.
-#   3. String-equal compare against each entry in
-#      `_protected_path_at(i)` for i in 0..count.
+# Two tests, and either refuses:
+#   1. By IDENTITY: the operand's device and inode are those of a protected
+#      path. ⛔ Text alone was the whole test until 1.9.5, and `rm -rf /mnt`
+#      with `/` bind-mounted on /mnt emptied the root file system; so did
+#      `find conf/.. -delete`, with `conf` a symlink to /etc. ⚠ `rm` asks it
+#      again of every directory its walk enters (`protected_is`): `/` can be
+#      mounted below an operand as well as on it.
+#   2. By TEXT: joined to the working directory and normalized (`.`, `..`,
+#      duplicate slashes), it reads as one. That catches `/nope/..`, which
+#      `lstat` cannot see.
 #
-# `rm` never follows symlinks (ADR 0003 hard rule #1). The text-only
-# canonicalization here mirrors that: a symlink-to-/ pointed at by
-# the user is canonicalized as the symlink's *name*, not its target;
-# `rm` would unlink the link, not touch `/`.
+# `rm` never follows symlinks (ADR 0003 hard rule #1), and `lstat` mirrors
+# that: a symlink to `/` is the link, which `rm` would unlink, not touch `/`.
 
 # Count of protected paths. Used by `is_protected_path` to iterate.
 fn protected_path_count(): i64 {
@@ -54,37 +55,88 @@ fn protected_canonicalize(operand): i64 {
     return fs_path_absolute(operand);
 }
 
-# 1 if `operand`'s canonical form matches any protected path, 0
-# otherwise. The caller decides what to do — `cmd_rm` refuses the
-# whole invocation with exit 2.
-fn is_protected_path(operand): i64 {
-    var canon = protected_canonicalize(operand);
+var _protected_st = 0;            # the stat of each protected path, once per process
 
-    # ⛔ FAIL CLOSED WHEN THE PATH CANNOT BE CANONICALIZED. `fs_path_absolute`
-    # returns an absolute path in every success case, so a RELATIVE result can
-    # only mean its `getcwd` fallback fired — and without a cwd there is no way
-    # to know what a relative operand names. The old behaviour was to hand back
-    # the relative form, which then failed to string-match "/" and let `rm`
-    # proceed: the refusal failed OPEN exactly when it could not do its job.
-    # Reachable in practice — a cwd over 4095 bytes (30 nested 200-char
-    # directories) makes `getcwd` fail, and `kriya pwd -P` reports it plainly.
-    #
-    # ⚠ Today the `/`-only table makes this mostly theoretical: an operand can
-    # only resolve to "/" if it ENDS in "." or "..", and `_rm_is_dot_operand`
-    # now refuses those outright. It stops being theoretical the moment the
-    # table grows — and ADR 0004 explicitly invites maintainers to add `/etc`,
-    # `/usr`, `/boot` without a successor ADR. `../../etc` from a deep cwd has
-    # no dot final component and would sail straight through.
-    if (path_is_absolute(canon) == 0) { return 1; }
-
+# 1 when `st` is the stat of a protected path, whatever name led to it.
+fn protected_is(st): i64 {
     var n = protected_path_count();
     var i: i64 = 0;
+    if (_protected_st == 0) {
+        _protected_st = alloc(n * 144);
+        while (i < n) {
+            if (k_stat(protected_path_at(i), _protected_st + i * 144) != 0) { memset(_protected_st + i * 144, 0, 144); }
+            i = i + 1;
+        }
+    }
+    if (fs_ino(st) == 0) { return 0; }                     # ⚠ no inode at all (agnos, on FAT)
+    i = 0;
     while (i < n) {
-        var p = protected_path_at(i);
-        if (streq(canon, p) == 1) { return 1; }
+        if (fs_same_file(st, _protected_st + i * 144) == 1) { return 1; }
         i = i + 1;
     }
     return 0;
+}
+
+# 1 if `operand` is a protected path, 0 otherwise. The caller decides what to do — `cmd_rm` refuses
+# the whole invocation with exit 2.
+fn is_protected_path(operand): i64 {
+    var st[144];
+    var known: i64 = 0;
+    if (k_lstat(operand, &st) == 0) {
+        if (protected_is(&st) == 1) { return 1; }
+        known = 1;
+    }
+    # ⭐ A path that ends in a name of its own cannot read as `/`, and the copies made below are
+    # never freed: `rm ./*` over 20,000 names took twice the memory of GNU's.
+    if (protected_ends_in_dots(operand) == 0) { return 0; }
+
+    # ⛔ FAIL CLOSED WHEN THE PATH CANNOT BE CANONICALIZED, unless `lstat` saw it: a relative result
+    # means there is no working directory to join it to, and without one there is no way to know what
+    # `../..` names. Handing it on let `rm` proceed exactly when the refusal could not do its job.
+    var canon = protected_canonicalize(operand);
+    if (path_is_absolute(canon) == 0) { return 1 - known; }
+    var i: i64 = 0;
+    while (i < protected_path_count()) {
+        if (streq(canon, protected_path_at(i)) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The length of `op` without its trailing slashes; the `/` of a bare `/` stays.
+fn protected_bare_len(op): i64 {
+    var n = strlen(op);
+    while (n > 1 && load8(op + n - 1) == 47) { n = n - 1; }
+    return n;
+}
+
+# 1 when the last component of `op` is `.` or `..`, or it has none (`/`): `a/..`, `./`, `//`.
+fn protected_ends_in_dots(op): i64 {
+    var end = protected_bare_len(op);
+    var at = end;
+    while (at > 0 && load8(op + at - 1) != 47) { at = at - 1; }
+    if (end == at) { return 1 - (end == 0); }              # nothing but slashes; "" names nothing
+    if (load8(op + at) != 46) { return 0; }
+    if (end - at == 1) { return 1; }
+    if (end - at == 2 && load8(op + at + 1) == 46) { return 1; }
+    return 0;
+}
+
+# 1 when `op` reaches its directory THROUGH a symlink that its own text ends in: `link/`, `link/.`,
+# `link/sub/..`. The kernel resolves those, so what they name is not what the text says, and a walk
+# that deletes would empty the target — ADR 0010's hazard in every spelling (1.9.5: `find link/.
+# -delete` got past the test for a trailing slash below).
+# ⚠ Only the END counts: a link in the middle of a path that ends in a name, `link/../x`, is followed as
+# it always is.
+fn protected_through_symlink(op): i64 {
+    if (protected_ends_in_dots(op) == 0) { return protected_is_slashed_symlink(op); }
+    var st[144];
+    var ct[144];
+    if (k_lstat(op, &st) != 0) { return protected_is_slashed_symlink(op); }
+    # ⚠ Relative, as it was given: the way to the working directory may be closed to this user, or longer
+    # than a path may be, and `find . -delete` was then refused for a link that was not there.
+    if (k_lstat(path_normalize(op), &ct) != 0) { return 1; }
+    return 1 - fs_same_file(&st, &ct);
 }
 
 # 1 if `op` carried a trailing slash AND its final component (after stripping
@@ -109,33 +161,15 @@ fn is_protected_path(operand): i64 {
 # `rm link` (no slash) is untouched — it unlinks the link, which is both POSIX
 # and ADR 0003.
 fn protected_is_slashed_symlink(op): i64 {
-    if (op == 0) { return 0; }
-    var len = strlen(op);
-    if (len < 2) { return 0; }
+    var len = protected_bare_len(op);
+    if (load8(op + len) != 47) { return 0; }               # no slash, or `/` itself
 
-    # Must have carried at least one trailing slash.
-    if (load8(op + len - 1) != 47) { return 0; }
-
-    # Strip them; "/" itself is left to the ADR-0004 protected check.
-    var stripping: i64 = 1;
-    while (stripping == 1) {
-        if (len > 1) {
-            if (load8(op + len - 1) == 47) { len = len - 1; }
-            else { stripping = 0; }
-        } else {
-            stripping = 0;
-        }
-    }
-    if (len < 1) { return 0; }
-
-    # Copy the stripped form so lstat sees the name without the slash — with the
-    # slash, lstat resolves the target and reports a directory, which is exactly
-    # the confusion this guard exists to remove.
-    var bare = alloc(len + 1);
-    memcpy(bare, op, len);
-    store8(bare + len, 0);
-
+    # Without the slash, for the call: with it, lstat resolves the target and reports a directory,
+    # which is exactly the confusion this guard exists to remove.
     var st[144];
-    if (fs_lstat_at(0 - 100, bare, &st) != 0) { return 0; }
+    store8(op + len, 0);
+    var r = k_lstat(op, &st);
+    store8(op + len, 47);
+    if (r != 0) { return 0; }
     return fs_is_lnk(&st);
 }

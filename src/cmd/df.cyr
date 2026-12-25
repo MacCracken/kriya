@@ -1,38 +1,30 @@
-# df — POSIX `df(1)`: filesystem usage.
+# df — POSIX `df(1)`: file system usage.
 #
-# Argument shape:
 #   df [opts] [FILE...]
 #
-# Flags:
-#   -h / --human-readable   K/M/G/T size suffixes with 1-decimal
-#   -k                      1024-byte blocks (default — matches GNU)
-#   -T / --print-type       add Type column
+#   -h / --human-readable   sizes with K / M / G suffixes
+#   -k                      1024-byte blocks (the default); the last of -h and -k decides
+#   -T / --print-type       a Type column
 #   -i / --inodes           inode counts instead of block counts
-#   -a / --all              include pseudo-FS that are skipped by default
-#   -P / --portability      POSIX-strict output (no smart-column-width)
+#   -a / --all              every mount: the pseudo file systems and duplicates too
+#   -P / --portability      POSIX's header (`1024-blocks`, `Capacity`)
 #   -t T / --type=T         list only file systems of type T (repeatable; GNU's)
 #   -x T / --exclude-type=T never list type T (repeatable)
 #
-# Without operand: print one row per mount in /proc/self/mounts.
-# With FILE operands: for each FILE, print the row for the filesystem
-# it lives on (resolved via stat → match against mount table dev).
+# Without an operand, one row for each file system; with operands, one row for each of them, in
+# their order: the file system it lives on.
 #
-# Pseudo-FS filter (default skip, override with -a):
-#   fs_type ∈ GNU's ME_DUMMY_0 list, verbatim: {proc, none, subfs,
-#              devfs, sysfs, autofs, devpts, mqueue, kernfs, debugfs,
-#              fusectl, rpc_pipefs, fuse.portal}
-#   OR f_blocks == 0        ← this is what hides cgroup2/tracefs/bpf/
-#                             hugetlbfs/etc; they are NOT named above
-#   OR the mount duplicates a device already listed (GNU's dedup)
+# ⭐ THE RULES ARE GNU's (1.9.5): which mounts are listed (`filter_mount_list`), which one an operand
+# belongs to (`get_point`, `get_device`), and the table's layout, so that `df` prints what GNU's
+# does byte for byte in the C locale. Hidden by default: the types of gnulib's ME_DUMMY list, a
+# file system of no blocks (which is what hides cgroup2, tracefs, bpf and the rest, none of them
+# named), and a second mount of a device already listed.
 #
-# /proc/self/mounts fields are space-separated; values with literal
-# spaces are octal-escaped as \040 — we decode those when parsing the
-# mount-point and device-name fields.
-#
-# Output columns (default): Filesystem | 1K-blocks | Used | Available
-#                           | Use% | Mounted on
-# With -T: Filesystem | Type | 1K-blocks | Used | Available | Use% | Mounted on
-# With -i: Filesystem | Inodes | IUsed | IFree | IUse% | Mounted on
+# ⛔ THE MOUNT TABLE IS NOT TRUSTED INPUT. Whoever mounts a file system names it, and `fusermount`
+# lets any user do that, so root's `df` reads names other users chose. Until 1.9.5 a type over 63
+# bytes or a name over 1023 was decoded past the end of its buffer, and a newline in a name went
+# to the terminal as it was, where it made a row of its own that looked like any other. Names are
+# of any length now, and a control character in one is printed `?`, as in GNU.
 #
 # -t TYPE / --type=TYPE and -x TYPE / --exclude-type=TYPE (1.8.3) are GNU's: list only,
 # or never, file systems of TYPE; both repeat, and a type in both is refused. ⚠ NOT POSIX's
@@ -40,536 +32,709 @@
 # with an unspecified output format — ADR 0028. The pseudo-FS filter still applies (`-t proc`
 # needs `-a`), and a filter that leaves nothing is GNU's "no file systems processed", exit 1.
 #
-# Deferred at v0.7.0: `--output=`, `--total`, `--sync`, statvfs(3)'s f_flag flag-list rendering.
+# Refused, with a line in the roadmap: `--output`, `--total`, `-l`, `-B`, `-H`, `--sync`.
 
 var _df_human:        i64 = 0;
 var _df_show_type:    i64 = 0;
 var _df_inodes:       i64 = 0;
 var _df_all:          i64 = 0;
 var _df_portable:     i64 = 0;
+var _df_listed:       i64 = 0;    # operands were given: their file systems are shown, dummies too
 var _df_any_failed:   i64 = 0;
-var _df_types:        i64 = 0;    # -t TYPE / --type: list only these (a vec), 0 for all
+var _df_types:        i64 = 0;    # -t TYPE / --type: list only these (a vec), every type when empty
 var _df_xtypes:       i64 = 0;    # -x TYPE / --exclude-type: never these
-var _df_rows:         i64 = 0;    # rows written; the header waits for the first
+var _df_rows:         i64 = 0;    # the table (a vec): the header, then a row of cells each
 
-# The statfs buffer is read through the stdlib's `Statfs` layout (1.8.4): `STATFS_BLOCKS`,
-# `STATFS_BFREE`, `STATFS_BAVAIL`, `statfs_bsize()` and the one-buffer contract `STATFS_BUFSZ`.
-# Until then df indexed it with bare Linux offsets, the hardcoding the stdlib's own comment warns
-# against (statfs layouts differ by OS). ⚠ The inode and fragment fields are kriya's, at Linux's
-# `struct statfs` offsets, the same 120-byte layout on x86-64 and aarch64: the stdlib named none
-# until cyrius 6.7.20, and moving to its names is roadmap 1.9.8. agnos has no statfs and refuses df.
-enum DfStatfs {
-    DF_STATFS_FILES  = 40;
-    DF_STATFS_FFREE  = 48;
-    DF_STATFS_FRSIZE = 72;
-}
+# The statfs buffer is read by the stdlib's names (1.8.4; the inode and fragment fields too since 1.9.5):
+# the layouts differ by target.
 
-fn _df_statfs(path, buf): i64 {
-    return k_statfs(path, buf);
-}
-
-# Decode /proc/self/mounts field-with-escapes (`\040` for space, etc.).
-# Writes the decoded bytes into `out` (caller-allocated) and returns
-# the decoded byte count. Stops at the first space or NUL in `src`.
-fn _df_decode_field(src, out): i64 {
-    var i: i64 = 0;
-    var o: i64 = 0;
-    var loop: i64 = 1;
-    while (loop == 1) {
-        var c = load8(src + i);
-        if (c == 0)  { loop = 0; }
-        else {
-            if (c == 32) { loop = 0; }
-            else {
-                if (c == 9) { loop = 0; }
-                else {
-                    if (c == 92) {
-                        # \DDD octal escape (3 digits).
-                        var d1 = load8(src + i + 1);
-                        var d2 = load8(src + i + 2);
-                        var d3 = load8(src + i + 3);
-                        if ((d1 >= 48) & (d1 <= 55)) {
-                            if ((d2 >= 48) & (d2 <= 55)) {
-                                if ((d3 >= 48) & (d3 <= 55)) {
-                                    var v = (d1 - 48) * 64 + (d2 - 48) * 8 + (d3 - 48);
-                                    store8(out + o, v);
-                                    o = o + 1;
-                                    i = i + 4;
-                                } else {
-                                    store8(out + o, c); o = o + 1; i = i + 1;
-                                }
-                            } else {
-                                store8(out + o, c); o = o + 1; i = i + 1;
-                            }
-                        } else {
-                            store8(out + o, c); o = o + 1; i = i + 1;
-                        }
-                    } else {
-                        store8(out + o, c);
-                        o = o + 1;
-                        i = i + 1;
-                    }
-                }
-            }
-        }
-    }
-    store8(out + o, 0);
-    return o;
-}
-
-# Advance src to one byte past the next space (or to a NUL).
-fn _df_skip_to_next_field(src): i64 {
-    var p: i64 = 0;
-    while (load8(src + p) != 0) {
-        if (load8(src + p) == 32) {
-            p = p + 1;
-            return p;
-        }
-        if (load8(src + p) == 9) {
-            p = p + 1;
-            return p;
-        }
-        p = p + 1;
-    }
-    return p;
-}
-
-# Upper bound on mount-table lines the duplicate filter will consider. A line
-# beyond it is simply never suppressed — showing a duplicate beats dropping a
-# real filesystem when the table is pathologically large.
-enum DfLimits {
-    _DF_MAX_MOUNTS = 512;
-}
-
-# Pseudo-FS membership check. Returns 1 if `fs_type` is in our skip
-# list. Direct string compare against each known name.
-# Mark mount-table lines that duplicate a filesystem already listed elsewhere,
-# the way GNU's `filter_mount_list` does. Writes 1/0 per line into `suppress`
-# and returns the number of lines examined.
+# ── The mount table ─────────────────────────────────────────────────────────
 #
-# Eligibility mirrors the default listing: a line that the pseudo-FS filter
-# already drops must not suppress a real one, and a mount point that cannot be
-# stat'd is not a candidate either way.
-fn _df_mark_duplicates(mbuf, mused, suppress): i64 {
-    var dev  = alloc(_DF_MAX_MOUNTS * 8);
-    var mlen = alloc(_DF_MAX_MOUNTS * 8);
-    var elig = alloc(_DF_MAX_MOUNTS * 8);
-    var n: i64 = 0;
-    var line_start: i64 = 0;
-    var li: i64 = 0;
-    while (li < mused) {
-        if (load8(mbuf + li) == 10) {
-            if (n < _DF_MAX_MOUNTS) {
-                store64(suppress + n * 8, 0);
-                store64(elig + n * 8, 0);
-                store64(dev + n * 8, 0);
-                store64(mlen + n * 8, 0);
-                var p = line_start;
-                var d1 = alloc(1024);
-                var m1 = alloc(1024);
-                var f1 = alloc(64);
-                _df_decode_field(mbuf + p, d1);
-                p = p + _df_skip_to_next_field(mbuf + p);
-                _df_decode_field(mbuf + p, m1);
-                p = p + _df_skip_to_next_field(mbuf + p);
-                _df_decode_field(mbuf + p, f1);
-                if (_df_is_pseudo_fs(f1) == 0) {
-                    # ⚠ 144 bytes: a function-local `var X[N]` is N BYTES, and
-                    # struct stat is 144 on x86_64 (roadmap M15a).
-                    var st[144];
-                    if (k_stat(m1, &st) == 0) {
-                        store64(dev + n * 8, load64(&st + FS_STAT_DEV));
-                        store64(mlen + n * 8, strlen(m1));
-                        store64(elig + n * 8, 1);
-                    }
-                }
-                n = n + 1;
-            }
-            line_start = li + 1;
-        }
-        li = li + 1;
-    }
+# /proc/self/mountinfo, one line a mount (proc(5)), as GNU reads it:
+#
+#     36 35 98:0 /root /mnt/point rw,noatime master:1 - ext3 /dev/source rw,errors=continue
 
+enum DfMount {
+    DM_DEV    = 0;     # st_dev, from major:minor
+    DM_ROOT   = 8;     # the directory of the source that is mounted (not `/` for a bind mount)
+    DM_DIR    = 16;    # where
+    DM_TYPE   = 24;
+    DM_SRC    = 32;    # the device, or any name at all
+    DM_DUMMY  = 40;
+    DM_REMOTE = 48;
+    DM_SZ     = 56;
+}
+var _df_mnt = 0;
+var _df_mnt_n = 0;
+
+# Is `s` one of the `n` NUL-separated words at `list`?
+fn _df_word_in(s, list, n): i64 {
     var i: i64 = 0;
     while (i < n) {
-        if (load64(elig + i * 8) == 1) {
-            var lose: i64 = 0;
-            var j: i64 = 0;
-            while (j < n) {
-                if (load64(elig + j * 8) == 1) {
-                    if (j != i) {
-                        if (load64(dev + j * 8) == load64(dev + i * 8)) {
-                            var lj = load64(mlen + j * 8);
-                            var lo = load64(mlen + i * 8);
-                            if (lj < lo) { lose = 1; }
-                            elif (lj == lo) {
-                                if (j < i) { lose = 1; }
-                            }
-                        }
-                    }
-                }
-                j = j + 1;
+        if (streq(s, list) == 1) { return 1; }
+        list = list + strlen(list) + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ⛔ THIS LIST IS GNU'S, VERBATIM — gnulib `lib/mountlist.c`'s `ME_DUMMY_0`, plus its `none`.
+# It is deliberately SHORT, and everything else GNU hides (cgroup, cgroup2, tracefs, pstore, bpf,
+# configfs, securityfs, binfmt_misc, ramfs, hugetlbfs, sunrpc) it hides because it has no blocks.
+# ⚠ kriya used to name those eleven types here as well, which looked equivalent and was not:
+# `hugetlbfs` reports the reserved hugepages as blocks, so with `vm.nr_hugepages > 0` GNU shows
+# /dev/hugepages and kriya hid it.
+fn _df_is_dummy(ft): i64 {
+    return _df_word_in(ft,
+      "autofs\0proc\0subfs\0debugfs\0devpts\0fusectl\0fuse.portal\0mqueue\0rpc_pipefs\0sysfs\0devfs\0kernfs\0none", 13);  #skip-lint
+}
+
+# gnulib's `ME_REMOTE`: only the duplicate filter asks.
+fn _df_is_remote(src, ft): i64 {
+    var i: i64 = 0;
+    while (load8(src + i) != 0) {
+        if (load8(src + i) == 58) { return 1; }                               # host:/export
+        i = i + 1;
+    }
+    if (load8(src) == 47 && load8(src + 1) == 47) {
+        if (_df_word_in(ft, "smbfs\0smb3\0cifs", 3) == 1) { return 1; }
+    }
+    if (streq(src, "-hosts") == 1) { return 1; }
+    return _df_word_in(ft, "acfs\0afs\0coda\0auristorfs\0fhgfs\0gpfs\0ibrix\0ocfs2\0vxfs", 9);
+}
+
+# End the field at `p` with a NUL and undo its `\ooo` escapes in place (space, tab, newline and
+# backslash are written so). Returns where the next field starts, or 0 at the end of the line.
+fn _df_field(p): i64 {
+    var i: i64 = 0;
+    var o: i64 = 0;
+    while (load8(p + i) != 0 && load8(p + i) != 32) {
+        var c = load8(p + i);
+        var step: i64 = 1;
+        if (c == 92) {
+            var v: i64 = 0;
+            var k: i64 = 1;
+            while (k < 4) {
+                var d = load8(p + i + k) - 48;
+                if (d < 0 || d > 7) { v = 0 - 1; k = 4; }                      # a NUL stops it too
+                else { v = v * 8 + d; k = k + 1; }
             }
-            if (lose == 1) { store64(suppress + i * 8, 1); }
+            if (v >= 0) { c = v & 255; step = 4; }
+        }
+        store8(p + o, c);
+        o = o + 1;
+        i = i + step;
+    }
+    var last: i64 = 0;
+    if (load8(p + i) == 0) { last = 1; }
+    store8(p + o, 0);
+    if (last == 1) { return 0; }
+    return p + i + 1;
+}
+
+# One line, NUL-terminated, into the record at `m`. 0, or -1 for a line of another shape.
+fn _df_parse_line(p, m): i64 {
+    p = _df_field(p);                                                          # the mount's id
+    if (p != 0) { p = _df_field(p); }                                          # its parent's
+    if (p == 0) { return 0 - 1; }
+    var maj: i64 = 0;
+    while (load8(p) >= 48 && load8(p) <= 57) { maj = maj * 10 + load8(p) - 48; p = p + 1; }
+    if (load8(p) != 58) { return 0 - 1; }
+    p = p + 1;
+    var min: i64 = 0;
+    while (load8(p) >= 48 && load8(p) <= 57) { min = min * 10 + load8(p) - 48; p = p + 1; }
+    if (load8(p) != 32) { return 0 - 1; }
+    store64(m + DM_DEV, (min & 255) | (maj << 8) | ((min >> 8) << 20));        # as stat packs them
+    p = p + 1;
+    store64(m + DM_ROOT, p);
+    p = _df_field(p);
+    if (p == 0) { return 0 - 1; }
+    store64(m + DM_DIR, p);
+    p = _df_field(p);
+    # The options, and then optional fields up to a lone `-`.
+    while (p != 0) {
+        if (load8(p) == 45 && load8(p + 1) == 32) {
+            var t = p + 2;
+            store64(m + DM_TYPE, t);
+            var src = _df_field(t);
+            if (src == 0) { return 0 - 1; }
+            store64(m + DM_SRC, src);
+            _df_field(src);
+            store64(m + DM_DUMMY, _df_is_dummy(t));
+            store64(m + DM_REMOTE, _df_is_remote(src, t));
+            return 0;
+        }
+        p = _df_field(p);
+    }
+    return 0 - 1;
+}
+
+# Read the table into `_df_mnt`. 0 or -errno.
+#
+# ⚠ agnos has a call for it, mountlist#104: 80 bytes a mount, the kernel's number for the file system's
+# kind, then the length and the 64 bytes of the prefix. No device has a name there, so the kind stands
+# in both columns, as `tmpfs` does on Linux, and for the device number, which stat does not give. One
+# volume can be mounted twice (`/` and `/mnt/...` on a machine without an ext2 disk) and has one number.
+fn _df_load_mounts(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var recs = alloc(64 * 80);
+    var n = sys_mountlist(recs, 64);
+    if (n < 0) { return 0 - 38; }
+    _df_mnt = alloc((n + 1) * DM_SZ);
+    _df_mnt_n = n;
+    var j: i64 = 0;
+    while (j < n) {
+        var rec = recs + j * 80;
+        var m = _df_mnt + j * DM_SZ;
+        var plen = load64(rec + 8);
+        var dir = alloc(plen + 1);
+        memcpy(dir, rec + 16, plen);
+        store8(dir + plen, 0);
+        var kind = load64(rec);
+        var name = "unknown";
+        if (kind == 1) { name = "ext2"; }
+        if (kind == 2) { name = "vfat"; }
+        if (kind == 3) { name = "exfat"; }
+        if (kind == 4) { name = "zfs"; }
+        store64(m + DM_DEV, kind);
+        store64(m + DM_ROOT, "/");
+        store64(m + DM_DIR, dir);
+        store64(m + DM_TYPE, name);
+        store64(m + DM_SRC, name);
+        store64(m + DM_DUMMY, 0);
+        store64(m + DM_REMOTE, 0);
+        j = j + 1;
+    }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var fd = k_open("/proc/self/mountinfo", FS_O_CLOEXEC, 0);
+    if (fd < 0) { return fd; }
+    var cap: i64 = 65536;
+    var buf = alloc(cap);
+    var used: i64 = 0;
+    var r: i64 = 1;
+    while (r > 0) {
+        if (used == cap) {
+            var nb = alloc(cap * 2);
+            memcpy(nb, buf, used);
+            buf = nb;
+            cap = cap * 2;
+        }
+        r = k_read(fd, buf + used, cap - used);
+        if (r > 0) { used = used + r; }
+    }
+    k_close(fd);
+    if (r < 0) { return r; }
+    var lines: i64 = 0;
+    var i: i64 = 0;
+    while (i < used) {
+        if (load8(buf + i) == 10) { lines = lines + 1; }
+        i = i + 1;
+    }
+    _df_mnt = alloc((lines + 1) * DM_SZ);
+    _df_mnt_n = 0;
+    var st: i64 = 0;
+    i = 0;
+    while (i < used) {
+        if (load8(buf + i) == 10) {
+            store8(buf + i, 0);
+            if (_df_parse_line(buf + st, _df_mnt + _df_mnt_n * DM_SZ) == 0) { _df_mnt_n = _df_mnt_n + 1; }
+            st = i + 1;
         }
         i = i + 1;
+    }
+    return 0;
+    #endif
+}
+
+# ── Which mounts are listed: GNU's `filter_mount_list` ──────────────────────
+#
+# One slot for each kept mount, in table order, and the device it was found on. A mount of a device
+# already kept is dropped, or takes the other's slot when it is the better name for it: a source
+# with a `/` in it over one without, a shorter mount point, or the mount on top of another at the
+# same place. ⚠ It takes the SLOT, so the row stays where the first mount of the device was.
+
+var _df_kept = 0;          # mount records
+var _df_kept_dev = 0;
+var _df_kept_n = 0;
+
+fn _df_has_slash(s): i64 {
+    while (load8(s) != 0) {
+        if (load8(s) == 47) { return 1; }
+        s = s + 1;
+    }
+    return 0;
+}
+
+# Does `me` replace `seen`, a kept mount of the same device?
+fn _df_better(me, seen): i64 {
+    if (_df_has_slash(load64(me + DM_SRC)) == 1) {
+        if (_df_has_slash(load64(seen + DM_SRC)) == 0) { return 1; }
+    }
+    if (strlen(load64(seen + DM_DIR)) > strlen(load64(me + DM_DIR))) {
+        # ⚠ With bind mounts, the one nearer the root of the source.
+        if (strlen(load64(seen + DM_ROOT)) >= strlen(load64(me + DM_ROOT))) { return 1; }
+    }
+    if (streq(load64(seen + DM_SRC), load64(me + DM_SRC)) == 0) {
+        if (streq(load64(seen + DM_DIR), load64(me + DM_DIR)) == 1) { return 1; }
+    }
+    return 0;
+}
+
+# May mount `m` be listed at all?
+fn _df_wanted(m): i64 {
+    if (load64(m + DM_DUMMY) == 1) {
+        if (_df_all == 0 && _df_listed == 0) { return 0; }
+    }
+    return _df_type_ok(load64(m + DM_TYPE));
+}
+
+# The device mount `m` is found on, into `out`. 0 or -errno.
+fn _df_mount_dev(m, out): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    store64(out, load64(m + DM_DEV));
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[144];
+    var e = k_stat(load64(m + DM_DIR), &st);
+    if (e == 0) { store64(out, load64(&st + FS_STAT_DEV)); }
+    return e;
+    #endif
+}
+
+fn _df_filter(): i64 {
+    _df_kept = alloc((_df_mnt_n + 1) * 8);
+    _df_kept_dev = alloc((_df_mnt_n + 1) * 8);
+    _df_kept_n = 0;
+    var i: i64 = 0;
+    while (i < _df_mnt_n) {
+        var me = _df_mnt + i * DM_SZ;
+        var dev = load64(me + DM_DEV);
+        var placed: i64 = 0;
+        if (_df_wanted(me) == 1) {
+            if (_df_mount_dev(me, &dev) == 0) {
+                var k = _df_kept_n - 1;
+                while (k >= 0) {
+                    if (load64(_df_kept_dev + k * 8) == dev) {
+                        var seen = load64(_df_kept + k * 8);
+                        # Two remote names for one device are both kept: more likely than not
+                        # each was mounted on purpose.
+                        var both: i64 = 0;
+                        if (load64(me + DM_REMOTE) == 1 && load64(seen + DM_REMOTE) == 1) {
+                            if (streq(load64(me + DM_SRC), load64(seen + DM_SRC)) == 0) { both = 1; }
+                        }
+                        if (both == 0) {
+                            if (_df_better(me, seen) == 1) { store64(_df_kept + k * 8, me); }
+                            placed = 1;
+                            k = 0;
+                        }
+                    }
+                    k = k - 1;
+                }
+            }
+        }
+        if (placed == 0) {
+            store64(_df_kept + _df_kept_n * 8, me);
+            store64(_df_kept_dev + _df_kept_n * 8, dev);
+            _df_kept_n = _df_kept_n + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ── The table ───────────────────────────────────────────────────────────────
+
+enum DfCell { DF_COLS = 7, }      # source, type, size, used, available, percent, mount point
+
+# A number the file system does not give: GNU's `!known_value`.
+fn _df_unknown(n): i64 {
+    if (n == 0 - 1 || n == 0 - 2) { return 1; }
+    return 0;
+}
+
+# A size or a count as a cell. `neg` = `n` is below 0 and known to be.
+fn _df_num(n, neg, from): i64 {
+    if (neg == 0) { if (_df_unknown(n) == 1) { return "-"; } }
+    var c = alloc(40);
+    var k: i64 = 0;
+    if (neg == 1) { store8(c, 45); k = 1; n = 0 - n; }
+    if (n < 0) { n = 9223372036854775807; }                                    # past 2^63: only FUSE can
+    var to: i64 = 1024;
+    if (_df_inodes == 1 || _df_human == 1) { to = 1; }
+    k = k + human_size(n, from, to, _df_human, c + k);
+    store8(c + k, 0);
+    return c;
+}
+
+# Used as a percentage of what a user can have, rounded up; "-" for none.
+fn _df_percent(used, avail): i64 {
+    if (used < 0) { return "-"; }                                              # unknown, or more free than all
+    if (used > 92233720368547758) { used = used >> 7; avail = avail >>> 7; }   # `* 100` must fit
+    var total = used + avail;
+    if (total <= 0) { return "-"; }
+    var c = alloc(32);
+    var k = str_u64_digits((used * 100 + total - 1) / total, 10, 0, c);
+    store8(c + k, 37);
+    store8(c + k + 1, 0);
+    return c;
+}
+
+# A name as a cell: a copy, control characters replaced.
+fn _df_name(s): i64 {
+    var n = strlen(s);
+    var c = alloc(n + 1);
+    var i: i64 = 0;
+    while (i < n) {
+        var b = load8(s + i);
+        if (b < 32 || b == 127) { b = 63; }
+        store8(c + i, b);
+        i = i + 1;
+    }
+    store8(c + n, 0);
+    return c;
+}
+
+# Like /dev/mapper/luks-828fc648-9f30-43d8-a0b1-f7196a2edb66: 36 hex digits and dashes at the end.
+fn _df_uuid_suffix(s): i64 {
+    var n = strlen(s);
+    if (n <= 36) { return 0; }
+    var i = n - 36;
+    while (i < n) {
+        var c = load8(s + i);
+        var ok: i64 = 0;
+        if (c == 45) { ok = 1; }
+        elif (c >= 48 && c <= 57) { ok = 1; }
+        elif ((c | 32) >= 97 && (c | 32) <= 102) { ok = 1; }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _df_add_row(c0, c1, c2, c3, c4, c5, c6): i64 {
+    var r = alloc(DF_COLS * 8);
+    store64(r, c0);
+    store64(r + 8, c1);
+    store64(r + 16, c2);
+    store64(r + 24, c3);
+    store64(r + 32, c4);
+    store64(r + 40, c5);
+    store64(r + 48, c6);
+    vec_push(_df_rows, r);
+    return 0;
+}
+
+fn _df_header(): i64 {
+    if (_df_inodes == 1) {
+        return _df_add_row("Filesystem", "Type", "Inodes", "IUsed", "IFree", "IUse%", "Mounted on");
+    }
+    if (_df_human == 1) { return _df_add_row("Filesystem", "Type", "Size", "Used", "Avail", "Use%", "Mounted on"); }
+    # ⛔ POSIX NAMES THESE COLUMNS, and `-P` printed GNU's default header until 1.9.5.
+    if (_df_portable == 1) {
+        return _df_add_row("Filesystem", "Type", "1024-blocks", "Used", "Available", "Capacity", "Mounted on");
+    }
+    return _df_add_row("Filesystem", "Type", "1K-blocks", "Used", "Available", "Use%", "Mounted on");
+}
+
+# GNU's `get_dev`: the row for mount `m` (0 when none was found, `dir` then says where), measured at
+# `path`. `every` = it comes from the whole table, not from an operand.
+fn _df_row(m, dir, path, every): i64 {
+    var src = "-";
+    var ft = "-";
+    if (m != 0) {
+        if (_df_wanted(m) == 0) { return 0; }
+        src = load64(m + DM_SRC);
+        ft = load64(m + DM_TYPE);
+        dir = load64(m + DM_DIR);
+    } elif (vec_len(_df_types) > 0) { return 0; }
+    if (load8(dir) != 47) { return 0; }                    # not a path: another network namespace's
+    var sf[STATFS_BUFSZ];
+    var e = k_statfs(path, &sf);
+    var bsize: i64 = 1024;
+    var blocks: i64 = 0 - 1;
+    var bfree: i64 = 0 - 1;
+    var bavail: i64 = 0 - 1;
+    var files: i64 = 0 - 1;
+    var ffree: i64 = 0 - 1;
+    var hidden: i64 = 0;                                   # figures that would be another mount's
+    if (e < 0) {
+        # In the listing, a mount this user may not look at (EACCES) or that is gone (ENOENT) is no error.
+        if (every == 1) { if (e == 0 - 13 || e == 0 - 2) { hidden = 1; } }
+        if (hidden == 0) { errmsg_report("df", path, 0 - e); _df_any_failed = 1; return 0; }
+        if (_df_all == 0) { return 0; }
+    } elif (every == 1 && _df_all == 1) {
+        # ⚠ Under `-a` a mount that another covers is listed without figures: what `statfs`
+        # returned is the other's.
+        var st[144];
+        if (k_stat(path, &st) == 0) {
+            var k = _df_kept_n - 1;
+            while (k >= 0) {
+                if (load64(_df_kept_dev + k * 8) == load64(&st + FS_STAT_DEV)) {
+                    var dm = load64(_df_kept + k * 8);
+                    if (streq(load64(dm + DM_SRC), src) == 0) {
+                        if (load64(dm + DM_REMOTE) == 0 || load64(m + DM_REMOTE) == 0) { hidden = 1; }
+                    }
+                    k = 0;
+                }
+                k = k - 1;
+            }
+        }
+    }
+    if (hidden == 1) { ft = "-"; }
+    else {
+        bsize = statfs_frsize(&sf);
+        blocks = load64(&sf + STATFS_BLOCKS);
+        bfree  = load64(&sf + STATFS_BFREE);
+        bavail = load64(&sf + STATFS_BAVAIL);
+        files  = load64(&sf + STATFS_FILES);
+        ffree  = load64(&sf + STATFS_FFREE);
+    }
+    if (blocks == 0 && _df_all == 0) { if (_df_listed == 0) { return 0; } }
+    if (every == 1 && _df_uuid_suffix(src) == 1) { src = _df_canon(src); }
+    var total = blocks;
+    var avail = bavail;
+    var used: i64 = 0 - 1;
+    var free_all = bfree;
+    if (_df_inodes == 1) {
+        total = files;
+        avail = ffree;
+        free_all = ffree;
+        bsize = 1;
+    }
+    var used_neg: i64 = 0;
+    if (_df_unknown(total) == 0 && _df_unknown(free_all) == 0) {
+        used = total - free_all;
+        if (used < 0) { used_neg = 1; }
+    }
+    # ⚠ Space can be NEGATIVE to a user where the reserve is in use; a count of inodes cannot.
+    var avail_neg: i64 = 0;
+    if (_df_inodes == 0 && avail < 0) { if (_df_unknown(avail) == 0) { avail_neg = 1; } }
+    var pct = "-";
+    if (_df_unknown(avail) == 0) { pct = _df_percent(used, avail); }
+    return _df_add_row(_df_name(src), _df_name(ft), _df_num(total, 0, bsize), _df_num(used, used_neg, bsize),
+      _df_num(avail, avail_neg, bsize), pct, _df_name(dir));
+}
+
+# The width GNU's `mbswidth` gives a cell in the C locale, or -1 for one it cannot measure, which
+# then gets no padding and does not widen its column.
+fn _df_width(s): i64 {
+    var n: i64 = 0;
+    while (load8(s + n) != 0) {
+        if (load8(s + n) > 126) { return 0 - 1; }
+        n = n + 1;
     }
     return n;
 }
 
-fn _df_is_pseudo_fs(fs_type): i64 {
-    # ⛔ THIS LIST IS GNU'S, VERBATIM — gnulib `lib/mountlist.c`'s `ME_DUMMY_0`,
-    # plus its `type == "none"` clause. It is deliberately SHORT, and everything
-    # else GNU hides (cgroup, cgroup2, tracefs, pstore, bpf, configfs,
-    # securityfs, binfmt_misc, ramfs, hugetlbfs, sunrpc) it hides via the
-    # ZERO-BLOCKS rule instead, not by name.
-    #
-    # ⚠ kriya used to name those eleven types here as well, which looked
-    # equivalent and was not: a type-name skip is unconditional, while
-    # zero-blocks is a property of the mount. **`hugetlbfs` reports f_blocks =
-    # the number of reserved hugepages**, so on a host with `vm.nr_hugepages > 0`
-    # GNU shows /dev/hugepages and kriya HID it — kriya omitting a filesystem
-    # GNU lists, which is the direction a user actually notices. Every one of the
-    # eleven reports f_blocks == 0 on an ordinary host, which is why matching by
-    # coincidence held for five releases.
-    #
-    # Matching GNU by construction rather than by coincidence is the whole point:
-    # the zero-blocks rule below already reproduces the intended effect, and does
-    # it for the right reason.
-    var t = fs_type;
-    var l = strlen(t);
-    if (l == 4) {
-        if (_seq_bytes_eq(t, "proc", 4) == 1) { return 1; }
-        # ⚠ GNU treats a literal type of "none" as a dummy. Its C macro exempts
-        # bind mounts, but that flag is false on the Linux path that parses
-        # /proc/self/mounts — which is the same file kriya reads — so the rule
-        # is unconditional here too.
-        if (_seq_bytes_eq(t, "none", 4) == 1) { return 1; }
+fn _df_print(): i64 {
+    var wid[56];
+    store64(&wid, 14);
+    store64(&wid + 8, 4);
+    store64(&wid + 16, 5);
+    store64(&wid + 24, 5);
+    store64(&wid + 32, 5);
+    store64(&wid + 40, 4);
+    store64(&wid + 48, 0);
+    var n = vec_len(_df_rows);
+    var r: i64 = 0;
+    var most: i64 = 0;                                     # the longest row
+    while (r < n) {
+        var len: i64 = 0;
+        var c: i64 = 0;
+        while (c < DF_COLS) {
+            var cell = load64(vec_get(_df_rows, r) + c * 8);
+            var w = _df_width(cell);
+            if (w > load64(&wid + c * 8)) { store64(&wid + c * 8, w); }
+            len = len + strlen(cell);
+            c = c + 1;
+        }
+        if (len > most) { most = len; }
+        r = r + 1;
     }
-    if (l == 5) {
-        if (_seq_bytes_eq(t, "subfs", 5) == 1) { return 1; }
-        if (_seq_bytes_eq(t, "devfs", 5) == 1) { return 1; }
-        if (_seq_bytes_eq(t, "sysfs", 5) == 1) { return 1; }
-    }
-    if (l == 6) {
-        if (_seq_bytes_eq(t, "autofs", 6) == 1) { return 1; }
-        if (_seq_bytes_eq(t, "devpts", 6) == 1) { return 1; }
-        if (_seq_bytes_eq(t, "mqueue", 6) == 1) { return 1; }
-        if (_seq_bytes_eq(t, "kernfs", 6) == 1) { return 1; }
-    }
-    if (l == 7) {
-        if (_seq_bytes_eq(t, "debugfs", 7) == 1) { return 1; }
-        if (_seq_bytes_eq(t, "fusectl", 7) == 1) { return 1; }
-    }
-    if (l == 10) {
-        if (_seq_bytes_eq(t, "rpc_pipefs", 10) == 1) { return 1; }
-    }
-    if (l == 11) {
-        if (_seq_bytes_eq(t, "fuse.portal", 11) == 1) { return 1; }
+    r = 0;
+    while (r < DF_COLS) { most = most + load64(&wid + r * 8) + 1; r = r + 1; }
+    var buf = alloc(most + 1);
+    r = 0;
+    while (r < n) {
+        var k: i64 = 0;
+        var col: i64 = 0;
+        while (col < DF_COLS) {
+            if (col != 1 || _df_show_type == 1) {
+                var s = load64(vec_get(_df_rows, r) + col * 8);
+                var sw = _df_width(s);
+                var fill: i64 = 0;
+                if (sw >= 0) { fill = load64(&wid + col * 8) - sw; }
+                if (col > 0) { store8(buf + k, 32); k = k + 1; }
+                if (col >= 2 && col <= 5) { while (fill > 0) { store8(buf + k, 32); k = k + 1; fill = fill - 1; } }
+                var sl = strlen(s);
+                memcpy(buf + k, s, sl);
+                k = k + sl;
+                if (col < 6) { while (fill > 0) { store8(buf + k, 32); k = k + 1; fill = fill - 1; } }
+            }
+            col = col + 1;
+        }
+        store8(buf + k, 10);
+        k_write(1, buf, k + 1);
+        r = r + 1;
     }
     return 0;
 }
 
-# Write an integer right-justified in a field of `width`. Returns
-# pos+width.
-fn _df_w_int_right(buf, pos, val, width): i64 {
-    var tmp[32];
-    var k: i64 = 0;
-    var v = val;
-    if (v == 0) {
-        store8(&tmp, 48);
-        k = 1;
-    } else {
-        while (v > 0) {
-            store8(&tmp + k, 48 + (v - (v / 10) * 10));
-            v = v / 10;
-            k = k + 1;
-        }
-    }
-    var pad = width - k;
-    var i: i64 = 0;
-    while (i < pad) {
-        store8(buf + pos + i, 32);
-        i = i + 1;
-    }
-    while (k > 0) {
-        k = k - 1;
-        store8(buf + pos + pad + (width - pad) - k - 1, load8(&tmp + k));
-    }
-    return pos + width;
-}
-
-# Append a string left-justified, padded with spaces to `width`.
-fn _df_w_str_left(buf, pos, s, slen, width): i64 {
-    memcpy(buf + pos, s, slen);
-    var i = slen;
-    while (i < width) {
-        store8(buf + pos + i, 32);
-        i = i + 1;
-    }
-    return pos + width;
-}
-
-# Right-justified str into `width` bytes (truncates if longer).
-fn _df_w_str_right(buf, pos, s, slen, width): i64 {
-    if (slen >= width) {
-        memcpy(buf + pos, s, slen);
-        return pos + slen;
-    }
-    var pad = width - slen;
-    var i: i64 = 0;
-    while (i < pad) {
-        store8(buf + pos + i, 32);
-        i = i + 1;
-    }
-    memcpy(buf + pos + pad, s, slen);
-    return pos + width;
-}
-
-# Compute Use% from used+free per GNU's rule: ceil(used / (used + bavail))
-# Returns 0..100. With used+bavail == 0, returns "-" sentinel via -1.
-fn _df_use_pct(used, bavail): i64 {
-    var total = used + bavail;
-    if (total <= 0) { return 0 - 1; }
-    var pct = _du_div_ceil(used * 100, total);
-    if (pct < 0)   { pct = 0; }
-    if (pct > 100) { pct = 100; }
-    return pct;
-}
-
-# Convert raw block count (in fragments of `frsize` bytes) to 1024-byte
-# blocks (round up). Used for default + when -k is set (which it is by
-# default in our world).
-fn _df_to_kib(frsize, count): i64 {
-    return _du_div_ceil(frsize * count, 1024);
-}
-
-# Format a size cell. With -h: use _du_fmt_size with byte input;
-# without: integer KiB.
-fn _df_fmt_cell(buf, pos, frsize, count, width): i64 {
-    if (_df_human == 1) {
-        var bytes_val = frsize * count;
-        # Reuse du's human formatter by temporarily flipping its flag.
-        var saved = _du_human;
-        _du_human = 1;
-        # Right-align: compute formatted length first.
-        var tmp = alloc(32);
-        var p2 = _du_fmt_size(tmp, 0, bytes_val);
-        _du_human = saved;
-        return _df_w_str_right(buf, pos, tmp, p2, width);
-    }
-    return _df_w_int_right(buf, pos, _df_to_kib(frsize, count), width);
-}
-
-# Render one mount row using the active flag state.
-# `dev`, `mp`, `fs_type` are cstrs; `st` is a filled STATFS_BUFSZ statfs buffer.
-fn _df_emit_row(dev, mp, fs_type, st): i64 {
-    var f_blocks = load64(st + STATFS_BLOCKS);
-    var f_bfree  = load64(st + STATFS_BFREE);
-    var f_bavail = load64(st + STATFS_BAVAIL);
-    var f_files  = load64(st + DF_STATFS_FILES);
-    var f_ffree  = load64(st + DF_STATFS_FFREE);
-    var f_frsize = load64(st + DF_STATFS_FRSIZE);
-    if (f_frsize == 0) { f_frsize = statfs_bsize(st); }   # fall back to bsize
-
-    var used   = f_blocks - f_bfree;
-    var iused  = f_files - f_ffree;
-
-    var dev_len = strlen(dev);
-    var mp_len  = strlen(mp);
-    var ft_len  = strlen(fs_type);
-
-    var buf = alloc(2048);
-    var pos: i64 = 0;
-    var dev_col_w: i64 = 14;
-    if (dev_len > dev_col_w) { dev_col_w = dev_len; }
-    pos = _df_w_str_left(buf, pos, dev, dev_len, dev_col_w);
-    store8(buf + pos, 32); pos = pos + 1;
-    if (_df_show_type == 1) {
-        var t_col_w: i64 = 8;
-        if (ft_len > t_col_w) { t_col_w = ft_len; }
-        pos = _df_w_str_left(buf, pos, fs_type, ft_len, t_col_w);
-        store8(buf + pos, 32); pos = pos + 1;
-    }
-    if (_df_inodes == 1) {
-        pos = _df_w_int_right(buf, pos, f_files, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_int_right(buf, pos, iused, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_int_right(buf, pos, f_ffree, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        var ipct = _df_use_pct(iused, f_ffree);
-        if (ipct < 0) {
-            pos = _df_w_str_right(buf, pos, "-", 1, 4);
-        } else {
-            pos = _df_w_int_right(buf, pos, ipct, 3);
-            store8(buf + pos, 37); pos = pos + 1;
-        }
-        store8(buf + pos, 32); pos = pos + 1;
-    } else {
-        pos = _df_fmt_cell(buf, pos, f_frsize, f_blocks, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_fmt_cell(buf, pos, f_frsize, used, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_fmt_cell(buf, pos, f_frsize, f_bavail, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        var pct = _df_use_pct(used, f_bavail);
-        if (pct < 0) {
-            pos = _df_w_str_right(buf, pos, "-", 1, 4);
-        } else {
-            pos = _df_w_int_right(buf, pos, pct, 3);
-            store8(buf + pos, 37); pos = pos + 1;
-        }
-        store8(buf + pos, 32); pos = pos + 1;
-    }
-    memcpy(buf + pos, mp, mp_len);
-    pos = pos + mp_len;
-    store8(buf + pos, 10);
-    pos = pos + 1;
-    k_write( 1, buf, pos);
-    return 0;
-}
-
-# Print the header row.
-# --- operand -> containing filesystem -------------------------------------------------
-# ⚠ df's operand form is "the filesystem this path LIVES ON", not "this path is a mount
-# point". The original code compared the operand to each mountpoint for exact string
-# equality, so `df /` worked and `df /home` printed a header and no rows whenever /home
-# was not itself a mount. The file header claimed the correct behaviour and the loop
-# carried a `# TODO: proper "filesystem containing operand path" match` — doc and code  #skip-lint
-# disagreed, and the doc was the honest one. Implemented 2026-08-11.
+# ── An operand's file system ────────────────────────────────────────────────
 #
-# Match is LONGEST MOUNTPOINT PREFIX, which is what the kernel's own lookup resolves to:
-# with / and /home both mounted, /home/x belongs to /home (5 chars) not / (1 char).
+# ⚠ "The file system this path LIVES ON", not "this path is a mount point": until 2026-08-11
+# `df /home` printed a header and no row unless /home was itself a mount.
 
-# Does mountpoint `mp` cover path `op`? "/" covers everything; otherwise `op` must start
-# with `mp` AND break on a component boundary, so /var does NOT cover /variable.
+# Does mount point `mp` cover the absolute path `op`? On a component boundary: /var does not cover
+# /variable.
 fn _df_mp_covers(mp, mplen, op, oplen): i64 {
     if (mplen > oplen) { return 0; }
-    if (_seq_bytes_eq(op, mp, mplen) == 0) { return 0; }
+    if (memeq(op, mp, mplen) == 0) { return 0; }
     if (mplen == 1) { return 1; }
     if (oplen == mplen) { return 1; }
     if (load8(op + mplen) == 47) { return 1; }
     return 0;
 }
 
-# Longest covering mountpoint for `op`, copied NUL-terminated into `out`.
-# Returns its length, or -1 when nothing covers the path (impossible with / mounted,
-# but not an assumption worth baking in).
-fn _df_best_mp(mbuf, mused, op, out): i64 {
-    var best: i64 = 0 - 1;
-    var oplen = strlen(op);
-    var mp_tmp = alloc(1024);
-    var line_start: i64 = 0;
-    var li: i64 = 0;
-    while (li < mused) {
-        if (load8(mbuf + li) == 10) {
-            var p = line_start;
-            p = p + _df_skip_to_next_field(mbuf + p);   # field 1 is the device; field 2 is the mp
-            _df_decode_field(mbuf + p, mp_tmp);
-            var mplen = strlen(mp_tmp);
-            if (_df_mp_covers(mp_tmp, mplen, op, oplen) == 1) {
-                if (mplen > best) {
-                    best = mplen;
-                    memcpy(out, mp_tmp, mplen);
-                    store8(out + mplen, 0);
-                }
-            }
-            line_start = li + 1;
-        }
-        li = li + 1;
+# agnos's: the kernel takes the longest mount prefix of the path as text, links and all, and so does this.
+fn _df_point_agnos(op): i64 {
+    var full = op;
+    if (load8(op) != 47) {
+        full = fs_getcwd();
+        if (full < 0) { errmsg_report("df", op, 0 - full); _df_any_failed = 1; return 0; }
+        full = path_join(full, op);
     }
-    return best;
+    full = path_normalize(full);
+    var n = strlen(full);
+    var best: i64 = 0;
+    var best_len: i64 = 0;
+    var i: i64 = 0;
+    while (i < _df_mnt_n) {
+        var me = _df_mnt + i * DM_SZ;
+        var len = strlen(load64(me + DM_DIR));
+        if (len >= best_len && _df_mp_covers(load64(me + DM_DIR), len, full, n) == 1) { best = me; best_len = len; }
+        i = i + 1;
+    }
+    return _df_row(best, full, op, 0);
 }
 
-fn _df_emit_header(): i64 {
-    var buf = alloc(512);
-    var pos: i64 = 0;
-    pos = _df_w_str_left(buf, pos, "Filesystem", 10, 14);
-    store8(buf + pos, 32); pos = pos + 1;
-    if (_df_show_type == 1) {
-        pos = _df_w_str_left(buf, pos, "Type", 4, 8);
-        store8(buf + pos, 32); pos = pos + 1;
-    }
-    if (_df_inodes == 1) {
-        pos = _df_w_str_right(buf, pos, "Inodes", 6, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_str_right(buf, pos, "IUsed", 5, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_str_right(buf, pos, "IFree", 5, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_str_right(buf, pos, "IUse%", 5, 4);
-        store8(buf + pos, 32); pos = pos + 1;
-    } else {
-        if (_df_human == 1) {
-            pos = _df_w_str_right(buf, pos, "Size", 4, 10);
-        } else {
-            pos = _df_w_str_right(buf, pos, "1K-blocks", 9, 10);
+# GNU's `get_point`: the deepest mount above the path when it is on the same device as the file,
+# else any mount of that device, else the directory where the device begins. `st` is the file's.
+fn _df_point(op, st): i64 {
+    var dev = load64(st + FS_STAT_DEV);
+    var real = fs_realpath(op, FS_REALPATH_REQUIRE_ALL);
+    var rl = real;
+    var best: i64 = 0;
+    var best_len: i64 = 0;
+    var ms[144];
+    var i: i64 = 0;
+    if (rl >= 0) {
+        rl = strlen(real);
+        while (i < _df_mnt_n) {
+            var me = _df_mnt + i * DM_SZ;
+            var len = strlen(load64(me + DM_DIR));
+            var real_ok: i64 = 1;                          # a pseudo mount never beats a real one
+            if (best != 0) { if (load64(best + DM_DUMMY) == 0 && load64(me + DM_DUMMY) == 1) { real_ok = 0; } }
+            if (real_ok == 1 && len >= best_len) {
+                if (_df_mp_covers(load64(me + DM_DIR), len, real, rl) == 1) { best = me; best_len = len; }
+            }
+            i = i + 1;
         }
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_str_right(buf, pos, "Used", 4, 10);
-        store8(buf + pos, 32); pos = pos + 1;
-        if (_df_human == 1) {
-            pos = _df_w_str_right(buf, pos, "Avail", 5, 10);
-        } else {
-            pos = _df_w_str_right(buf, pos, "Available", 9, 10);
-        }
-        store8(buf + pos, 32); pos = pos + 1;
-        pos = _df_w_str_right(buf, pos, "Use%", 4, 4);
-        store8(buf + pos, 32); pos = pos + 1;
     }
-    memcpy(buf + pos, "Mounted on", 10);
-    pos = pos + 10;
-    store8(buf + pos, 10);
-    pos = pos + 1;
-    k_write( 1, buf, pos);
+    if (best != 0) {
+        if (k_stat(load64(best + DM_DIR), &ms) != 0) { best = 0; }
+        elif (load64(&ms + FS_STAT_DEV) != dev) { best = 0; }
+    }
+    if (best == 0) {
+        i = 0;
+        while (i < _df_mnt_n) {
+            var m2 = _df_mnt + i * DM_SZ;
+            if (load64(m2 + DM_DEV) == dev) {
+                var ok2: i64 = 1;
+                if (best != 0) { if (load64(best + DM_DUMMY) == 0 && load64(m2 + DM_DUMMY) == 1) { ok2 = 0; } }
+                if (ok2 == 1 && k_stat(load64(m2 + DM_DIR), &ms) == 0) {
+                    if (load64(&ms + FS_STAT_DEV) == dev) { best = m2; }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (best != 0) { return _df_row(best, 0, op, 0); }
+    if (rl < 0) { errmsg_report("df", op, 0 - rl); _df_any_failed = 1; return 0; }
+    # In no mount of the table.
+    var mp = fs_mount_point(real, dev);
+    if (mp == 0) { mp = "-"; }
+    return _df_row(0, mp, op, 0);
+}
+
+# `name` with every symlink resolved, good until the next call, or `name` itself where that fails.
+# ⛔ A RELATIVE ONE TOO, the source of a mount included, as in GNU: `df sda1` in /dev, or `df link`,
+# is the device just as `df /dev/sda1` is, and was answered with the row of /dev.
+fn _df_canon(name): i64 {
+    var b = fs_realpath(name, FS_REALPATH_REQUIRE_ALL);
+    if (b < 0) { return name; }
+    return b;
+}
+
+# GNU's `get_device`: a block or character device that is mounted stands for that file system.
+# 1 when it was one, 0 to go on with the file system the device node lives on.
+fn _df_device(op): i64 {
+    var real = str_copy(_df_canon(op));
+    var best: i64 = 0;
+    var best_ok: i64 = 0;
+    var best_len: i64 = 0;
+    var covered: i64 = 0;
+    var i: i64 = 0;
+    while (i < _df_mnt_n) {
+        var me = _df_mnt + i * DM_SZ;
+        if (streq(_df_canon(load64(me + DM_SRC)), real) == 1) {
+            # The last mount at that place is the one that shows.
+            var last = me;
+            var j = i + 1;
+            while (j < _df_mnt_n) {
+                var mj = _df_mnt + j * DM_SZ;
+                if (streq(load64(mj + DM_DIR), load64(me + DM_DIR)) == 1) { last = mj; }
+                j = j + 1;
+            }
+            covered = 0;
+            if (streq(_df_canon(load64(last + DM_SRC)), real) == 0) { covered = 1; }
+            var len = strlen(load64(me + DM_DIR));
+            if (covered == 0) {
+                if (best_ok == 0 || len < best_len) {
+                    var st[144];
+                    var ok: i64 = 0;
+                    if (k_stat(load64(me + DM_DIR), &st) == 0) { ok = 1; best_ok = 1; }
+                    if (ok == 1 || best == 0 || len < best_len) { best = me; best_len = len; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (best != 0) { _df_row(best, 0, load64(best + DM_DIR), 0); return 1; }
+    if (covered == 1) {
+        report_note("df", op, "over-mounted by another device");
+        _df_any_failed = 1;
+        return 1;
+    }
     return 0;
 }
 
-# Load /proc/self/mounts into an allocated buffer. Returns
-# (buf_ptr, used_bytes) packed in a pair: caller reads from the
-# return ptr at offset 0=ptr, 8=len.
-fn _df_load_mounts(): i64 {
-    var fd = k_open("/proc/self/mounts", 0, 0);
-    if (fd < 0) { return 0; }
-    var cap: i64 = 65536;
-    var buf = alloc(cap);
-    var used: i64 = 0;
-    var loop: i64 = 1;
-    while (loop == 1) {
-        if (used + 4096 > cap) {
-            var newcap = cap * 2;
-            var newbuf = alloc(newcap);
-            memcpy(newbuf, buf, used);
-            buf = newbuf;
-            cap = newcap;
-        }
-        var n = k_read( fd, buf + used, 4096);
-        if (n < 0) {
-            if ((0 - n) == 4) {
-                # EINTR retry
-            } else { loop = 0; }
-        } else {
-            if (n == 0) { loop = 0; }
-            else { used = used + n; }
-        }
-    }
-    k_close( fd);
-    var ret = alloc(16);
-    store64(ret, buf);
-    store64(ret + 8, used);
-    return ret;
-}
-
-# ⭐ THE OPTION TABLE, AND THE AUTHORITY ON WHAT IS ACCEPTED — see the fuller
-# note in `src/cmd/du.cyr`. The walk owns each option's MEANING; this spec owns
-# whether an option exists at all, so `--help=json` cannot advertise a flag the
-# parser rejects, nor miss one it accepts.
+# ⭐ THE OPTION TABLE, AND THE AUTHORITY ON WHAT IS ACCEPTED.
 var _df_spec = 0;
+var _df_h_idx = 0;
+var _df_k_idx = 0;
+var _df_T_idx = 0;
+var _df_i_idx = 0;
+var _df_a_idx = 0;
+var _df_P_idx = 0;
+var _df_t_idx = 0;
+var _df_x_idx = 0;
 
 # Is `ft` in the vec `v` of type names?
 fn _df_type_in(v, ft): i64 {
-    if (v == 0) { return 0; }
     var n = vec_len(v);
     var i: i64 = 0;
     while (i < n) {
@@ -582,32 +747,22 @@ fn _df_type_in(v, ft): i64 {
 # -t / -x: may a file system of type `ft` be listed? Names compare exactly, as GNU's do.
 fn _df_type_ok(ft): i64 {
     if (_df_type_in(_df_xtypes, ft) == 1) { return 0; }
-    if (_df_types == 0) { return 1; }
+    if (vec_len(_df_types) == 0) { return 1; }
     return _df_type_in(_df_types, ft);
-}
-
-fn _df_add_type(which, ft): i64 {
-    if (which == 116) {
-        if (_df_types == 0) { _df_types = vec_new(); }
-        vec_push(_df_types, ft);
-    } else {
-        if (_df_xtypes == 0) { _df_xtypes = vec_new(); }
-        vec_push(_df_xtypes, ft);
-    }
-    return 0;
 }
 
 fn _df_init_spec(): i64 {
     if (_df_spec != 0) { return 0; }
     var s = flags_new();
-    flags_add_bool(s, 104, "human-readable", 0, "K/M/G/T size suffixes with 1-decimal precision");
-    flags_add_bool(s, 107, "",               0, "1024-byte blocks (the default)");
-    flags_add_bool(s, 84,  "print-type",     0, "add a filesystem Type column");
-    flags_add_bool(s, 105, "inodes",         0, "inode counts instead of block counts");
-    flags_add_bool(s, 97,  "all",            0, "include the pseudo-filesystems skipped by default");
-    flags_add_bool(s, 80,  "portability",    0, "POSIX-strict output (no smart column widths)");
-    flags_add_str(s,  116, "type",           0, "list only file systems of TYPE (repeatable; GNU's, not XSI's -t)");
-    flags_add_str(s,  120, "exclude-type",   0, "never list file systems of TYPE (repeatable)");
+    _df_h_idx = flags_add_bool(s, 104, "human-readable", 0, "sizes with a K, M, G, T, P or E suffix");
+    _df_k_idx = flags_add_bool(s, 107, "",               0, "1024-byte blocks (the default)");
+    _df_T_idx = flags_add_bool(s, 84,  "print-type",     0, "add a filesystem Type column");
+    _df_i_idx = flags_add_bool(s, 105, "inodes",         0, "inode counts instead of block counts");
+    _df_a_idx = flags_add_bool(s, 97,  "all",            0, "include the pseudo-filesystems skipped by default");
+    _df_P_idx = flags_add_bool(s, 80,  "portability",    0, "POSIX's column names");
+    _df_t_idx = flags_add_str(s,  116, "type",           0,
+      "list only file systems of TYPE (repeatable; GNU's, not XSI's -t)");
+    _df_x_idx = flags_add_str(s,  120, "exclude-type",   0, "never list file systems of TYPE (repeatable)");
     _df_spec = s;
     return 0;
 }
@@ -615,311 +770,105 @@ fn _df_init_spec(): i64 {
 fn cmd_df(start: i64): i64 {
     _df_init_spec();
     df_help_declare();
-    help_if_requested(_df_spec, start);
-    # df is built entirely on statfs(2), which agnos does not provide
-    # (K_HAVE_STATFS == 0). Refuse cleanly up front rather than walking a
-    # mount table that does not exist. On Linux this branch is DCE'd.
-    if (K_HAVE_STATFS == 0) {
-        k_write( 2, "kriya df: not supported on AGNOS (no statfs)\n", 45);
-        return EXIT_FAILURE;
+    if (kriya_args_parse(_df_spec, start) != 0) {
+        return EXIT_USAGE;
     }
-
-    _df_human       = 0;
-    _df_show_type   = 0;
-    _df_inodes      = 0;
-    _df_all         = 0;
-    _df_portable    = 0;
-    _df_any_failed  = 0;
-    _df_types       = 0;
-    _df_xtypes      = 0;
-    _df_rows        = 0;
-
-    var n_argv = kriya_argv_count();
-    var operands_buf = alloc(64 * 8);
-    var n_operands: i64 = 0;
-    var i = start;
-    while (i < n_argv) {
-        var tok = kriya_arg(i);
-        var tlen = strlen(tok);
-        if (tlen >= 2) {
-            if (load8(tok) == 45) {
-                if (load8(tok + 1) == 45) {
-                    if (tlen == 2) { i = i + 1; continue; }
-                    var nlen = tlen - 2;
-                    var name = tok + 2;
-                    var hit: i64 = 0;
-                    # --type=TYPE / --exclude-type=TYPE, or the value as the next word.
-                    var eq: i64 = 0;
-                    var q: i64 = 0;
-                    while (q < nlen) {
-                        if (load8(name + q) == 61) { if (eq == 0) { eq = q; } }
-                        q = q + 1;
-                    }
-                    var blen = nlen;
-                    if (eq > 0) { blen = eq; }
-                    var tkind: i64 = 0;
-                    if (blen == 4) {
-                        if (_seq_bytes_eq(name, "type", 4) == 1) { tkind = 116; }
-                    }
-                    if (blen == 12) {
-                        if (_seq_bytes_eq(name, "exclude-type", 12) == 1) { tkind = 120; }
-                    }
-                    if (tkind != 0) {
-                        var tval: i64 = 0;
-                        if (eq > 0) { tval = name + eq + 1; }
-                        else {
-                            i = i + 1;
-                            if (i >= n_argv) {
-                                k_write( 2, "kriya df: error: --type and --exclude-type need a TYPE\n", 55);
-                                return EXIT_USAGE;
-                            }
-                            tval = kriya_arg(i);
-                        }
-                        _df_add_type(tkind, tval);
-                        i = i + 1;
-                        continue;
-                    }
-                    if (nlen == 14) {
-                        if (_seq_bytes_eq(name, "human-readable", 14) == 1) { _df_human = 1; hit = 1; }
-                    }
-                    if (nlen == 10) {
-                        if (_seq_bytes_eq(name, "print-type", 10) == 1) { _df_show_type = 1; hit = 1; }
-                    }
-                    if (nlen == 6) {
-                        if (_seq_bytes_eq(name, "inodes", 6) == 1) { _df_inodes = 1; hit = 1; }
-                    }
-                    if (nlen == 3) {
-                        if (_seq_bytes_eq(name, "all", 3) == 1) { _df_all = 1; hit = 1; }
-                    }
-                    if (nlen == 11) {
-                        if (_seq_bytes_eq(name, "portability", 11) == 1) { _df_portable = 1; hit = 1; }
-                    }
-                    # ⭐ Same gate for long forms: the spec decides existence.
-                    if (kriya_long_type(_df_spec, name, nlen) < 0) { hit = 0; }
-                    if (hit == 0) {
-                        k_write( 2, "kriya df: error: unknown long option\n", 37);
-                        return EXIT_USAGE;
-                    }
-                    i = i + 1;
-                    continue;
-                }
-                var p: i64 = 1;
-                var ok: i64 = 1;
-                while (p < tlen) {
-                    var c = load8(tok + p);
-                    if (c == 104)       { _df_human = 1; p = p + 1; }
-                    else { if (c == 107) { p = p + 1; }                        # -k no-op
-                        else { if (c == 84)  { _df_show_type = 1; p = p + 1; }
-                            else { if (c == 105) { _df_inodes = 1; p = p + 1; }
-                                else { if (c == 97)  { _df_all = 1; p = p + 1; }
-                                    else { if (c == 80)  { _df_portable = 1; p = p + 1; }
-                                        else { if (c == 116 || c == 120) {
-                                                # -t TYPE / -x TYPE: the rest of the word, or the next one.
-                                                var sval: i64 = 0;
-                                                if (p + 1 < tlen) { sval = tok + p + 1; }
-                                                else {
-                                                    if (i + 1 >= n_argv) {
-                                                        k_write( 2, "kriya df: error: -t and -x need a TYPE\n", 39);
-                                                        return EXIT_USAGE;
-                                                    }
-                                                    i = i + 1;
-                                                    sval = kriya_arg(i);
-                                                }
-                                                _df_add_type(c, sval);
-                                                p = tlen;
-                                            } else {
-                                                ok = 0;
-                                                p = tlen;
-                                            } } } } } } }
-                }
-                if (ok == 0) {
-                    k_write( 2, "kriya df: error: unknown short option\n", 38);
-                    return EXIT_USAGE;
-                }
-                i = i + 1;
-                continue;
-            }
+    _df_show_type = flags_get_bool(_df_spec, _df_T_idx);
+    _df_inodes    = flags_get_bool(_df_spec, _df_i_idx);
+    _df_all       = flags_get_bool(_df_spec, _df_a_idx);
+    _df_portable  = flags_get_bool(_df_spec, _df_P_idx);
+    _df_rows      = vec_new();
+    # ⚠ The last of `-h` and `-k` decides, as in GNU.
+    if (kriya_opt_seq(_df_spec, _df_h_idx) > kriya_opt_seq(_df_spec, _df_k_idx)) { _df_human = 1; }
+    _df_types = vec_new();
+    kriya_argv_collect(_df_spec, _df_t_idx, _df_types);
+    _df_xtypes = vec_new();
+    kriya_argv_collect(_df_spec, _df_x_idx, _df_xtypes);
+    var i: i64 = 0;
+    while (i < vec_len(_df_types)) {
+        var ct = vec_get(_df_types, i);
+        if (_df_type_in(_df_xtypes, ct) == 1) {
+            k_write( 2, "kriya df: file system type ", 27);
+            quote_put(2, ct);
+            k_write( 2, " both selected and excluded\n", 28);
+            return EXIT_USAGE;
         }
-        store64(operands_buf + n_operands * 8, tok);
-        n_operands = n_operands + 1;
         i = i + 1;
     }
 
-    # A type both selected and excluded is refused, in GNU's words (a usage error here).
-    if (_df_types != 0) {
-        var ci: i64 = 0;
-        while (ci < vec_len(_df_types)) {
-            var ct = vec_get(_df_types, ci);
-            if (_df_type_in(_df_xtypes, ct) == 1) {
-                k_write( 2, "kriya df: file system type '", 28);
-                k_write( 2, ct, strlen(ct));
-                k_write( 2, "' both selected and excluded\n", 29);
-                return EXIT_USAGE;
+    # ⚠ Every operand is looked at before the table is read, as in GNU: an automounted one is in the
+    # table only once it has been touched.
+    var npos = flags_positional_count(_df_spec);
+    var sts = 0;
+    if (npos > 0) {
+        _df_listed = 1;
+        i = 0;
+        sts = alloc(npos * 152);                           # a stat buffer, and whether it was filled
+        while (i < npos) {
+            # ⚠ statfs on agnos, which finds the path on every file system; stat fails on FAT and exFAT.
+            var e: i64 = 0;
+            #ifdef CYRIUS_TARGET_AGNOS
+            e = k_statfs(flags_positional(_df_spec, i), sts + i * 152);
+            #endif
+            #ifndef CYRIUS_TARGET_AGNOS
+            e = k_stat(flags_positional(_df_spec, i), sts + i * 152);
+            #endif
+            store64(sts + i * 152 + 144, e);
+            if (e < 0) {
+                errmsg_report("df", flags_positional(_df_spec, i), 0 - e);
+                _df_any_failed = 1;
             }
-            ci = ci + 1;
+            i = i + 1;
+        }
+    }
+    var le = _df_load_mounts();
+    var table = "/proc/self/mountinfo";
+    #ifdef CYRIUS_TARGET_AGNOS
+    table = "mountlist";
+    #endif
+    if (le < 0) {
+        # ⚠ An operand can be measured without the table, in a chroot with no /proc for one: its row
+        # has `-` for the source. What picks from the table cannot do without it. GNU's rule.
+        if (npos == 0 || _df_all == 1 || vec_len(_df_types) + vec_len(_df_xtypes) > 0) {
+            errmsg_report("df", table, 0 - le);
+            return EXIT_FAILURE;
+        }
+        report_what("df", "warning: cannot read", table, 0 - le);
+    }
+    _df_header();
+    i = 0;
+    if (npos > 0) {
+        while (i < npos) {
+            var st = sts + i * 152;
+            var op = flags_positional(_df_spec, i);
+            if (load64(st + 144) == 0) {
+                #ifdef CYRIUS_TARGET_AGNOS
+                _df_point_agnos(op);
+                #endif
+                #ifndef CYRIUS_TARGET_AGNOS
+                var done: i64 = 0;
+                var fmt = load64(st + 24) & FS_S_IFMT;
+                if (fmt == FS_S_IFBLK || fmt == FS_S_IFCHR) { done = _df_device(op); }
+                if (done == 0) { _df_point(op, st); }
+                #endif
+            }
+            i = i + 1;
+        }
+    } else {
+        _df_filter();
+        # `-a` lists every mount; what was kept only tells which of them are covered.
+        var n = _df_kept_n;
+        if (_df_all == 1) { n = _df_mnt_n; }
+        while (i < n) {
+            var m = _df_mnt + i * DM_SZ;
+            if (_df_all == 0) { m = load64(_df_kept + i * 8); }
+            _df_row(m, 0, load64(m + DM_DIR), 1);
+            i = i + 1;
         }
     }
 
-    var mounts_pack = _df_load_mounts();
-    if (mounts_pack == 0) {
-        k_write( 2, "kriya df: error: cannot read /proc/self/mounts\n", 47);
-        return EXIT_FAILURE;
-    }
-    var mbuf = load64(mounts_pack);
-    var mused = load64(mounts_pack + 8);
-
-    # Resolve every operand to the mountpoint of the filesystem it lives on, BEFORE emitting,
-    # because longest-prefix is a property of the whole mount table and cannot be decided from
-    # one line at a time. An operand that does not exist is reported here (GNU does the same)
-    # and contributes no target, so it cannot silently select the wrong filesystem.
-    var op_mp = alloc(64 * 8);
-    var n_targets: i64 = 0;
-    var oi: i64 = 0;
-    while (oi < n_operands) {
-        var op = load64(operands_buf + oi * 8);
-        var canon = alloc(4096);
-        var rp = fs_realpath(op, FS_REALPATH_REQUIRE_ALL, canon, 4096);
-        if (rp < 0) {
-            # ⛔ THE REAL ERRNO, NOT A HARDCODED ENOENT. `fs_realpath` returns
-            # ENOTDIR, ELOOP and EACCES too, and reporting all of them as "no
-            # such file or directory" sends the reader looking for something
-            # that is right there — `df somefile/` is ENOTDIR, and the file
-            # exists. ⚠ It also violates architecture 001, which says the
-            # message slot is exactly what `errmsg_for` returns.
-            var errno = 0 - rp;
-            k_write( 2, "kriya df: ", 10);
-            k_write( 2, op, strlen(op));
-            k_write( 2, ": ", 2);
-            if (errmsg_is_known(errno) == 1) {
-                var em = errmsg_for(errno);
-                k_write( 2, em, strlen(em));
-            } else {
-                k_write( 2, "cannot resolve", 14);
-            }
-            k_write( 2, "\n", 1);
-            _df_any_failed = 1;
-        }
-        if (rp >= 0) {
-            var mp_out = alloc(1024);
-            if (_df_best_mp(mbuf, mused, canon, mp_out) >= 0) {
-                store64(op_mp + n_targets * 8, mp_out);
-                n_targets = n_targets + 1;
-            }
-        }
-        oi = oi + 1;
-    }
-
-    # Every operand failed to resolve => there is nothing to tabulate, and GNU prints the error
-    # alone with no header. Emitting a bare header here would read as "this filesystem is empty"
-    # rather than "that path does not exist".
-    if (n_operands > 0) {
-        if (n_targets == 0) { return EXIT_FAILURE; }
-    }
-
-    # ⛔ GNU HIDES DUPLICATE FILESYSTEMS AND kriya DID NOT. `filter_mount_list` in
-    # coreutils' df.c stats every mount point, groups by st_dev, and keeps one
-    # entry per device. kriya had no equivalent, so a bind mount, a Docker
-    # overlay, or any second mount of the same filesystem appeared twice:
-    #
-    #   mount --bind /home /tmp/bindtgt
-    #   GNU df   -> /tmp/bindtgt absent
-    #   kriya df -> /tmp/bindtgt present   (same st_dev as /)
-    #
-    # ⚠ This is the most likely mechanism behind the CI mount-set mismatch: no
-    # GNU rule excludes `devtmpfs` by TYPE — its dummy list has never contained
-    # it — so on a host where GNU hides /dev and kriya shows it, dedup is the
-    # only filter GNU has that kriya lacked.
-    #
-    # Tie-break follows GNU's observable outcome: shortest mount point wins,
-    # earliest line breaks a length tie. That keeps `/` over `/tmp/bindtgt`.
-    #
-    # ⚠ Default-listing only, like the pseudo-FS filter above it: naming a path
-    # explicitly is a request for THAT filesystem.
-    var suppress = alloc(_DF_MAX_MOUNTS * 8);
-    var n_lines: i64 = 0;
-    if (n_operands == 0) {
-        if (_df_all == 0) {
-            n_lines = _df_mark_duplicates(mbuf, mused, suppress);
-        }
-    }
-
-    # Walk lines. `line_no` indexes the same lines `_df_mark_duplicates` numbered.
-    var line_start: i64 = 0;
-    var li: i64 = 0;
-    var line_no: i64 = 0;
-    while (li < mused) {
-        if (load8(mbuf + li) == 10) {
-            # Line is mbuf[line_start..li]. Parse 3 fields: dev, mp, fs_type.
-            var p = line_start;
-            var dev_buf = alloc(1024);
-            var mp_buf  = alloc(1024);
-            var ft_buf  = alloc(64);
-            _df_decode_field(mbuf + p, dev_buf);
-            p = p + _df_skip_to_next_field(mbuf + p);
-            _df_decode_field(mbuf + p, mp_buf);
-            p = p + _df_skip_to_next_field(mbuf + p);
-            _df_decode_field(mbuf + p, ft_buf);
-
-            # Filter.
-            var keep: i64 = 1;
-            if (n_operands == 0) {
-                if (_df_all == 0) {
-                    if (line_no < n_lines) {
-                        if (load64(suppress + line_no * 8) == 1) { keep = 0; }
-                    }
-                }
-            }
-            # The pseudo-FS filter is a convenience for the no-operand listing only. Naming a
-            # path explicitly is an unambiguous request for THAT filesystem, so an operand
-            # bypasses the filter — otherwise `df /dev` would print a header and nothing.
-            if (n_operands == 0) {
-                if (_df_all == 0) {
-                    if (_df_is_pseudo_fs(ft_buf) == 1) { keep = 0; }
-                }
-            }
-            # -t / -x apply to an operand's file system too, as GNU's do.
-            if (keep == 1) {
-                if (_df_type_ok(ft_buf) == 0) { keep = 0; }
-            }
-            if (keep == 1) {
-                if (n_operands > 0) {
-                    keep = 0;
-                    var ti: i64 = 0;
-                    var mplen = strlen(mp_buf);
-                    while (ti < n_targets) {
-                        var tmp = load64(op_mp + ti * 8);
-                        if (strlen(tmp) == mplen) {
-                            if (_seq_bytes_eq(tmp, mp_buf, mplen) == 1) { keep = 1; ti = n_targets; }
-                        }
-                        ti = ti + 1;
-                    }
-                }
-            }
-            if (keep == 1) {
-                var st[STATFS_BUFSZ];
-                var sr = _df_statfs(mp_buf, &st);
-                if (sr == 0) {
-                    var f_blocks = load64(&st + STATFS_BLOCKS);
-                    if (_df_all == 0) {
-                        if (n_operands == 0) {
-                            if (f_blocks == 0) { keep = 0; }
-                        }
-                    }
-                    if (keep == 1) {
-                        # ⚠ The header waits for the first row: GNU prints none when a filter
-                        # leaves nothing to list.
-                        if (_df_rows == 0) { _df_emit_header(); }
-                        _df_emit_row(dev_buf, mp_buf, ft_buf, &st);
-                        _df_rows = _df_rows + 1;
-                    }
-                }
-            }
-            line_start = li + 1;
-            line_no = line_no + 1;
-        }
-        li = li + 1;
-    }
-    if (_df_rows == 0) {
+    if (vec_len(_df_rows) > 1) { _df_print(); }
+    elif (_df_any_failed == 0) {
         k_write( 2, "kriya df: no file systems processed\n", 36);
         return EXIT_FAILURE;
     }
@@ -934,7 +883,7 @@ fn df_help_declare(): i64 {
     help_begin("df", "Report filesystem disk space usage.",
       "df [OPTIONS] [FILE...]");
     help_positional(0, HELP_POS_UNBOUNDED, "FILE");
-    help_operands("With no operand, every mounted filesystem is listed. An operand resolves to the filesystem CONTAINING it, by longest mountpoint prefix. -t TYPE lists only filesystems of TYPE and -x TYPE never lists them; both repeat and apply to operands too. ⚠ This is GNU's -t, not XSI's argument-less -t (ADR 0028).");  #skip-lint
+    help_operands("With no operand, every mounted filesystem is listed. An operand stands for the filesystem that holds it; a mounted device, for the one on it. -t TYPE lists only filesystems of TYPE and -x TYPE never lists them; both repeat and apply to operands too. ⚠ This is GNU's -t, not XSI's argument-less -t (ADR 0028).");  #skip-lint
     help_exit(1, "an operand could not be resolved, or -t / -x left no filesystem to list");
     help_example("df");
     help_example("df -h /home");

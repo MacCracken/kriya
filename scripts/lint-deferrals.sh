@@ -47,6 +47,17 @@ for f in src/main.cyr src/lib/*.cyr src/cmd/*.cyr; do
     fi
 done
 
+# ⛔ A TEST THAT COULD NOT FAIL (1.9.5). Under `set -e` a failing command ends the `$( )` it is in, so
+# `$(cmd; echo $?)` is empty, and an assertion that two of them agree compares nothing with nothing.
+# Write `$(cmd && echo 0 || echo $?)`.
+for f in $(grep -l '^set -e' scripts/*.sh); do
+    out=$(grep -nE '; *echo \$\?\)' "$f" | grep -vE '^[0-9]+: *#' || true)
+    if [ -n "$out" ]; then
+        fail=$((fail + 1))
+        printf '%s: under set -e this is empty when the command fails\n%s\n' "$f" "$out" >&2
+    fi
+done
+
 # ⛔ A CROSS-REFERENCE THAT POINTS AT NOTHING IS WORSE THAN NONE — it satisfies
 # the linter while telling a reader to go look somewhere that will not answer
 # them. Every `roadmap N.N.N` written into the source must name a real entry.
@@ -84,6 +95,31 @@ missing=$(
         grep -q "$m —" docs/development/lessons.md || echo "$m"
       done
 )
+# ⭐ AND THE DOCUMENTS, for a slot that has closed (1.9.5). ADRs, architecture notes, guides and the
+# benchmarks say what is open NOW, and ten of them named slots that had shipped up to a year before.
+# Not state.md, the audits or the CHANGELOG, which are history. Lines are joined, since a citation
+# can be split across two.
+closed=$(
+  for f in docs/adr/*.md docs/architecture/*.md docs/guides/*.md docs/benchmarks.md README.md CLAUDE.md; do
+    [ -f "$f" ] || continue
+    tr '\n' ' ' < "$f" | tr -s ' ' | grep -oE 'roadmap [0-9]+\.[0-9]+\.[0-9]+' | sed 's/^roadmap //' | sort -u \
+      | while read -r ver; do
+          grep -q "\*\*$ver —" docs/development/roadmap.md || echo "$ver in $f"
+        done
+  done
+)
+# Two functions of one name are a warning of the compiler's, printed among its notes by a build that says OK:
+# the later one wins and the other is dead (`k_umask`, 1.9.5).
+twice=$(grep -hoE '^fn [A-Za-z0-9_]+' -r src | sort | uniq -d | grep -vx 'fn main' || true)
+if [ -n "$twice" ]; then
+    printf 'defined more than once in src/: %s\n' "$(printf '%s' "$twice" | tr '\n' ' ')" >&2
+    fail=$((fail + 1))
+fi
+if [ -n "$closed" ]; then
+    printf 'roadmap slots cited in docs/ that are not open:\n' >&2
+    printf '%s\n' "$closed" | sed 's/^/    /' >&2
+    fail=$((fail + 1))
+fi
 if [ -n "$missing" ]; then
     printf 'dangling roadmap references (no such entry in docs/development/roadmap.md):\n' >&2
     printf '%s\n' "$missing" | sed 's/^/    /' >&2

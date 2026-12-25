@@ -12,6 +12,9 @@ fn cmd_true(start: i64): i64 {
 fn true_help_declare(): i64 {
     help_begin("true", "Do nothing, successfully.",
       "true [ignored...]");
+    help_exit(0, "always, but for the two below");
+    help_exit(1, "--help or --version could not be written");
+    help_exit(2, "an unknown --help=FORMAT");
     help_positional(0, HELP_POS_UNBOUNDED, "IGNORED");
     help_no_options();
     help_example("true && echo ok");

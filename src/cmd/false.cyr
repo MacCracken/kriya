@@ -1,7 +1,15 @@
 # false — POSIX `false(1)`: do nothing, exit 1.
 # Args ignored per POSIX.
+#
+# ⚠ `--help` AND `--version` EXIT 1 TOO, as GNU's do (1.9.5): POSIX has false fail always, and
+# `false "$x"` should not depend on what `$x` holds. `--help=json` is kriya's own, for programs that
+# ask every utility the same question, and answers with 0 (ADR 0002).
 fn cmd_false(start: i64): i64 {
     false_help_declare();
+    if (kriya_argv_count() - start == 1) {
+        if (streq(kriya_arg(start), "--help") == 1) { help_render(0); return EXIT_FAILURE; }
+        if (streq(kriya_arg(start), "--version") == 1) { help_render_version(); return EXIT_FAILURE; }
+    }
     help_if_sole(0, start);
     return EXIT_FAILURE;
 }
@@ -12,8 +20,11 @@ fn cmd_false(start: i64): i64 {
 fn false_help_declare(): i64 {
     help_begin("false", "Do nothing, unsuccessfully.",
       "false [ignored...]");
+    help_exit(2, "an unknown --help=FORMAT");
     help_positional(0, HELP_POS_UNBOUNDED, "IGNORED");
     help_no_options();
+    help_exit(0, "only for --help=json");
+    help_exit(1, "always, --help and --version included");
     help_example("false || echo failed");
     return 0;
 }

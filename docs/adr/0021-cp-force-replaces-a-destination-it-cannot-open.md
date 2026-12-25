@@ -1,6 +1,6 @@
 # 0021 — `cp -f` replaces a destination it cannot open
 
-**Status**: Accepted
+**Status**: Accepted; amended at 1.9.5 (how the file is replaced) and by [ADR 0024](0024-cp-and-mv-resolve-force-interactive-and-no-clobber-as-gnu-does.md) (`-f` does not cancel `-i`)
 **Date**: 2026-09-22
 
 ## Context
@@ -41,9 +41,13 @@ GNU's `--force` does:
 - `-v` reports it with GNU's wording, `removed 'DST'`, after the `'SRC' -> 'DST'` line, the order GNU
   uses.
 
-The same rule covers both copy paths (`_cp_one` for an operand, `_cp_file_at` for each entry of a
+The same rule covered both copy paths there were then (`_cp_one` for an operand, `_cp_file_at` for each entry of a
 `-R` walk). It absorbs the one case kriya already retried: a symlink destination that `O_NOFOLLOW`
 refused.
+
+**Amended at 1.9.5.** The new file is made beside the old one and renamed over it, so the name exists throughout, and
+a copy that fails leaves the old file. The rule about which failures allow it is the one above. There is one copy path
+now (`_cp_make`), and `mv` across file systems replaces every destination this way.
 
 ## Consequences
 
@@ -56,13 +60,9 @@ refused.
   keeps the old bytes. The new file is owned by whoever ran `cp`, with the source's mode, where an
   in-place overwrite keeps the old inode's owner and mode. GNU behaves the same; it is stated here
   because it is the part a caller might not expect.
-- **Negative** — not atomic. Between the unlink and the create, the name does not exist, as with GNU.
-  A caller who needs the name to exist throughout wants a copy to a temporary name followed by a
-  rename, which is `install`'s shape, not `cp`'s.
+- **Negative, until 1.9.5** — not atomic: between the unlink and the create, the name did not exist, as with GNU.
 - **Neutral** — `-b` is unaffected: a backup renames the destination away before the open, so there is
-  nothing left to remove. This path never prompts, because in kriya `-f` skips `-i`'s prompt
-  (CLAUDE.md: "`-f` overrides"). ⚠ That is itself a pre-existing divergence, not something this ADR
-  decides: GNU's `cp -fi` still asks.
+  nothing left to remove.
 
 ## Alternatives considered
 
@@ -72,6 +72,6 @@ refused.
 - **Retry on EACCES only.** Rejected. ETXTBSY, replacing a binary that is running, is the case
   install-like scripts meet most. GNU retries on every failure except ENOENT, and a narrower rule
   would be a divergence that looks like a bug.
-- **Write to a temporary name and rename over the destination.** Rejected for `cp`. It is atomic, but
+- **Write to a temporary name and rename over the destination, always.** Rejected for `cp`. It is atomic, but
   it changes the success path too: every overwrite becomes a new inode, and a hard-linked destination
   would never be updated in place. That is `install`'s contract, and `cp` has never had it.

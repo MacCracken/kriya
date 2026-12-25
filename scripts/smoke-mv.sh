@@ -287,6 +287,26 @@ elif [ -d /dev/shm ] && [ "$TMP_DEV" != "$SHM_DEV" ]; then
     expect_eq "ADR 0009 (file): dest kept"       "yes" "$([ -f "$WORK/adr9_file" ] && echo yes || echo no)"
     chmod 755 "$RF/ro" 2>/dev/null || true
     rm -rf "$RF"
+
+    # A directory just moved there is not replaced by a backup.
+    RH=/dev/shm/kriya-mv-bdir.$$
+    rm -rf "$RH" bd; mkdir -p "$RH/x" bd/x~ bd/x; echo A > bd/x/in; echo ORIG > "$RH/x/o"
+    "$BIN" mv -b bd/x~ bd/x "$RH" 2>/dev/null || true
+    expect_eq "mv -b x~ x, empty directories, across" "in x x~ o" \
+        "$(cd "$RH" && echo $(ls x) $(ls -d x x~) $(ls x.~1~))"
+    rm -rf "$RH" bd
+
+    # ⛔ And a copy that FAILED is taken away, the directories in it that nobody may write to as well (1.9.5).
+    RG=/dev/shm/kriya-mv-adr9g.$$
+    rm -rf "$RG"; mkdir -p frag/a/ro frag/b/ro
+    for _f in a/ro/f a/ro/g b/ro/f; do echo x > "frag/$_f"; done
+    echo no > frag/a/shut; echo no > frag/b/shut; chmod 0 frag/a/shut frag/b/shut; chmod 555 frag/a/ro frag/b/ro
+    rc=0; _e=$("$BIN" mv frag "$RG" 2>&1) || rc=$?
+    expect_eq "a failed mv of read-only directories" "1 2 no" \
+        "$rc $(echo "$_e" | wc -l) $([ -e "$RG" ] && echo yes || echo no)"
+    expect_eq "...and the source is whole" "555 555 3" \
+        "$(stat -c %a frag/a/ro frag/b/ro | paste -sd' ' -) $(cat frag/?/ro/* | wc -l)"
+    chmod -R u+rwx frag; rm -rf frag
 else
     echo "skip: /tmp and /dev/shm share a filesystem — ADR 0009 cases not exercised"
 fi

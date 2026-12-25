@@ -140,7 +140,7 @@ expect_eq "-a new file content"     "x" "$(cat brand_new)"
 sigint_survives() {   # sigint_survives <cmd...> -> prints yes/no
     python3 - "$@" <<'PYEOF' 2>/dev/null || echo "unavailable"
 import os, signal, subprocess, sys, tempfile, time
-d = tempfile.mkdtemp(); r, w = os.pipe()
+d = tempfile.mkdtemp(dir="."); r, w = os.pipe()
 def pre():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -217,16 +217,16 @@ expect_eq "...and the open failure names its own" "1" \
 # the EPIPE discount AND the write-net forgive each left the suite fully green.
 # ⚠ A closed-reader pipe is not constructible in portable `sh`, which is exactly
 # why the coverage was missing.
-oe_pipe() {   # oe_pipe <flag...> -> "<rc>:<lines>:<got-good>"
-    python3 - "$BIN" "$@" <<'PYEOF' 2>/dev/null || echo "unavailable"
+pipe_run() {   # pipe_run <ignore|default> <tee command...> -> "<rc>:<lines>:<got-good>"
+    python3 - "$@" <<'PYEOF' 2>/dev/null || echo "unavailable"
 import os, signal, subprocess, sys, tempfile
-d = tempfile.mkdtemp(); good = os.path.join(d, "good")
+d = tempfile.mkdtemp(dir="."); good = os.path.join(d, "good")
 r, w = os.pipe()
 def pre():
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN if sys.argv[1] == "ignore" else signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-p = subprocess.Popen([sys.argv[1], "tee"] + sys.argv[2:] + [good], stdin=subprocess.PIPE,
-                     stdout=w, stderr=subprocess.PIPE, preexec_fn=pre)
+p = subprocess.Popen(sys.argv[2:] + [good], stdin=subprocess.PIPE, stdout=w, stderr=subprocess.PIPE,
+                     preexec_fn=pre)
 os.close(w); os.close(r)
 try: _, err = p.communicate(input=b"payload\n" * 200, timeout=10)
 except subprocess.TimeoutExpired: p.kill(); err = b"hung"
@@ -235,6 +235,8 @@ except OSError: g = "no"
 print("%s:%s:%s" % (p.returncode, len(err.decode(errors="replace").strip().splitlines()), g))
 PYEOF
 }
+oe_pipe()  { pipe_run default "$BIN" tee "$@"; }
+gnu_pipe() { pipe_run default tee "$@"; }
 if [ "$(oe_pipe)" = "unavailable" ]; then
     echo "skip: no python3 — the closed-pipe half of the matrix is unverified"
 else
@@ -249,26 +251,57 @@ else
     expect_eq "warn: diagnosed, keeps going, exit 1" "1:1:yes" "$(oe_pipe --output-error=warn)"
     expect_eq "exit: diagnosed, stops, exit 1"       "1:1:no"  "$(oe_pipe --output-error=exit)"
     # ⭐ And GNU agrees on all six, which is the point of the table.
-    gnu_pipe() { PATH_BIN=tee; python3 - "$@" <<'PYEOF' 2>/dev/null || echo "unavailable"
-import os, signal, subprocess, sys, tempfile
-d = tempfile.mkdtemp(); good = os.path.join(d, "good")
-r, w = os.pipe()
-def pre():
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL); signal.signal(signal.SIGINT, signal.SIG_DFL)
-p = subprocess.Popen(["tee"] + sys.argv[1:] + [good], stdin=subprocess.PIPE, stdout=w,
-                     stderr=subprocess.PIPE, preexec_fn=pre)
-os.close(w); os.close(r)
-try: _, err = p.communicate(input=b"payload\n" * 200, timeout=10)
-except subprocess.TimeoutExpired: p.kill(); err = b"hung"
-try: g = "yes" if os.path.getsize(good) > 0 else "no"
-except OSError: g = "no"
-print("%s:%s:%s" % (p.returncode, len(err.decode(errors="replace").strip().splitlines()), g))
-PYEOF
-    }
     for m in "" "-p" "--output-error=warn" "--output-error=warn-nopipe" "--output-error=exit" "--output-error=exit-nopipe"; do
         # shellcheck disable=SC2086
         expect_eq "GNU parity on the pipe half [$m]" "$(gnu_pipe $m)" "$(oe_pipe $m)"
     done
+
+    # 1.9.5: the last of -p and --output-error stands, whichever that is.
+    expect_eq "--output-error=warn -p: -p stands"  "0:0:yes" "$(oe_pipe --output-error=warn -p)"
+    expect_eq "-p --output-error=warn: warn stands" "1:1:yes" "$(oe_pipe -p --output-error=warn)"
+    # ⚠ Started with SIGPIPE ignored, as under `nohup`-like wrappers and some CI runners, plain tee
+    # meets the EPIPE itself. It is what the signal would have said: silent, and no failure.
+    expect_eq "default, SIGPIPE already ignored"   "0:0:yes" "$(pipe_run ignore "$BIN" tee)"
+    expect_eq "...as GNU"                          "0:0:yes" "$(pipe_run ignore tee)"
+    expect_eq "warn, SIGPIPE already ignored"      "1:1:yes" "$(pipe_run ignore "$BIN" tee --output-error=warn)"
+
+    # ⛔ A READER THAT LEFT WHILE THERE WAS NOTHING TO WRITE WENT UNNOTICED: `tail -f log | tee -p | head
+    # -1` stayed until the log's next line. idle_run: standard input stays open and silent, and the
+    # reader reads one line and goes. Prints the exit status, or "waits".
+    idle_run() {   # idle_run <tee args...>
+        python3 - "$BIN" tee "$@" <<'PYEOF' 2>/dev/null
+import os, subprocess, sys
+r, w = os.pipe()
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=w, stderr=subprocess.DEVNULL)
+os.close(w); p.stdin.write(b"x\n"); p.stdin.flush(); os.read(r, 10); os.close(r)
+try: print(p.wait(2))
+except subprocess.TimeoutExpired: p.kill(); print("waits")
+PYEOF
+    }
+    expect_eq "-p ends when its reader does"        "0"     "$(idle_run -p)"
+    expect_eq "exit-nopipe does too"                "0"     "$(idle_run --output-error=exit-nopipe)"
+    expect_eq "-p with a file goes on for the file" "waits" "$(idle_run -p idle.out)"
+    expect_eq "warn waits for the next write"       "waits" "$(idle_run --output-error=warn)"
+
+    # ⛔ A PIPE THAT SOMEBODY MADE NON-BLOCKING ENDED THE OUTPUT when it was full: *resource temporarily
+    # unavailable*, and the rest of a megabyte was gone. The reader here is late by 0.3 s.
+    expect_eq "a full non-blocking pipe is waited for" "True True 0 b''" "$(python3 - "$BIN" <<'PYEOF'
+import fcntl, os, subprocess, sys, threading, time
+r, w = os.pipe(); fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
+data = os.urandom(1 << 20)
+p = subprocess.Popen([sys.argv[1], "tee", "nb.out"], stdin=subprocess.PIPE, stdout=w, stderr=subprocess.PIPE)
+os.close(w)
+t = threading.Thread(target=lambda: (p.stdin.write(data), p.stdin.close())); t.start()
+time.sleep(0.3)
+got = b""
+while True:
+    b = os.read(r, 65536)
+    if not b: break
+    got += b
+t.join()
+print(got == data, open("nb.out", "rb").read() == data, p.wait(), p.stderr.read())
+PYEOF
+)"
 fi
 
 # --- ADR 0002: --output-error REQUIRES its value --------------------------
@@ -279,6 +312,25 @@ expect_exit "a bare --output-error is a usage error" 2 "$BIN" tee --output-error
 expect_exit "an unknown mode is too"                 2 "$BIN" tee --output-error=bogus
 expect_eq "...and the message names the modes" "1" \
           "$(printf x | "$BIN" tee --output-error=bogus 2>&1 >/dev/null | grep -c 'warn-nopipe')"
+
+# --- 1.9.5: what else ends a tee, and what it is called with ------------------
+# ⛔ `exit` WENT ON AFTER AN OUTPUT THAT DID NOT OPEN: the other files were made and written, exit 1.
+open_fail() {   # open_fail <flag> -> "<rc>:<standard output>:<files there are>"
+    rm -rf of; mkdir of
+    _rc=0; _o=$(echo hi | "$BIN" tee "$1" of/a of/no/x of/b 2>/dev/null) || _rc=$?
+    echo "$_rc:$_o:$(ls of | tr '\n' ' ')"
+}
+expect_eq "exit: stops at an open failure"        "1::a "     "$(open_fail --output-error=exit)"
+expect_eq "exit-nopipe: as well"                  "1::a "     "$(open_fail --output-error=exit-nopipe)"
+expect_eq "warn: goes on without it"              "1:hi:a b " "$(open_fail --output-error=warn)"
+expect_exit "an empty mode is a usage error"         2 sh -c "'$BIN' tee --output-error= </dev/null"
+expect_exit "a prefix of two modes is too"           2 sh -c "'$BIN' tee --output-error=e </dev/null"
+expect_exit "a prefix of one is refused (ADR 0002)"  2 sh -c "echo x | '$BIN' tee --output-error=warn-n >/dev/null"
+expect_exit "a bad mode before a good one is too"    2 sh -c "'$BIN' tee --output-error=x --output-error=warn </dev/null"
+expect_exit "...and before -p"                       2 sh -c "'$BIN' tee --output-error=x -p </dev/null"
+# ⛔ WITH STANDARD OUTPUT CLOSED, the first file was opened AS standard output, and got everything twice.
+rc=0; echo once | "$BIN" tee closed.out >&- 2>/dev/null || rc=$?
+expect_eq "standard output closed: one copy, and a failure" "1 once" "$rc $(cat closed.out)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

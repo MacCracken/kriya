@@ -250,7 +250,7 @@ expect_exit "-S \\c in double quotes"  2 "$BIN" env -i -S 'A="x\cy"'
 expect_exit "-S no value"              2 "$BIN" env -S
 expect_exit "--split-string no value"  2 "$BIN" env --split-string
 err=$("$BIN" env -i -S "A='x" 2>&1 >/dev/null || true)
-expect_eq "-S error is GNU's text" "kriya env: no terminating quote in -S string" "$err"
+expect_eq "-S error is GNU's text" "kriya env: error: no terminating quote in -S string" "$err"
 
 # The words re-enter option parsing where -S stood.
 out=$("$BIN" env -S '-i A=1')
@@ -335,6 +335,111 @@ if [ -x /bin/sh ] || [ -x /usr/bin/sh ]; then
 else
     echo "skip: no sh in /bin or /usr/bin — the unset-PATH default is unexercised"
 fi
+
+# --- 1.9.5 ------------------------------------------------------------------
+
+# fail NAME STATUS MESSAGE ARGS...: refused, with exactly this said, and nothing on stdout.
+fail() {
+    _n=$1; _s=$2; _m=$3; shift 3
+    _k=0; "$BIN" env "$@" > f.out 2> f.err || _k=$?
+    expect_eq "env $_n" "$_s|kriya env: $_m|" "$_k|$(cat f.err)|$(cat f.out)"
+}
+# ⛔ The options were read by a loop of env's own, in words and shapes of its own (ADR 0002).
+fail "with an unknown letter"  2 "error: unknown option '-Z'"  -Z
+fail "with one in a cluster"   2 "error: unknown option '-Z'"  -iZ
+fail "with an unknown long"    2 "error: unknown option '--bogus'" --bogus
+fail "--unset with no value"   2 "error: option '--unset' requires a value" --unset
+fail "-u with no value"        2 "error: option '-u' requires a value" -u
+fail "--null=x"                2 "error: option '--null' does not take a value" --null=x
+
+# ⛔ A REQUEST THAT CANNOT BE CARRIED OUT IS REFUSED, as in GNU. No variable is named `A=B` or
+# nothing, and -0 has nothing to print when there is a COMMAND; each was dropped, and the command run.
+fail "-u A=B"        2 "error: cannot unset 'A=B'"  -u A=B true
+fail "-uA=B"         2 "error: cannot unset 'A=B'"  -uA=B true
+fail "--unset=A=B"   2 "error: cannot unset 'A=B'"  --unset=A=B true
+fail "-u ''"         2 "error: cannot unset ''"     -u '' true
+fail "--unset="      2 "error: cannot unset ''"     --unset= true
+fail "-0 COMMAND"    2 "error: cannot specify --null (-0) with a command" -0 echo hi
+fail "--null in -S, then a COMMAND" 2 "error: cannot specify --null (-0) with a command" -S '-0 A=1' echo hi
+for _a in "-u A=B true" "-u= true" "-0 true"; do
+    # shellcheck disable=SC2086
+    _g=0; env $_a >/dev/null 2>&1 || _g=$?
+    expect_eq "env $_a: GNU refuses it too" "125" "$_g"
+done
+expect_eq "env -i -u A=B B=1: -i leaves nothing to unset" "$(env -i -u A=B B=1)" "$("$BIN" env -i -u A=B B=1 2>&1 || true)"
+expect_eq "-0 with assignments alone prints" "$(env -i -0 A=1 B=2 | od -c)" "$("$BIN" env -i -0 A=1 B=2 | od -c)"
+
+# ⛔ EVERY entry of the name goes. An environment can hold a name twice (execve takes what it is
+# given), and `env -u LD_PRELOAD cmd` passed on the second. Entries with no `=`, or with nothing
+# before it, are the caller's too, and were dropped.
+if command -v python3 >/dev/null 2>&1; then
+    cat > rawenv.py <<'X'
+# rawenv.py ENTRY... -- COMMAND...: run COMMAND with exactly these environment entries.
+import ctypes, sys
+i = sys.argv.index('--')
+def vec(l):
+    return (ctypes.c_char_p * (len(l) + 1))(*[x.encode() for x in l], None)
+c = sys.argv[i + 1:]
+ctypes.CDLL(None).execve(c[0].encode(), vec(c), vec(sys.argv[1:i]))
+sys.exit('execve failed')
+X
+    GNU=$(command -v env)
+    raw() {
+        _n=$1; shift
+        expect_eq "env $_n, over A=1 X=1 A=2 noeq =weird X=2 A=3" \
+            "$(python3 -I rawenv.py A=1 X=1 A=2 noeq =weird X=2 A=3 -- "$GNU" "$@")" \
+            "$(python3 -I rawenv.py A=1 X=1 A=2 noeq =weird X=2 A=3 -- "$BIN" env "$@")"
+    }
+    raw "alone"
+    raw "-u A"             -u A
+    raw "-u X -u A"        -u X -u A
+    raw "-u A, to a command" -u A "$GNU"
+    raw "-u A A=9"         -u A A=9
+    raw "-u noeq"          -u noeq
+    raw "B=1, to a command"  B=1 "$GNU"
+else
+    echo "skip: no python3 -- the raw environments are not exercised"
+fi
+# A token with a `=` is an assignment even with nothing before it, as in GNU, never the COMMAND.
+expect_eq "env =x prints it" "$(env -i A=1 =x)" "$("$BIN" env -i A=1 =x 2>&1 || true)"
+expect_eq "env =x passes it on" "$(env -i =x "$(command -v env)")" "$("$BIN" env -i =x "$(command -v env)" 2>&1 || true)"
+# A `-` right after `--` is still -i.
+expect_eq "env -- - A=1" "$(env -- - A=1)" "$("$BIN" env -- - A=1 2>&1 || true)"
+expect_eq "env -- A=1 - is a command named '-'" "127" "$(_k=0; "$BIN" env -- A=1 - 2>/dev/null >&2 || _k=$?; echo $_k)"
+
+# --help and --version are options like the rest: after others, never after the COMMAND, never as
+# an option's value.
+for _a in --help --version; do
+    expect_eq "env -i $_a"     "$("$BIN" env $_a)"  "$("$BIN" env -i $_a 2>&1 || true)"
+    expect_eq "env -u X $_a"   "$("$BIN" env $_a)"  "$("$BIN" env -u X $_a 2>&1 || true)"
+    expect_eq "env COMMAND $_a is the command's" "$_a" "$("$BIN" env "$SH" -c 'echo "$1"' sh $_a 2>&1 || true)"
+    expect_eq "env -u $_a is a name" "A=1" "$("$BIN" env -i -u $_a A=1 2>&1 || true)"
+done
+
+# ⛔ THE ENVIRONMENT IS THE PROCESS'S OWN, not what /proc/self/environ says: with no /proc, or no
+# descriptor to open it with, env printed nothing, exit 0, and ran its command with nothing.
+expect_eq "env with no descriptor to spare" "MARK=1" \
+    "$(sh -c 'ulimit -n 3; MARK=1 exec "$@"' sh "$BIN" env 2>&1 | sed -n '/^MARK=/p')"
+# ⚠ The command is a static binary: a shared one has no descriptor to load its libraries with.
+expect_eq "...and its command's environment" "MARK=1" \
+    "$(sh -c 'ulimit -n 3; MARK=1 exec "$@"' sh "$BIN" env "$BIN" env 2>&1 | sed -n '/^MARK=/p')"
+
+# The exit status of a COMMAND that does not run: 127 when it is not there, 126 when it is.
+: > noex; printf 'echo "script $*"\n' > nohash; chmod +x nohash; mkdir adir p1 p2
+printf '#!%s\necho p2\n' "$SH" > p2/tool; chmod +x p2/tool; : > p1/tool
+printf '#!%s\n' /nonexistent/sh > badsh; chmod +x badsh
+for _a in ./noex ./noex/x ./adir ./nosuch ./badsh ./nohash; do
+    _g=0; _go=$(env "$_a" a 2>/dev/null) || _g=$?
+    _k=0; _ko=$("$BIN" env "$_a" a 2>/dev/null) || _k=$?
+    expect_eq "env $_a (exit|stdout)" "$_g|$_go" "$_k|$_ko"
+done
+for _a in p1:p2 p1 noex:p2 noex:nodir p1:nodir nodir:p1 nodir; do
+    _g=0; _go=$(env PATH="$_a" tool 2>/dev/null) || _g=$?
+    _k=0; _ko=$("$BIN" env PATH="$_a" tool 2>/dev/null) || _k=$?
+    expect_eq "env PATH=$_a tool (exit|stdout)" "$_g|$_go" "$_k|$_ko"
+done
+# -C: the directory is named as every other message names one.
+fail "-C to a directory that is not there" 125 "cannot change directory to 'no dir': no such file or directory" -C 'no dir' true
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

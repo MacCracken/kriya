@@ -272,6 +272,8 @@ rx_same "-iregex [b-B] mixed range"  . $RXB -iregex '.*[b-B].*'
 rx_same "-iregex [a-B] mixed range"  . $RXB -iregex '.*[a-B].*'
 rx_same "-iregex [A-c] mixed range"  . $RXB -iregex '.*[A-c].*'
 rx_same "-iregex [B-{] translation"  . $RXB -iregex '.*[B-{].*'
+rx_same "-iregex [=b=] (1.9.5)"      . $RXB -iregex '.*[[=b=]].*'
+rx_same "-iregex [.b.]-c (1.9.5)"    . -regextype posix-extended -iregex '.*[[.b.]-c].*'
 
 # ⚠ Compared by EXIT CLASS, not by output: both refuse these, but the wording
 # differs ("find: failed to compile ..." vs "kriya find: -iregex has an invalid
@@ -677,7 +679,7 @@ f17_err "-H: an unsearchable starting point is not"    -H r17/t/lin
 chmod 755 r17/locked
 # ⚠ A readable directory that cannot be searched (chmod 600): the listing is
 # GNU's; the ERRORS are not — GNU stats only what a test needs (`d_type`), so it
-# reports the subdirectory alone where kriya reports every entry (roadmap 1.10.6).
+# reports the subdirectory alone where kriya reports every entry.
 mkdir -p r17/dnx/in && : > r17/dnx/q && chmod 600 r17/dnx
 f17_same "an unsearchable directory's entries are listed" r17/dnx
 chmod 755 r17/dnx
@@ -786,6 +788,9 @@ del_same "'t/.' is EINVAL, as GNU"       t/. -delete
 _del_mk dg; _del_mk dk
 _g=0; (cd dg/t && find . -delete 2>/dev/null) || _g=$?
 _k=0; (cd dk/t && "$BIN" find . -delete 2>/dev/null) || _k=$?
+mkdir -p dk/t/z
+expect_eq "...and -delete is true of it" "./z ." "$(cd dk/t && echo $("$BIN" find . -delete -print))"
+rmdir dk/t/z 2>/dev/null || true
 expect_eq "-delete: a start of exactly '.' is emptied and kept" "$_g|$(_del_tree dg)" "$_k|$(_del_tree dk)"
 _del_mk dg; _del_mk dk; chmod 555 dg/t/a dk/t/a
 _g=0; _go=$(cd dg && find t -delete 2>&1 | wc -l) || _g=$?
@@ -810,11 +815,31 @@ expect_eq "-delete -H on a symlink start: refused, the target keeps its file" "1
 _k=0; (cd dk && "$BIN" find rl -delete >/dev/null 2>&1) || _k=$?
 expect_eq "-delete on a symlink start under -P: the link goes, the target stays" \
     "0|keep|absent" "$_k|$(ls dk/real)|$( [ -L dk/rl ] && echo present || echo absent)"
+# ⛔ 1.9.5: EVERY SPELLING THAT GOES THROUGH A SYMLINK, not only a trailing slash. The kernel
+# follows `link` in `link/.` and in `link/..`, so the tree emptied is not the one the name shows:
+# with conf -> /etc, `find conf/.. -delete` emptied `/`.
+mkdir -p dk/other/deep; echo x > dk/other/precious; ln -s other/deep dk/dl; ln -s real dk/rl
+for _s in rl/. rl/./ rl/./. rl//. dl/.. dl/../ dl/../. dl/../deep/..; do
+    _k=0; _ke=$(cd dk && "$BIN" find "$_s" -delete 2>&1) || _k=$?
+    expect_eq "-delete '$_s' (through a symlink): refused, the targets keep their files" \
+        "1|kriya find: $_s: names a directory through a symlink: -delete refuses it (ADR 0010)|keep|deep precious" \
+        "$_k|$_ke|$(ls dk/real)|$(ls dk/other | tr '\n' ' ' | sed 's/ $//')"
+done
+_k=0; (cd dk && "$BIN" find -H dl/.. -delete >/dev/null 2>&1) || _k=$?
+expect_eq "-delete -H 'dl/..': refused too" "1|deep precious" "$_k|$(ls dk/other | tr '\n' ' ' | sed 's/ $//')"
+# ...and only through a symlink. `..` out of a real directory names what it shows.
+mkdir -p dk/ok/a/b; : > dk/ok/f
+_k=0; (cd dk && "$BIN" find ok/a/.. -mindepth 1 -delete >/dev/null 2>&1) || _k=$?
+expect_eq "-delete 'ok/a/..' of real directories is taken" "0|" "$_k|$(ls dk/ok)"
 # ADR 0004, with -maxdepth 0 as a seatbelt: a regression could at most try rmdir("/").
 _k=0; "$BIN" find / -maxdepth 0 -delete >/dev/null 2>&1 || _k=$?
 expect_eq "-delete refuses '/' (ADR 0004)" "2" "$_k"
 _k=0; (cd / && "$BIN" find . -maxdepth 0 -delete >/dev/null 2>&1) || _k=$?
 expect_eq "-delete refuses '.' when the cwd is '/'" "2" "$_k"
+if [ -d /proc/self/root/. ]; then                          # by its identity: no text says it is `/`
+    _k=0; "$BIN" find /proc/self/root/. -maxdepth 0 -delete >/dev/null 2>&1 || _k=$?
+    expect_eq "-delete refuses '/' by another name" "2" "$_k"
+fi
 _del_mk dk
 _k=0; (cd dk && "$BIN" find t / -maxdepth 0 -delete >/dev/null 2>&1) || _k=$?
 expect_eq "-delete with a protected start refuses the WHOLE invocation" "2|present" \
@@ -853,6 +878,18 @@ xd_same "'/' stays '/'"                    / -maxdepth 0 -execdir echo {} \;
 xd_same "{} inside a word"                 t -name f -execdir echo a{}b \;
 xd_same "+ batches per directory"          t -execdir echo {} +
 xd_same "+ after a test"                   t -name '[fgh]' -execdir echo X {} +
+xd_same "+ of two starting points"         t t/a -maxdepth 0 -execdir echo {} +
+# ⛔ A batch has run by the time its directory is tested under -depth (1.9.5): the directories were kept.
+for _x in '-exec rmdir {} ;' '-empty -print -delete' '-print'; do
+    for _b in "$BIN find" find; do
+        rm -rf xd2; mkdir -p xd2/t/x/y xd2/t/z; touch xd2/t/x/1 xd2/t/x/2 xd2/t/x/y/3 xd2/t/z/4
+        # shellcheck disable=SC2086
+        _o=$(cd xd2 && set -f && $_b t -depth -type f -execdir rm {} + -o -type d $_x 2>&1; echo "rc $?")
+        if [ "$_b" = find ]; then expect_eq "-execdir rm {} + -o -type d $_x" "$_o|$(ls -R xd2)" "$_ko"
+        else _ko="$_o|$(ls -R xd2)"; fi
+    done
+done
+rm -rf xd2
 # GNU refuses a PATH that would let the tree choose the command; kriya too, at its usage code.
 for _c in dot trailing relative doubled; do
     case $_c in
@@ -879,6 +916,9 @@ if script -qec true /dev/null >/dev/null 2>&1; then
     expect_eq "-ok on a terminal prompts once per entry, GNU's '< CMD ... PATH > ? '" "3" "$_o"
     _o=$(cd xd && printf 'y\nn\nyes\n' | script -qec "'$BIN' find t -type f -ok echo RAN {} \\;" /dev/null 2>&1 | tr -d '\r' | grep -o 'RAN [^ ]*' | wc -l | tr -d ' ')
     expect_eq "-ok runs exactly the entries answered y/yes" "2" "$_o"
+    # One line is one answer, however long: the `yet` of `no, not yet` is not the next one.
+    _o=$(cd xd && printf 'no, not yet\nn\nn\n' | script -qec "'$BIN' find t -type f -ok echo RAN {} \\;" /dev/null 2>&1 | tr -d '\r' | grep -c '^RAN\|? RAN' || true)
+    expect_eq "-ok: the end of a long answer does not answer the next prompt" "0" "$_o"
     # ⚠ What the child READ goes to a file: the terminal echoes everything typed, so SECRET is in
     # script's transcript whatever the child does.
     rm -f xd/got
@@ -894,11 +934,13 @@ else
     echo "skip: no usable script(1) -- the -ok terminal cases are not exercised"
 fi
 # ⛔ The walk's directories are CLOEXEC (1.8.2): an -exec child inherited one per level.
+# ⚠ The shell lists its own, in one process: with `ls` in a pipeline the shell's pipe was at times
+# still open, in either list.
 if [ -d /proc/self/fd ]; then
     # shellcheck disable=SC2016
-    _g=$(cd xd && find t/a/b -name h -exec sh -c 'ls /proc/$$/fd | tr "\n" " "' \;)
+    _g=$(cd xd && find t/a/b -name h -exec sh -c 'cd /proc/$$/fd && echo *' \;)
     # shellcheck disable=SC2016
-    _k=$(cd xd && "$BIN" find t/a/b -name h -exec sh -c 'ls /proc/$$/fd | tr "\n" " "' \;)
+    _k=$(cd xd && "$BIN" find t/a/b -name h -exec sh -c 'cd /proc/$$/fd && echo *' \;)
     expect_eq "-exec's child inherits no walk descriptor (GNU's set)" "$_g" "$_k"
 fi
 
@@ -929,7 +971,7 @@ for _a in "-mtime '1 '" "-mtime x" "-mtime ''" "-mtime nan" "-mmin -nan" "-mtime
     _krc=0; eval "$BIN find d19t $_a" > /dev/null 2>&1 || _krc=$?
     expect_eq "find $_a refused" "2" "$_krc"
 done
-expect_eq "the overflow is named" "1" "$("$BIN" find d19t -mtime --1e300 2>&1 | grep -c 'arithmetic overflow while converting -1e300 days to a number of seconds' || true)"
+expect_eq "the overflow is named" "1" "$("$BIN" find d19t -mtime --1e300 2>&1 | grep -c "arithmetic overflow: too many days '-1e300'" || true)"
 
 # ⛔ 1.9.4: A -regex THAT GIVES UP DECIDES NOTHING. A backreference can run out of steps, and
 # read as "no match" that is TRUE under `!`: this -delete would have removed a file never tested.
@@ -941,6 +983,196 @@ rc=0; "$BIN" find rxg -type f ! -regex "$_rx" -delete 2> rxg.err || rc=$?
 expect_eq "find: -regex gives up: exit 1" "1" "$rc"
 expect_eq "find: -regex gives up: named" "1" "$(grep -c 'too many steps' rxg.err || true)"
 expect_eq "find: -regex gives up: the file is kept, the decided one goes" "$_n" "$(ls rxg)"
+
+# --- 1.9.5 ------------------------------------------------------------------
+
+# A command that cannot be started because there is no room for a process says so, and find
+# stops: every command after it would fail the same way, and under -delete each failure was a
+# "no" for the file. `ulimit -n 4` leaves no descriptor for the pipe the fork needs.
+mkdir -p x195/sub; echo a > x195/a; echo b > x195/b; echo c > x195/sub/c
+_try() { _k=0; _ke=$("$@" 2>&1 >/dev/null) || _k=$?; }
+for _a in "-exec echo {} ;" "-exec echo {} +" "! -exec false ; -delete"; do
+    # shellcheck disable=SC2086
+    _try sh -c 'ulimit -n 4; exec "$@"' sh "$BIN" find x195/a x195/b $_a
+    expect_eq "find $_a with no room for a process" \
+        "1|kriya find: cannot fork: too many open files|a b sub" "$_k|$_ke|$(ls x195 | tr '\n' ' ' | sed 's/ $//')"
+done
+
+# ⚠ The status of a command is lost when SIGCHLD is ignored, as under `trap '' CHLD` and some
+# service managers. ⛔ Every command then counted as failed, so `! -exec grep -q KEEP {} \; -delete`
+# took the files it was written to keep.
+# ⚠ `env --ignore-signal`, not `trap '' CHLD` in a shell: dash keeps SIGCHLD for itself, and a program
+# it starts then gets the default. The first case is that the signal really is ignored.
+_chld() { env --ignore-signal=CHLD "$@"; }
+expect_eq "SIGCHLD ignored: it is" "yes" \
+    "$(case $(_chld grep SigIgn /proc/self/status) in *[13579bdf]????) echo yes ;; esac)"
+rm -rf ch; mkdir ch; echo KEEP > ch/keep; echo no > ch/drop
+_k=0; _chld "$BIN" find ch -type f ! -exec grep -q KEEP {} \; -delete || _k=$?
+expect_eq "SIGCHLD ignored: -exec's status still decides what -delete takes" "0|keep" "$_k|$(ls ch)"
+expect_eq "SIGCHLD ignored: a -exec ; that succeeds is true" "ch/keep" "$(_chld "$BIN" find ch -type f -exec true {} \; -print)"
+_k=0; _ko=$(_chld "$BIN" find ch -type f -exec false {} \; -print) || _k=$?
+expect_eq "SIGCHLD ignored: a failing -exec ; is false" "0|" "$_k|$_ko"
+_k=0; _chld "$BIN" find ch -type f -exec false {} + || _k=$?
+expect_eq "SIGCHLD ignored: a failing -exec + is exit 1" "1" "$_k"
+
+# -type takes one letter and says which it was given. ⛔ Any other value was accepted and matched
+# as if it were some type: `-type z` was `false`, and `! -type F` true of every file.
+for _t in z F fd '' 'f '; do
+    _try "$BIN" find x195 -type "$_t"
+    expect_eq "-type '$_t' is refused" "2|kriya find: error: invalid argument to -type '$_t'" "$_k|$_ke"
+    _g=0; find x195 -type "$_t" >/dev/null 2>&1 || _g=$?
+    expect_eq "-type '$_t': GNU refuses it too" "1" "$_g"
+done
+
+# Usage errors have the shape of every other utility's (ADR 0002) and name the token.
+_try "$BIN" find x195 -bogus
+expect_eq "an unknown primary is named" "2|kriya find: error: unknown test, action or operator '-bogus'" "$_k|$_ke"
+_try "$BIN" find x195 -maxdepth x
+expect_eq "a bad argument is named" "2|kriya find: error: invalid argument to -maxdepth 'x'" "$_k|$_ke"
+_try "$BIN" find x195 -name
+expect_eq "a missing argument names the primary" "2|kriya find: error: missing argument to '-name'" "$_k|$_ke"
+_try "$BIN" find x195 -newer nope195
+expect_eq "-newer FILE that is not there: its name, and exit 1 as in GNU" \
+    "1|kriya find: nope195: no such file or directory" "$_k|$_ke"
+_g=0; find x195 -newer nope195 >/dev/null 2>&1 || _g=$?
+expect_eq "-newer FILE that is not there: GNU's exit" "1" "$_g"
+# --help and --version are taken where a primary could stand, as in GNU.
+expect_eq "find DIR --version" "$("$BIN" find --version)" "$("$BIN" find x195 --version 2>&1 || true)"
+expect_eq "find DIR --help" "$("$BIN" find --help)" "$("$BIN" find x195 -name a --help 2>&1 || true)"
+# ...and nowhere a primary's argument stands.
+expect_eq "-name --help is a pattern" "" "$("$BIN" find x195 -name --help 2>&1)"
+expect_eq "-exec's --version is the command's" "--version" "$("$BIN" find x195 -name a -exec printf '%s\n' --version \; 2>&1)"
+
+# A name on a diagnostic is quoted: a newline in it would forge a second line.
+_nl=$(printf 'no\nsuch')
+_try "$BIN" find "$_nl"
+expect_eq "a missing start with a newline is one line" "1|1" "$_k|$(printf '%s\n' "$_ke" | wc -l | tr -d ' ')"
+
+# A -regextype posix-extended `.` matches a newline, as GNU's does. ⛔ It did not, so
+# `! -regex '.*keep.*'` was true of a file whose name has one, with -delete behind it.
+mkdir rxn; _nlk=$(printf 'keep\nme'); : > "rxn/$_nlk"; : > rxn/other
+for _rx in '.*keep.*' 'rxn/keep.me' '.*[^x]me' 'rxn/other'; do
+    for _t in posix-extended posix-basic; do for _q in -regex -iregex; do
+        expect_eq "$_t $_q '$_rx' over a name with a newline" \
+            "$(find rxn -regextype $_t $_q "$_rx" -print0 | sort -z | od -c)" \
+            "$("$BIN" find rxn -regextype $_t $_q "$_rx" -print0 | sort -z | od -c)"
+    done; done
+done
+
+# -execdir in a directory that cannot be entered: the directory is what is named, not the command,
+# and nothing runs.
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p xdn/ro; : > xdn/ro/f; chmod 400 xdn/ro
+    _k=0; _ko=$("$BIN" find xdn -name f -execdir echo RAN {} \; 2>xdn.err) || _k=$?
+    expect_eq "-execdir: no entry to the directory" "1||kriya find: xdn/ro: permission denied" "$_k|$_ko|$(cat xdn.err)"
+    # ⛔ A failed -delete is false: what follows it is not run for a file that is still there.
+    mkdir -p xdn/del; : > xdn/del/f; chmod 500 xdn/del
+    for _a in "-name f -delete -print" "-name f ! -delete -print" "-name f -delete -o -print"; do
+        # shellcheck disable=SC2086
+        _g=0; _go=$(find xdn/del $_a 2>/dev/null) || _g=$?
+        # shellcheck disable=SC2086
+        _k=0; _ko=$("$BIN" find xdn/del $_a 2>/dev/null) || _k=$?
+        expect_eq "find $_a where nothing can be deleted (exit|output)" "$_g|$_go" "$_k|$_ko"
+    done
+    chmod 700 xdn/del; rm -r xdn/del
+    # ⭐ THE TYPE COMES FROM THE DIRECTORY. One that can be read and not searched has names and types
+    # and no stats, and GNU answers -type there. ⛔ `-type f` was false of every file, and
+    # `! -type f` true, with an error for each entry.
+    mkdir xdn/ro2; chmod 700 xdn/ro; ln -s f xdn/ro/l; mkdir xdn/ro/s; chmod 400 xdn/ro
+    for _a in "" "-type f" "-type l" "! -type f" "-type d" "-name f" "-name s -prune -o -print" \
+              "-size 0" "-empty" "-perm 644 -o -print" "-newer xdn -o -print" "-type f -size 0" \
+              "-maxdepth 1 -type d" "-depth -name s" "-prune" "-mindepth 2 -prune" "-mindepth 2 -prune -o -print" \
+              "-mindepth 2 ! -prune" "-name f -prune -o -print" "-depth -mindepth 2 -prune"; do
+        # shellcheck disable=SC2086
+        _g=0; _go=$(find xdn $_a 2>xg.err | sort | tr '\n' ' ') || _g=$?
+        # shellcheck disable=SC2086
+        _k=0; _ko=$("$BIN" find xdn $_a 2>xk.err | sort | tr '\n' ' ') || _k=$?
+        expect_eq "a directory without x: find $_a (output|errors)" \
+            "$_go|$(wc -l < xg.err | tr -d ' ')" "$_ko|$(wc -l < xk.err | tr -d ' ')"
+    done
+    chmod 700 xdn/ro
+fi
+
+# A command that cannot run is a "no" for -exec, and what is said is why. ⚠ It also makes find exit 1:
+# a kriya decision for the `;` form, where GNU says so and exits 0.
+printf 'echo "script $*"\n' > x195/nohash; chmod +x x195/nohash; : > x195/noex
+for _c in x195/noex x195/noex/x x195/sub x195/nosuch x195/nohash; do
+    for _e in "{} ;" "{} +"; do
+        # shellcheck disable=SC2086
+        _g=1; _go=$(find x195/a -exec "$_c" $_e -print 2>xg.err) || true
+        case $_c in */nohash) _g=0 ;; esac
+        # shellcheck disable=SC2086
+        _k=0; _ko=$("$BIN" find x195/a -exec "$_c" $_e -print 2>xk.err) || _k=$?
+        expect_eq "-exec $_c $_e (exit|output|errors)" "$_g|$_go|$(wc -l < xg.err | tr -d ' ')" \
+            "$_k|$_ko|$(wc -l < xk.err | tr -d ' ')"
+    done
+done
+_try "$BIN" find x195/a -exec x195/noex \;
+expect_eq "-exec of a file that is not executable: why" "kriya find: x195/noex: permission denied" "$_ke"
+
+# A directory removed under the walk has ended. ⛔ It was an error, for find and all who read one.
+mkdir gone195; _o=$(cd gone195 && rmdir ../gone195 && { _k=0; "$BIN" find . -print || _k=$?; echo "rc=$_k"; } 2>&1)
+expect_eq "find in a directory that has been removed" ".
+rc=0" "$_o"
+
+# -empty is not true of a directory that could not be read. /proc/PID/net of a zombie opens and
+# then fails to read.
+if [ -d /proc/self/net ] && command -v python3 >/dev/null 2>&1; then
+    _o=$(python3 -I - "$BIN" <<'X'
+import os, subprocess, sys
+p = os.fork()
+if p == 0: os._exit(0)
+os.waitid(os.P_PID, p, os.WEXITED | os.WNOWAIT)
+d = '/proc/%d/net' % p
+r = subprocess.run([sys.argv[1], 'find', d, '-maxdepth', '0', '-empty'], capture_output=True, text=True)
+print(r.returncode, r.stdout, r.stderr.replace(d, 'NET').strip(), sep='|')
+X
+)
+    expect_eq "-empty of a directory that cannot be read" "1||kriya find: NET: invalid argument" "$_o"
+fi
+
+# ⛔ A NAME CANNOT DRIVE THE TERMINAL. -print shows a control byte as `?` there, as GNU does, and
+# as itself everywhere else; -print0 is for programs and never changes one.
+mkdir tty195; for _n in 'esc\033[31mred' 'nl\nx' 'del\177' 'tab\tx' 'bel\007' plain 'a b'; do
+    : > "tty195/$(printf "$_n")"
+done
+if script -qec true /dev/null >/dev/null 2>&1; then
+    for _a in -print "" "-print -name nope" "-print0 -name nope"; do
+        expect_eq "find $_a to a terminal" \
+            "$(LC_ALL=C script -qec "find tty195 -type f $_a" /dev/null </dev/null | tr -d '\r' | sort | od -c)" \
+            "$(LC_ALL=C script -qec "'$BIN' find tty195 -type f $_a" /dev/null </dev/null | tr -d '\r' | sort | od -c)"
+    done
+    # Letters that are not ASCII are shown whatever the locale; half of one is not.
+    : > "tty195/$(printf 'u\303\251')"; : > "tty195/$(printf 'half\303')"
+    expect_eq "UTF-8 is shown, a broken sequence is not" "$(printf 'tty195/half?\ntty195/u\303\251')" \
+        "$(script -qec "'$BIN' find tty195 -name 'u*' -o -name 'half*'" /dev/null </dev/null | tr -d '\r' | sort)"
+fi
+expect_eq "find to a pipe changes nothing" "$(find tty195 | sort | od -c)" "$("$BIN" find tty195 | sort | od -c)"
+
+# ⛔ A path and its terminator are ONE write. They were two, so the output of another find on the same
+# pipe could land between them, and `-print0 | xargs -0 rm` was handed two names as one. A pipe in
+# packet mode keeps each write apart: every one must end with a whole record. ⚠ Not by running three
+# finds and looking for a torn name: a write longer than PIPE_BUF may be split by the kernel.
+if command -v python3 >/dev/null 2>&1; then
+    for _a in -print -print0; do
+        _o=$(python3 -I - "$BIN" $_a <<'X'
+import os, subprocess, sys
+r, w = os.pipe2(os.O_DIRECT)
+p = subprocess.Popen([sys.argv[1], 'find', 'x195', sys.argv[2]], stdout=w)
+os.close(w)
+end = b'\0' if sys.argv[2] == '-print0' else b'\n'
+torn = n = 0
+while True:
+    b = os.read(r, 65536)
+    if not b: break
+    n += b.count(end)
+    torn += not b.endswith(end)
+print(n, torn, p.wait())
+X
+)
+        expect_eq "$_a: no write ends inside a record (records|torn|exit)" "$(find x195 | wc -l | tr -d ' ') 0 0" "$_o"
+    done
+fi
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

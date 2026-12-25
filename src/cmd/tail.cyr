@@ -23,25 +23,11 @@
 # Default: 10 lines. When neither `-q` nor `-v` is set, the header is
 # emitted iff there is more than one file operand.
 #
-# Implementation: for the last N, buffer the input (up to a 16 MiB cap)
-# into memory, then scan backwards from EOF to find the Nth-from-last
-# newline (for `-n`) or the byte at offset `size - N` (for `-c`). This is
-# the straightforward path that works for both seekable files and pipes.
-# A seek-back-from-end fast path for huge files is a clearly-named
-# follow-up — see deferrals below. (roadmap 1.10.1) The `+N` forms need no
-# buffer at all: they skip, then stream (`_tail_from`).
-#
-# Cap: if input exceeds 16 MiB, the buffer is truncated to the LAST
-# 16 MiB (head bytes discarded). For `-n N` this means the result is
-# correct as long as N lines fit in the last 16 MiB; otherwise the
-# user sees up to 16 MiB worth of trailing content. A warning to
-# stderr is emitted when truncation happens.
+# Implementation: a regular file is read back from its end to where the last N begin, and copied from
+# there. A pipe holds only what may still be among the last N (`input_last` in `src/lib/lines.cyr`).
+# The `+N` forms skip, then stream (`_tail_from`).
 #
 # Follow mode is GNU's polling loop, ported in 1.9.2 (see "follow mode" below).
-#
-# Deferred (a named follow-up): (roadmap 1.10.1)
-#   Seek-from-end fast path  for large seekable files (avoids the 16MB cap),
-#                            and a ring buffer for pipes (roadmap 1.10.1).
 
 var _tail_spec  = 0;
 var _tail_n_idx = 0;
@@ -54,12 +40,6 @@ var _tail_retry_idx = 0;
 var _tail_pid_idx = 0;
 var _tail_s_idx = 0;
 var _tail_mus_idx = 0;
-
-var _TAIL_CAP_BYTES: i64 = 16777216;  # 16 MiB
-var _TAIL_READ_BUFSZ: i64 = 65536;
-var _TAIL_FOLLOW_POLL_MS: i64 = 200;   # poll interval for -f (200ms)
-
-var _tail_rbuf = 0;                    # `_tail_from`'s read window, reused
 
 # The obsolescent first argument, parsed: offsets into a 32-byte record.
 enum TailObs {
@@ -101,126 +81,6 @@ fn tail_help_declare(): i64 {
     help_example("tail -F --pid=1234 app.log other.log");
     help_example("tail -c 200 blob.bin");
     help_example("tail -n +2 data.csv");
-    return 0;
-}
-
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
-fn _tail_report(operand, errno): i64 { return errmsg_report("tail", operand, errno); }
-
-fn _tail_emit_header(name, first): i64 {
-    if (first == 0) { k_write( 1, "\n", 1); }
-    k_write( 1, "==> ", 4);
-    k_write( 1, name, strlen(name));
-    k_write( 1, " <==\n", 5);
-    return 0;
-}
-
-fn _tail_write_all(buf, n): i64 {
-    var written: i64 = 0;
-    while (written < n) {
-        var w = k_write( 1, buf + written, n - written);
-        if (w < 0) {
-            if ((0 - w) == 4) {
-                # EINTR — retry.
-            } else { return w; }
-        } else {
-            written = written + w;
-        }
-    }
-    return 0;
-}
-
-# Read all of `fd` into a heap buffer, capped at `_TAIL_CAP_BYTES`.
-# When the cap is hit, the buffer holds the LAST cap-bytes (head is
-# discarded). Returns (buf, size) via two store64 slots in `out_buf_size_pair`.
-# `out_buf_size_pair` is a 24-byte record: ptr/size/truncated_flag.
-fn _tail_slurp(fd, name, out): i64 {
-    var cap = _TAIL_CAP_BYTES;
-    var buf = alloc(cap);
-    var have: i64 = 0;
-    var truncated: i64 = 0;
-    var read_buf = alloc(_TAIL_READ_BUFSZ);
-    var loop: i64 = 1;
-    while (loop == 1) {
-        var n = k_read( fd, read_buf, _TAIL_READ_BUFSZ);
-        if (n < 0) {
-            if ((0 - n) == 4) {
-                # EINTR — retry.
-            } else { return n; }
-        } else {
-            if (n == 0) { loop = 0; }
-            else {
-                if (have + n <= cap) {
-                    memcpy(buf + have, read_buf, n);
-                    have = have + n;
-                } else {
-                    # Need to discard from the head to make room.
-                    truncated = 1;
-                    if (n >= cap) {
-                        # New chunk alone exceeds cap: keep the last cap bytes of it.
-                        memcpy(buf, read_buf + (n - cap), cap);
-                        have = cap;
-                    } else {
-                        # Shift existing content left by `shift` bytes to make room.
-                        var shift = (have + n) - cap;
-                        var keep = have - shift;
-                        # Move bytes [shift..have) → [0..keep)
-                        var i: i64 = 0;
-                        while (i < keep) {
-                            store8(buf + i, load8(buf + shift + i));
-                            i = i + 1;
-                        }
-                        memcpy(buf + keep, read_buf, n);
-                        have = cap;
-                    }
-                }
-            }
-        }
-    }
-    if (truncated == 1) {
-        k_write( 2, "kriya tail: ", 12);
-        k_write( 2, name, strlen(name));
-        k_write( 2, ": input exceeds 16 MiB buffer; showing last 16 MiB only\n", 56);
-    }
-    store64(out + 0, buf);
-    store64(out + 8, have);
-    store64(out + 16, truncated);
-    return 0;
-}
-
-# Find the start byte-offset within `buf[0..size)` for the last `n` lines.
-# A "line" ends at a newline; the final byte before EOF (if it's not a
-# newline) still counts as part of the trailing partial line.
-#
-# Walk backwards from `size - 1`, counting newlines encountered. The
-# starting position itself is NOT examined (the loop pre-decrements),
-# so a trailing newline at `size - 1` is naturally skipped — the first
-# newline the loop sees is the one separating the second-to-last line
-# from the last. When we've encountered `n` newlines, the byte after
-# the `n`-th one is the start of the last `n` lines. If the walk
-# reaches offset 0 without finding `n` newlines, the entire buffer is
-# fewer than `n` lines — return 0 (emit the whole input).
-fn _tail_line_start(buf, size, n): i64 {
-    if (n == 0)    { return size; }
-    if (size == 0) { return 0; }
-    var pos = size - 1;
-    var found: i64 = 0;
-    var done: i64 = 0;
-    while (done == 0) {
-        if (pos == 0) { done = 1; }
-        else {
-            pos = pos - 1;
-            if (load8(buf + pos) == 10) {
-                found = found + 1;
-                if (found >= n) {
-                    return pos + 1;
-                }
-            }
-        }
-    }
     return 0;
 }
 
@@ -307,10 +167,8 @@ fn _tail_plus_is_count(start): i64 {
 # Everything from line or byte `n` on (`tail -n +N`, `-c +N`), counting from 1;
 # `+0` means `+1`, as in GNU. Returns 0 or a negative errno.
 #
-# ⭐ STREAMED: it skips, then copies, holding nothing but the read window — so
-# unlike the last-N path there is no 16 MiB cap here, and `tail -n +2` of an
-# endless pipe starts printing at once. A regular file skips its bytes with a
-# seek rather than a read.
+# ⭐ STREAMED: it skips, then copies, holding nothing but the read window, so `tail -n +2` of an
+# endless pipe starts printing at once. A regular file skips its bytes with a seek rather than a read.
 #
 # ⚠ WITH `-f`, THE SKIP COVERS WHAT THE FILE HELD AT THE START, in both modes:
 # once EOF is reached, everything appended is printed. That is GNU's behaviour
@@ -318,67 +176,66 @@ fn _tail_plus_is_count(start): i64 {
 # arrive). For bytes past the end GNU seeks beyond EOF, then reports its own
 # seek as "file truncated" and prints the whole file; kriya does not copy that.
 fn _tail_from(fd, n, bytes): i64 {
-    var skip = n - 1;
-    if (n == 0) { skip = 0; }
+    var skip: i64 = 0;
+    if (n > 1) { skip = n - 1; }
     if (bytes == 1) {
-        if (skip > 0) {
-            if (K_HAVE_LSEEK == 1) {
-                var st[144];
-                if (fs_fstatat(fd, "", &st, 4096) == 0) {           # AT_EMPTY_PATH: fstat
-                    if ((load64(&st + FS_STAT_MODE) & FS_S_IFMT) == FS_S_IFREG) {
-                        var pos = k_lseek(fd, 0, 1);                # SEEK_CUR
-                        if (pos >= 0) {
-                            # ⛔ NEVER PAST THE END. A seek to `+99999999999999999999`
-                            # (saturated) succeeds, and the read after it fails with
-                            # EINVAL — an offset that close to 2^63 cannot be read
-                            # from — so the command exited 1 where GNU prints
-                            # nothing. Past the end there is nothing to print anyway.
-                            var left = load64(&st + FS_STAT_SIZE) - pos;
-                            if (skip >= left) {
-                                if (k_lseek(fd, 0, 2) >= 0) { skip = 0; }       # SEEK_END
-                            } else {
-                                if (k_lseek(fd, skip, 1) >= 0) { skip = 0; }    # SEEK_CUR
-                            }
-                        }
-                    }
-                }
-            }
+        var size = input_size(fd);
+        var pos = k_lseek(fd, 0, 1);                               # SEEK_CUR
+        if (pos >= 0 && pos < size) {
+            # ⛔ NEVER PAST THE END. A seek to `+99999999999999999999`
+            # (saturated) succeeds, and the read after it fails with
+            # EINVAL — an offset that close to 2^63 cannot be read
+            # from — so the command exited 1 where GNU prints
+            # nothing. Past the end there is nothing to print anyway.
+            var to = size;
+            if (skip < size - pos) { to = pos + skip; }
+            if (k_lseek(fd, to, 0) >= 0) { skip = 0; }             # SEEK_SET
         }
     }
-    if (_tail_rbuf == 0) { _tail_rbuf = alloc(_TAIL_READ_BUFSZ); }
-    var buf = _tail_rbuf;
-    var loop: i64 = 1;
-    while (loop == 1) {
-        var got = k_read( fd, buf, _TAIL_READ_BUFSZ);
-        if (got < 0) {
-            if ((0 - got) != 4) { return got; }                    # EINTR retries
-        } elif (got == 0) {
-            loop = 0;
+    var buf = input_window();
+    if (buf == 0) { return 0 - 12; }
+    while (skip > 0) {
+        var got = input_read(fd, buf, LN_READ);
+        if (got <= 0) { return got; }
+        var off = skip;
+        if (bytes == 0) {
+            off = bytes_nth(buf, got, 10, skip);
+            if (off < 0) {
+                skip = skip - (0 - 1 - off);
+                off = got;
+            } else { skip = 0; }
         } else {
-            var off: i64 = 0;
-            if (skip > 0) {
-                if (bytes == 1) {
-                    off = skip;
-                    if (off > got) { off = got; }
-                    skip = skip - off;
-                } else {
-                    var scanning: i64 = 1;
-                    while (scanning == 1) {
-                        if (off >= got) { scanning = 0; }
-                        elif (skip == 0) { scanning = 0; }
-                        else {
-                            if (load8(buf + off) == 10) { skip = skip - 1; }
-                            off = off + 1;
-                        }
-                    }
-                }
-            }
-            if (off < got) {
-                var wr = _tail_write_all(buf + off, got - off);
-                if (wr != 0) { return wr; }
-            }
+            if (off > got) { off = got; }
+            skip = skip - off;
         }
+        var w = k_write( 1, buf + off, got - off);
+        if (w < 0) { return w; }
     }
+    var r = input_copy(fd, KRIYA_COUNT_MAX);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+# The first output of one operand: its last `n` lines or bytes, or everything from the `n`th on.
+# Returns 0 or a negative errno.
+fn _tail_emit(fd, bytes, n, from_start): i64 {
+    if (from_start == 1) { return _tail_from(fd, n, bytes); }
+    var size = input_size(fd);
+    var pos = k_lseek(fd, 0, 1);                                   # SEEK_CUR
+    if (pos >= 0 && pos < size) {
+        var at = size - n;
+        if (at < pos) { at = pos; }
+        if (bytes == 0) { at = input_last_at(fd, pos, size, n); }
+        if (at >= 0) { if (k_lseek(fd, at, 0) != at) { at = 0 - 1; } }
+        if (at >= 0) {
+            var c = input_copy(fd, size - at);                     # what is added after, `-f` prints
+            if (c < 0) { return c; }
+            return 0;
+        }
+        k_lseek(fd, pos, 0);                               # read it forward, which meets the error too
+    }
+    var r = input_last(fd, n, 1 - bytes, 1);
+    if (r < 0) { return r; }
     return 0;
 }
 
@@ -390,7 +247,6 @@ fn _tail_from(fd, n, bytes): i64 {
 # accepts after it is a sign, not the start-from marker. ⭐ GNU's units since 1.9.2:
 # `-c 1K`, `-n +2M`.
 fn _tail_count(arg, from_p): i64 {
-    store64(from_p, 0);
     var a = arg;
     var c0 = load8(a);
     if (c0 == 43) {
@@ -410,8 +266,8 @@ fn _tail_count(arg, from_p): i64 {
 # the same bytes.
 #
 #   - Every followed file is a TailFs record. Each round every file is fstat'ed; a file whose
-#     mode, size and mtime have not moved is skipped, and one that has is read to its end, with a
-#     `==> NAME <==` header when the output switches to it.
+#     mode, size and mtime have not moved is skipped unless it is a FIFO, and any other is read to its
+#     end, with a `==> NAME <==` header when the output switches to it.
 #   - `--follow=descriptor` (`-f`) stays with the open file, renamed or removed. `--follow=name`
 #     reopens the NAME after `--max-unchanged-stats` quiet rounds (5) or when the file is gone,
 #     and says *has been replaced*, *has become inaccessible* or *has appeared*. `--retry` (in
@@ -423,8 +279,7 @@ fn _tail_count(arg, from_p): i64 {
 #
 # ⚠ The default interval is 0.2 s, not GNU's 1.0: GNU's polling interval is its fallback, and its
 # inotify loop answers at once; 0.2 s keeps kriya near that. `-s` sets it.
-# ⚠ agnos has no fstat on a descriptor and no lseek, so there the file is stat'ed by name and a
-# truncated file is reopened.
+# ⚠ agnos has no fstat on a descriptor, so there the file is stat'ed by the name it was opened with.
 
 enum TailFs {
     TF_NAME     = 0;     # the operand; "-" for standard input
@@ -441,7 +296,8 @@ enum TailFs {
     TF_POS      = 88;    # read position, for a regular file
     TF_UNCH     = 96;    # unchanged stats since the last open
     TF_BLOCKING = 104;   # 1 blocking, 0 non-blocking, -1 unknown
-    TF_SZ       = 112;
+    TF_PLAIN    = 112;   # 1 once the name has been opened without being a symbolic link
+    TF_SZ       = 120;
 }
 
 var _tail_forever = 0;
@@ -454,14 +310,20 @@ var _tail_max_unch = 5;
 var _tail_headers = 0;
 var _tail_hdr_first = 1;
 var _tail_monitor = 0;
-var _tail_dbuf = 0;
 
 fn _tail_header(name): i64 {
-    if (_tail_hdr_first == 0) { k_write( 1, "\n", 1); }
+    if (_tail_headers == 0) { return 0; }
+    input_header(name, _tail_hdr_first);
     _tail_hdr_first = 0;
-    k_write( 1, "==> ", 4);
-    k_write( 1, name, strlen(name));
-    k_write( 1, " <==\n", 5);
+    return 0;
+}
+
+# The output goes on to file `i`: its header, unless it is there already.
+fn _tail_switch(name, i, last_p): i64 {
+    if (i != load64(last_p)) {
+        _tail_header(name);
+        store64(last_p, i);
+    }
     return 0;
 }
 
@@ -469,14 +331,11 @@ fn _tail_header(name): i64 {
 fn _tail_note_pre(pre, name, msg, errno): i64 {
     k_write( 2, "kriya tail: ", 12);
     k_write( 2, pre, strlen(pre));
-    _report_operand(name);
+    report_operand(name);
     k_write( 2, msg, strlen(msg));
     if (errno > 0) {
         k_write( 2, ": ", 2);
-        if (errmsg_is_known(errno) == 1) {
-            var m = errmsg_for(errno);
-            k_write( 2, m, strlen(m));
-        } else { k_write( 2, "error", 5); }
+        report_errno(errno);
     }
     k_write( 2, "\n", 1);
     return 0;
@@ -484,7 +343,6 @@ fn _tail_note_pre(pre, name, msg, errno): i64 {
 
 fn _tail_note(name, msg, errno): i64 { return _tail_note_pre("", name, msg, errno); }
 
-fn _tail_type(mode): i64 { return mode & FS_S_IFMT; }
 fn _tail_is_reg(mode): i64 {
     if ((mode & FS_S_IFMT) == FS_S_IFREG) { return 1; }
     return 0;
@@ -500,14 +358,27 @@ fn _tail_tailable_type(mode): i64 {
     return 0;
 }
 
-fn _tail_fd_stat(fd, name, st): i64 {
+#ifdef CYRIUS_TARGET_AGNOS
+var _tail_new = 0;                                         # the stat of what `_tail_open` opened last,
+var _tail_new_fd: i64 = 0;                                 # on this descriptor, until it is asked for
+#endif
+
+# fstat. ⚠ agnos has none: there it is a stat of the name `fs_openat` opened the descriptor with, and
+# standard input, which kriya did not open, is taken for a pipe, so it is read but not followed.
+fn _tail_fd_stat(fd, st): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    if (fd == 0) { return 0 - 38; }
-    return k_stat(name, st);
+    if (fd > 0 && fd == _tail_new_fd) {
+        _tail_new_fd = 0;
+        memcpy(st, _tail_new, FS_STAT_BUFSZ);
+        return 0;
+    }
+    if (fd == 0) {
+        memset(st, 0, FS_STAT_BUFSZ);
+        store32(st + FS_STAT_MODE, FS_S_IFIFO);
+        return 0;
+    }
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return fs_fstatat(fd, "", st, 4096);                    # AT_EMPTY_PATH: fstat
-    #endif
+    return fs_fstatat(fd, "", st, 4096);                    # AT_EMPTY_PATH
 }
 
 # GNU's SAME_INODE: the record and `st` are one file.
@@ -545,52 +416,102 @@ fn _tail_record(f, fd, pos, st, blocking): i64 {
     return 0;
 }
 
+# Open the operand of `f`: the descriptor, or a negative errno.
+#
+# ⛔ A NAME THAT WAS A FILE IS NOT FOLLOWED THROUGH A SYMBOLIC LINK LATER (1.9.5). `tail -F app.log` as
+# root went wherever a link put in the file's place pointed, for anybody who may write in the log's
+# directory: /etc/shadow, say. A name that was a link to begin with, or was not there, is, as in GNU.
+fn _tail_open(f, nonblock): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    # The open file is the one the name had before the open and after it. A name given to another file in
+    # between has that one's inode recorded for this one, and is never seen to have been replaced.
+    if (_tail_new == 0) { _tail_new = alloc(FS_STAT_BUFSZ); }
+    var was[144];
+    var tries: i64 = 0;
+    var got: i64 = 0 - 1;
+    var sure: i64 = 0;
+    while (sure == 0) {
+        var r0 = k_stat(load64(f + TF_NAME), &was);
+        got = _tail_open_once(f, nonblock);
+        _tail_new_fd = 0;
+        tries = tries + 1;
+        if (got < 0 || tries > 16) { return got; }
+        var r1 = k_stat(load64(f + TF_NAME), _tail_new);
+        if (r0 != 0 && r1 != 0) { return got; }
+        if (r0 == 0 && r1 == 0) { if (fs_same_file(&was, _tail_new) == 1) { sure = 1; } }
+        if (sure == 0) { k_close(got); }
+    }
+    _tail_new_fd = got;
+    return got;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return _tail_open_once(f, nonblock);
+    #endif
+}
+
+fn _tail_open_once(f, nonblock): i64 {
+    var fl: i64 = 0;
+    if (nonblock == 1) { fl = 2048; }                       # O_NONBLOCK
+    var name = load64(f + TF_NAME);
+    var fd = fs_openat(fs_at_fdcwd(), name, fl | FS_O_NOFOLLOW, 0);
+    if (fd >= 0) { store64(f + TF_PLAIN, 1); }
+    elif (load64(f + TF_PLAIN) == 0) { fd = fs_openat(fs_at_fdcwd(), name, fl, 0); }
+    return fd;
+}
+
+# `f` is now `what`, which cannot be followed: the name is given up, unless `-F` keeps trying it.
+fn _tail_untailable(f, what, say): i64 {
+    store64(f + TF_ERRNUM, 0 - 1);
+    var end = "";
+    store64(f + TF_IGNORE, 0);
+    if (_tail_reopen + _tail_by_name < 2) {
+        store64(f + TF_IGNORE, 1);
+        end = "; giving up on this name";
+    }
+    if (say == 0) { return 0; }
+    k_write( 2, "kriya tail: ", 12);
+    report_operand(load64(f + TF_PRETTY));
+    k_write( 2, " has been replaced with an untailable ", 38);
+    k_write( 2, what, strlen(what));
+    k_write( 2, end, strlen(end));
+    k_write( 2, "\n", 1);
+    return 0;
+}
+
 # GNU's `recheck`: open and stat the NAME again and act on what changed.
 fn _tail_recheck(f, blocking): i64 {
-    var name = load64(f + TF_NAME);
     var pretty = load64(f + TF_PRETTY);
-    var is_stdin = streq(name, "-");
+    var is_stdin = streq(load64(f + TF_NAME), "-");
     var prev = load64(f + TF_ERRNUM);
+    var was = load64(f + TF_TAILABLE);
     var fd: i64 = 0;
-    var open_err: i64 = 0;
-    if (is_stdin == 0) {
-        var fl: i64 = 0;
-        if (blocking == 0) { fl = 2048; }                   # O_NONBLOCK
-        fd = k_open(name, fl, 0);
-        if (fd < 0) {
-            open_err = 0 - fd;
-            fd = 0 - 1;
+    if (is_stdin == 0) { fd = _tail_open(f, 1 - blocking); }
+    var st[144];
+    var ok: i64 = 0;
+    var err: i64 = 0;
+    if (fd < 0) { err = 0 - fd; }
+    else { err = 0 - _tail_fd_stat(fd, &st); }
+    var link: i64 = 0;
+    if (fd < 0) {
+        if (load64(f + TF_PLAIN) == 1) {
+            if (k_lstat(load64(f + TF_NAME), &st) == 0) { link = fs_is_lnk(&st); }
         }
     }
-    var st[144];
-    var sr: i64 = 0;
-    if (fd >= 0) { sr = _tail_fd_stat(fd, name, &st); }
-    var ok: i64 = 0;
-    var bad: i64 = 0;
-    if (fd < 0) { bad = 1; }
-    if (sr < 0) { bad = 1; }
-    if (bad == 1) {
-        var en = open_err;
-        if (fd >= 0) { en = 0 - sr; }
-        store64(f + TF_ERRNUM, en);
+    if (link == 1) {
+        var say_l = was;
+        if (prev >= 0) { say_l = 1; }
+        _tail_untailable(f, "symbolic link", say_l);
+    } elif (err != 0) {
+        store64(f + TF_ERRNUM, err);
         if (fd < 0) {
-            if (load64(f + TF_TAILABLE) == 1) { _tail_note(pretty, " has become inaccessible", en); }
-        } elif (prev != en) {
-            _tail_note(pretty, "", en);
+            if (was == 1) { _tail_note(pretty, " has become inaccessible", err); }
+        } elif (prev != err) {
+            _tail_note(pretty, "", err);
         }
     } elif (_tail_tailable_type(load64(&st + FS_STAT_MODE)) == 0) {
-        store64(f + TF_ERRNUM, 0 - 1);
-        var ign: i64 = 1;
-        if (_tail_reopen == 1) { if (_tail_by_name == 1) { ign = 0; } }
-        store64(f + TF_IGNORE, ign);
-        var say: i64 = 0;
-        if (load64(f + TF_TAILABLE) == 1) { say = 1; }
-        if (prev >= 0) { if (prev != 21) { say = 1; } }     # EISDIR
-        if (say == 1) {
-            var um = " has been replaced with an untailable file";
-            if (ign == 1) { um = " has been replaced with an untailable file; giving up on this name"; }
-            _tail_note(pretty, um, 0);
-        }
+        var say_f = was;
+        if (prev >= 0) { if (prev != 21) { say_f = 1; } }   # EISDIR
+        _tail_untailable(f, "file", say_f);
     } else {
         ok = 1;
         store64(f + TF_ERRNUM, 0);
@@ -635,41 +556,47 @@ fn _tail_any_live(F, n): i64 {
     return 0;
 }
 
-# GNU's `some_writers_exist`: drop every PID that no longer exists.
-fn _tail_writers_alive(): i64 {
-    var keep = vec_new();
+# 1 while process `pid` exists.
+fn _tail_pid_alive(pid): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    # ⛔ kill#16 answers -1 for a process that has gone and for one that is not ours alike, so `--pid`
+    # never ended there (1.9.5). proclist#99 names every live process; a kernel without it says nothing,
+    # and the process is taken to be there still.
+    var recs[4096];                                         # 64 records of 64 bytes; the table holds 48
+    var n = sys_proclist(&recs, 64);
+    if (n < 0) { return 1; }
     var i: i64 = 0;
-    while (i < vec_len(_tail_pidv)) {
-        var pid = vec_get(_tail_pidv, i);
-        if (sys_kill(pid, 0) != (0 - 3)) { vec_push(keep, pid); }   # ESRCH
+    while (i < n) {
+        if (load64(&recs + i * 64) == pid) { return 1; }
         i = i + 1;
     }
-    _tail_pidv = keep;
-    if (vec_len(keep) > 0) { return 1; }
-    return 0;
-}
-
-# GNU's `check_output_alive`: stdout is a pipe whose reader has gone.
-fn _tail_output_broken(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
     return 0;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    var pfd[8];
-    store64(&pfd, 0);
-    store32(&pfd, 1);                                       # fd 1
-    store16(&pfd + 4, 128);                                 # POLLRDBAND
-    var ts[16];
-    store64(&ts, 0);
-    store64(&ts + 8, 0);
-    var r = sys_ppoll(&pfd, 1, &ts, 0, 8);
-    if (r <= 0) { return 0; }
-    if ((load16(&pfd + 6) & 56) != 0) { return 1; }         # POLLERR | POLLHUP | POLLNVAL
-    return 0;
+    if (sys_kill(pid, 0) == (0 - 3)) { return 0; }          # ESRCH
+    return 1;
     #endif
 }
 
+# GNU's `some_writers_exist`: drop every PID that no longer exists.
+fn _tail_writers_alive(): i64 {
+    var live: i64 = 0;
+    var i: i64 = 0;
+    while (i < vec_len(_tail_pidv)) {
+        var pid = vec_get(_tail_pidv, i);
+        if (_tail_pid_alive(pid) == 1) {
+            vec_set(_tail_pidv, live, pid);
+            live = live + 1;
+        }
+        i = i + 1;
+    }
+    vec_truncate(_tail_pidv, live);
+    if (live > 0) { return 1; }
+    return 0;
+}
+
 fn _tail_nap(ns): i64 {
+    k_flush();
     var ts[16];
     var rem[16];
     store64(&ts, ns / 1000000000);
@@ -684,33 +611,23 @@ fn _tail_nap(ns): i64 {
 }
 
 # GNU's `dump_remainder`: read and print to EOF, or one buffer when `one` is 1. Returns the bytes
-# read, or -1 after a fatal read or write error (already reported).
-fn _tail_dump(fd, pretty, one): i64 {
-    if (_tail_dbuf == 0) { _tail_dbuf = alloc(_TAIL_READ_BUFSZ); }
+# read, or -1 after a fatal read or write error (reported here, or by `main`).
+fn _tail_dump(fd, pretty, one, i, last_p): i64 {
+    var buf = input_window();
     var total: i64 = 0;
-    var going: i64 = 1;
-    while (going == 1) {
-        var n = k_read( fd, _tail_dbuf, _TAIL_READ_BUFSZ);
-        if (n < 0) {
-            if (n == (0 - 4)) {
-                # EINTR: read again.
-            } elif (n == (0 - 11)) {
-                going = 0;                                  # EAGAIN: nothing yet
-            } else {
-                _tail_note_pre("error reading ", pretty, "", 0 - n);
-                return 0 - 1;
-            }
-        } elif (n == 0) {
-            going = 0;
-        } else {
-            var wr = _tail_write_all(_tail_dbuf, n);
-            if (wr != 0) {
-                _tail_report("(write)", 0 - wr);
-                return 0 - 1;
-            }
+    var n: i64 = 1;
+    while (n > 0) {
+        n = input_read(fd, buf, LN_READ);
+        if (n > 0) {
+            _tail_switch(pretty, i, last_p);
+            if (k_write( 1, buf, n) < 0) { return 0 - 1; }
             total = total + n;
-            if (one == 1) { going = 0; }
+            if (one == 1) { return total; }
         }
+    }
+    if (n < 0) {
+        _tail_note_pre("error reading ", pretty, "", 0 - n);
+        return 0 - 1;
     }
     return total;
 }
@@ -753,7 +670,27 @@ fn _tail_poll_one(F, n, i, blocking, last_p): i64 {
     var read_unchanged: i64 = 0;
     var st[144];
     if (load64(f + TF_BLOCKING) == 0) {
-        var sr = _tail_fd_stat(fd, load64(f + TF_NAME), &st);
+        var sr = _tail_fd_stat(fd, &st);
+        #ifdef CYRIUS_TARGET_AGNOS
+        # ⛔ The stat is of the NAME there, which may be another file by now, or none: after a rotation it was
+        # smaller, so the old file was "truncated", and was written out again without end (1.9.5). The open
+        # file's size is asked for with a seek, and what it holds is read. ⚠ Not at once to the new one under -F:
+        # what was written just before the rename, or after it by a program that has yet to reopen its log,
+        # would be lost. As on Linux the name is looked at when the old file has been quiet.
+        var mine: i64 = 0;
+        if (sr == 0) { mine = _tail_same_file(f, &st); }
+        if (mine == 0 && _tail_is_reg(mode) == 1) {
+            var own = k_lseek(fd, 0, 2);                   # SEEK_END
+            if (own >= 0) {
+                k_lseek(fd, load64(f + TF_POS), 0);
+                store64(&st + FS_STAT_SIZE, own);
+                store64(&st + FS_STAT_MODE, mode);
+                store64(&st + FS_STAT_MTIME, load64(f + TF_MSEC));
+                store64(&st + FS_STAT_MTIME_NSEC, load64(f + TF_MNSEC));
+                sr = 0;
+            }
+        }
+        #endif
         if (sr < 0) {
             store64(f + TF_FD, 0 - 1);
             store64(f + TF_ERRNUM, 0 - sr);
@@ -780,7 +717,11 @@ fn _tail_poll_one(F, n, i, blocking, last_p): i64 {
             }
             if (fd != load64(f + TF_FD)) { return 0; }
             if (_tail_is_reg(smode) == 1) { return 0; }
-            if (n > 1) { return 0; }
+            # ⚠ A FIFO IS READ ALL THE SAME, whatever its times say: on overlayfs, so in most containers, a
+            # write does not move them, and what was written never came out (1.9.5). GNU loses it.
+            if (n > 1) {
+                if ((smode & FS_S_IFMT) != FS_S_IFIFO) { return 0; }
+            }
             read_unchanged = 1;
         }
         store64(f + TF_MSEC, load64(&st + FS_STAT_MTIME));
@@ -790,32 +731,19 @@ fn _tail_poll_one(F, n, i, blocking, last_p): i64 {
         if (_tail_is_reg(mode) == 1) {
             if (load64(&st + FS_STAT_SIZE) < load64(f + TF_POS)) {
                 _tail_note(pretty, ": file truncated", 0);
-                if (K_HAVE_LSEEK == 1) {
-                    var np = k_lseek(fd, 0, 0);
-                    if (np < 0) {
-                        _tail_note(pretty, ": cannot seek to offset 0", 0 - np);
-                        return 0 - 1;
-                    }
-                } else {
-                    # No lseek: read the file again from a new descriptor.
-                    var nfd = k_open(load64(f + TF_NAME), 0, 0);
-                    if (nfd >= 0) {
-                        _tail_close(fd);
-                        fd = nfd;
-                        store64(f + TF_FD, fd);
-                    }
+                var np = k_lseek(fd, 0, 0);
+                if (np < 0) {
+                    _tail_note(pretty, ": cannot seek to offset 0", 0 - np);
+                    return 0 - 1;
                 }
                 store64(f + TF_POS, 0);
             }
         }
-        if (i != load64(last_p)) {
-            if (_tail_headers == 1) { _tail_header(pretty); }
-            store64(last_p, i);
-        }
+        if (read_unchanged == 0) { _tail_switch(pretty, i, last_p); }
     }
     var one: i64 = 0;
     if (load64(f + TF_BLOCKING) != 0) { one = 1; }
-    var nr = _tail_dump(fd, pretty, one);
+    var nr = _tail_dump(fd, pretty, one, i, last_p);
     if (nr < 0) { return 0 - 1; }
     if (nr > 0) {
         if (_tail_is_reg(mode) == 1) { store64(f + TF_POS, load64(f + TF_POS) + nr); }
@@ -830,6 +758,7 @@ fn _tail_poll_one(F, n, i, blocking, last_p): i64 {
 fn _tail_forever_loop(F, n): i64 {
     var last[8];
     store64(&last, n - 1);
+    input_nonblock = 1;                                     # nothing yet is not an error from here on
     while (1 == 1) {
         var blocking: i64 = 0;
         if (_tail_had_pids == 0) {
@@ -854,7 +783,7 @@ fn _tail_forever_loop(F, n): i64 {
             return 1;
         }
         if (_tail_monitor == 1) {
-            if (_tail_output_broken() == 1) {
+            if (k_reader_gone(0 - 1, 1) == 1) {             # GNU's `check_output_alive`
                 sys_kill(sys_getpid(), 13);                 # SIGPIPE, as GNU's die_pipe raises
                 return 1;
             }
@@ -867,6 +796,7 @@ fn _tail_forever_loop(F, n): i64 {
                 if (_tail_writers_alive() == 0) { nap = 0; }
             }
             if (nap == 1) { _tail_nap(_tail_sleep_ns); }
+            if (k_flush() < 0) { return 1; }                # `main` reports it
         }
     }
     return 0;
@@ -874,18 +804,16 @@ fn _tail_forever_loop(F, n): i64 {
 
 # GNU's `tail_file` under `-f`: the first output, then the record the loop follows. 1 when ok.
 fn _tail_file_follow(f, nfiles, mode_bytes, limit, from_start): i64 {
-    var name = load64(f + TF_NAME);
     var pretty = load64(f + TF_PRETTY);
-    var is_stdin = streq(name, "-");
+    var is_stdin = streq(load64(f + TF_NAME), "-");
     var nonblocking: i64 = 0;
     if (_tail_had_pids == 1) { nonblocking = 1; }
     if (nfiles > 1) { nonblocking = 1; }
     var fd: i64 = 0;
-    if (is_stdin == 0) {
-        var fl: i64 = 0;
-        if (nonblocking == 1) { fl = 2048; }
-        fd = k_open(name, fl, 0);
-    }
+    if (is_stdin == 0) { fd = _tail_open(f, nonblocking); }
+    # ⛔ A FIFO WHOSE WRITER HAS WRITTEN NOTHING YET ANSWERS EAGAIN when it is opened non-blocking, as it is
+    # among several files, and was given up at the start for it (1.9.5).
+    input_nonblock = nonblocking;
     store64(f + TF_TAILABLE, 0);
     if (fd < 0) {
         store64(f + TF_FD, 0 - 1);
@@ -893,23 +821,23 @@ fn _tail_file_follow(f, nfiles, mode_bytes, limit, from_start): i64 {
         store64(f + TF_IGNORE, 1 - _tail_reopen);
         store64(f + TF_DEV, 0);
         store64(f + TF_INO, 0);
-        _tail_report(name, 0 - fd);
+        errmsg_report("tail", pretty, 0 - fd);
         return 0;
     }
-    if (_tail_headers == 1) { _tail_header(pretty); }
+    _tail_header(pretty);
     var ok: i64 = 1;
     var st[144];
-    var sr = _tail_fd_stat(fd, name, &st);
+    var sr = _tail_fd_stat(fd, &st);
     if (sr < 0) {
         ok = 0;
         store64(f + TF_ERRNUM, 0 - sr);
         _tail_note(pretty, ": cannot fstat", 0 - sr);
     } else {
-        var r = _tail_emit_one(fd, pretty, mode_bytes, limit, from_start);
+        var r = _tail_emit(fd, mode_bytes, limit, from_start);
         if (r != 0) {
             ok = 0;
             store64(f + TF_ERRNUM, 0 - r);
-            _tail_report(pretty, 0 - r);
+            if (k_flush() != r) { errmsg_report("tail", pretty, 0 - r); }
         } else { store64(f + TF_ERRNUM, 0); }
         if (_tail_tailable_type(load64(&st + FS_STAT_MODE)) == 1) {
             store64(f + TF_TAILABLE, 1);
@@ -942,7 +870,7 @@ fn _tail_drop_pipes(F, n): i64 {
         if (streq(load64(f + TF_NAME), "-") == 1) {
             if (load64(f + TF_IGNORE) == 0) {
                 if (load64(f + TF_FD) >= 0) {
-                    if (_tail_type(load64(f + TF_MODE)) == FS_S_IFIFO) { pipe = 1; }
+                    if ((load64(f + TF_MODE) & FS_S_IFMT) == FS_S_IFIFO) { pipe = 1; }
                 }
             }
         }
@@ -972,126 +900,47 @@ fn _tail_parse_secs(s): i64 {
     return f64_to(ns);
 }
 
-fn _tail_emit_one(fd, name, mode_bytes, limit, from_start): i64 {
-    if (from_start == 1) { return _tail_from(fd, limit, mode_bytes); }
-    var slurp[24];
-    var r = _tail_slurp(fd, name, &slurp);
-    if (r != 0) { return r; }
-    var buf  = load64(&slurp + 0);
-    var size = load64(&slurp + 8);
-
-    var emit_off: i64 = 0;
-    var emit_len: i64 = 0;
-    if (mode_bytes == 1) {
-        if (limit >= size) {
-            emit_off = 0;
-            emit_len = size;
-        } else {
-            emit_off = size - limit;
-            emit_len = limit;
-        }
-    } else {
-        emit_off = _tail_line_start(buf, size, limit);
-        emit_len = size - emit_off;
-    }
-    if (emit_len > 0) {
-        var wr = _tail_write_all(buf + emit_off, emit_len);
-        if (wr != 0) { return wr; }
-    }
-    return 0;
-}
-
-# The follow options, walked in command-line order over the expanded argv as `kriya_opt_seq`
-# walks it, because their order matters: `-f` and `--follow[=WORD]` set the mode, `-F` sets name
-# and `--retry`, and the last of the three wins, as in GNU (`-F -f` follows the descriptor, with
-# `--retry`). `--retry`, every `--pid`, `-s` and `--max-unchanged-stats` are read on the way.
+# The options, walked in command-line order because it matters. `-f` and `--follow[=WORD]` set the mode, `-F`
+# sets name and `--retry`, and the last of the three wins, as in GNU (`-F -f` follows the descriptor, with
+# `--retry`). ⛔ So do the last of `-n` and `-c`, which `rec` gets (a TailObs), and the last of `-q` and `-v`: see
+# the note in `head.cyr`. Every value is checked, an overridden one too (1.9.5 for the counts).
 # Returns 0 or the exit status.
-fn _tail_scan_follow(): i64 {
-    var av = kriya_expanded_argv();
-    var n  = kriya_expanded_argc();
+fn _tail_scan_options(rec): i64 {
     _tail_pidv = vec_new();
-    if (av == 0) { return 0; }
-    var no_more: i64 = 0;
-    var i: i64 = 1;
-    while (i < n) {
-        var tok  = load64(av + i * 8);
-        var tlen = strlen(tok);
-        var step: i64 = 1;
-        var which: i64 = 0;   # 102 -f, 70 -F, 1 --follow, 2 --retry, 3 --pid, 115 -s, 4 --max-unchanged-stats
-        var val: i64 = 0;
-        if (no_more == 0) {
-            if (tlen >= 2) {
-                if (load8(tok) == 45) {
-                    if (load8(tok + 1) == 45) {
-                        if (tlen == 2) { no_more = 1; }
-                        else {
-                            var eq: i64 = 0;
-                            var e: i64 = 2;
-                            while (e < tlen && eq == 0) {
-                                if (load8(tok + e) == 61) { eq = e; }
-                                e = e + 1;
-                            }
-                            var nlen = tlen - 2;
-                            if (eq > 0) {
-                                nlen = eq - 2;
-                                val = tok + eq + 1;
-                            }
-                            var lt = kriya_long_type(_tail_spec, tok + 2, nlen);
-                            if (lt > 0) {
-                                if (eq == 0) {
-                                    if (i + 1 < n) { val = load64(av + (i + 1) * 8); }
-                                    step = 2;
-                                }
-                            }
-                            if (lt == 0) { val = kriya_expanded_optval(i); }
-                            var nm = alloc(nlen + 1);
-                            memcpy(nm, tok + 2, nlen);
-                            store8(nm + nlen, 0);
-                            if (streq(nm, "follow") == 1) { which = 1; }
-                            elif (streq(nm, "retry") == 1) { which = 2; }
-                            elif (streq(nm, "pid") == 1) { which = 3; }
-                            elif (streq(nm, "sleep-interval") == 1) { which = 115; }
-                            elif (streq(nm, "max-unchanged-stats") == 1) { which = 4; }
-                        }
-                    } else {
-                        var c = load8(tok + 1);
-                        var ty = kriya_short_type(_tail_spec, c);
-                        if (ty >= 0) {
-                            which = c;
-                            if (ty > 0) {
-                                if (i + 1 < n) { val = load64(av + (i + 1) * 8); }
-                                step = 2;
-                            }
-                        }
-                    }
-                }
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_tail_spec);
+    while (o >= 0) {
+        var val = kriya_opt_value();
+        if (o == _tail_n_idx || o == _tail_c_idx) {
+            var what = "invalid number of bytes";
+            if (o == _tail_n_idx) { what = "invalid number of lines"; }
+            var n = _tail_count(val, rec + TAIL_OBS_START);         # ⚠ a `+` stays: `-n +3 -n 2` is `+2` in GNU
+            if (n < 0) {
+                report_note("tail", val, what);
+                return EXIT_USAGE;
             }
-        }
-        if (which == 102) {
-            _tail_forever = 1;
-            _tail_by_name = 0;
-        } elif (which == 70) {
+            store64(rec + TAIL_OBS_COUNT, n);
+            store64(rec + TAIL_OBS_BYTES, 0);
+            if (o == _tail_c_idx) { store64(rec + TAIL_OBS_BYTES, 1); }
+        } elif (o == _tail_q_idx) {
+            _tail_headers = 0;
+        } elif (o == _tail_v_idx) {
+            _tail_headers = 1;
+        } elif (o == _tail_ff_idx) {
             _tail_forever = 1;
             _tail_by_name = 1;
             _tail_reopen = 1;
-        } elif (which == 1) {
+        } elif (o == _tail_f_idx) {
             _tail_forever = 1;
             _tail_by_name = 0;
             if (val != 0) {
                 var m = kriya_argmatch(val, "descriptor\0name", "dn", 2);
-                if (m < 0) {
-                    k_write( 2, "kriya tail: --follow: '", 23);
-                    k_write( 2, val, strlen(val));
-                    if (m == (0 - 2)) { k_write( 2, "' is ambiguous", 14); }
-                    else { k_write( 2, "' is not a follow mode", 22); }
-                    k_write( 2, " (use name or descriptor)\n", 26);
-                    return EXIT_USAGE;
-                }
+                if (m < 0) { return report_usage("tail", "--follow takes name or descriptor, not", val); }
                 if (m == 110) { _tail_by_name = 1; }
             }
-        } elif (which == 2) {
+        } elif (o == _tail_retry_idx) {
             _tail_reopen = 1;
-        } elif (which == 3) {
+        } elif (o == _tail_pid_idx) {
             # GNU's `xdectoumax (optarg, 0, PID_T_MAX, "")`: decimal, 0 to 2^31 - 1.
             var po[32];
             var pe = kriya_xstrtou(val, "", &po);
@@ -1102,14 +951,14 @@ fn _tail_scan_follow(): i64 {
                 return EXIT_USAGE;
             }
             vec_push(_tail_pidv, load64(&po));
-        } elif (which == 115) {
+        } elif (o == _tail_s_idx) {
             var ns = _tail_parse_secs(val);
             if (ns < 0) {
                 report_note("tail", val, "invalid number of seconds");
                 return EXIT_USAGE;
             }
             _tail_sleep_ns = ns;
-        } elif (which == 4) {
+        } elif (o == _tail_mus_idx) {
             var mo[32];
             var me = kriya_xstrtou(val, "", &mo);
             if (me == 0) { _tail_max_unch = load64(&mo); }
@@ -1119,7 +968,7 @@ fn _tail_scan_follow(): i64 {
                 return EXIT_USAGE;
             }
         }
-        i = i + step;
+        o = kriya_opt_next(_tail_spec);
     }
     return 0;
 }
@@ -1155,7 +1004,7 @@ fn _tail_follow_main(npos, mode_bytes, limit, from_start): i64 {
         if (_tail_had_pids == 0) {
             if (n == 1) {
                 var s0[144];
-                if (_tail_fd_stat(0, "-", &s0) == 0) {
+                if (_tail_fd_stat(0, &s0) == 0) {
                     if (_tail_is_reg(load64(&s0 + FS_STAT_MODE)) == 0) { blocking_stdin = 1; }
                 }
             }
@@ -1172,13 +1021,15 @@ fn _tail_follow_main(npos, mode_bytes, limit, from_start): i64 {
         if (_tail_file_follow(F + i * TF_SZ, n, mode_bytes, limit, from_start) == 0) { ok = 0; }
         i = i + 1;
     }
+    if (k_flush() < 0) { return EXIT_SUCCESS; }            # the output has gone: `main` reports it, exit 1
     if (_tail_drop_pipes(F, n) == 1) {
         var so[144];
         _tail_monitor = 0;
-        if (_tail_fd_stat(1, "", &so) == 0) {
-            if (_tail_type(load64(&so + FS_STAT_MODE)) == FS_S_IFIFO) { _tail_monitor = 1; }
+        if (_tail_fd_stat(1, &so) == 0) {
+            if ((load64(&so + FS_STAT_MODE) & FS_S_IFMT) == FS_S_IFIFO) { _tail_monitor = 1; }
         }
-        if (_tail_forever_loop(F, n) == 1) { return EXIT_FAILURE; }
+        if (_tail_forever_loop(F, n) == 1) { ok = 0; }
+        if (k_flush() < 0) { return EXIT_SUCCESS; }
     }
     if (ok == 0) { return EXIT_FAILURE; }
     return EXIT_SUCCESS;
@@ -1193,96 +1044,37 @@ fn cmd_tail(start: i64): i64 {
     # five, `-5c` is five bytes, `-5f` follows. Until 1.6.15 only the bare digits
     # were taken, `-5c` exited 2, and `tail +5 f` read a FILE named `+5`.
     # ⚠ FIRST ARGUMENT ONLY — `tail -c 3 -5` is a usage error, as it is in GNU.
-    # The expander enforces that and names the offender (`_kriya_obsnum_trailing`).
+    # The expander enforces that and names the offender.
     var obs[32];
-    var have_obs: i64 = 0;
+    store64(&obs + TAIL_OBS_COUNT, 10);
+    store64(&obs + TAIL_OBS_BYTES, 0);
+    store64(&obs + TAIL_OBS_START, 0);
+    store64(&obs + TAIL_OBS_FOLLOW, 0);
     if (start < kriya_argv_count()) {
         var tok0 = load64(kriya_argv_flat() + start * 8);
-        if (_tail_obs_parse(tok0, &obs) == 1) {
-            have_obs = 1;
-            if (load8(tok0) == 43) { have_obs = _tail_plus_is_count(start); }
+        var count: i64 = 1;
+        if (load8(tok0) == 43) { count = _tail_plus_is_count(start); }     # else a file named `+5`
+        if (count == 1) {
+            if (_tail_obs_parse(tok0, &obs) == 1) { kriya_obs_consume_first(); }
         }
-        if (have_obs == 1) { kriya_obs_consume_first(); }
     }
     if (kriya_args_parse_optval(_tail_spec, start, 110, "follow") != 0) {
-        k_write( 2, "kriya tail: error: bad option (see ADR 0002 for accepted syntax)\n", 65);
         return EXIT_USAGE;
     }
 
-    _tail_forever = 0;
+    _tail_forever = load64(&obs + TAIL_OBS_FOLLOW);
     _tail_by_name = 0;
     _tail_reopen = 0;
     _tail_had_pids = 0;
     _tail_hdr_first = 1;
-    if (have_obs == 1) {
-        if (load64(&obs + TAIL_OBS_FOLLOW) == 1) { _tail_forever = 1; }
-    }
-    var src = _tail_scan_follow();
+    var npos = flags_positional_count(_tail_spec);
+    _tail_headers = 0;
+    if (npos > 1) { _tail_headers = 1; }
+    var src = _tail_scan_options(&obs);
     if (src != 0) { return src; }
-
-    # ⛔ -n AND -c ARE LAST-WINS HERE FOR THE SAME REASON THEY ARE IN `head`, and
-    # this block had the same shape and the same defect. Measured against GNU
-    # coreutils 9.11 on `abcdefghij\nklmnop\n`:
-    #
-    #     $ tail -c 3 -n 1 h.txt      klmnop      (the -n answer)
-    #     $ kriya tail -c 3 -n 1      op          (the -c answer)
-    #
-    # ⚠ `-n 1 -c 3` agrees under both rules, and that is the order the suite
-    # covered. See the longer note in `src/cmd/head.cyr` — the two utilities are
-    # a pair and a fix to one that skips the other is half a fix.
-    # ⭐ The obsolescent first argument is not in the expanded argv at all: it
-    # comes first, so any `-n` or `-c` after it wins.
-    var mode_bytes: i64 = 0;
-    var limit: i64 = 10;
-    var from_start: i64 = 0;
-    if (have_obs == 1) {
-        limit = load64(&obs + TAIL_OBS_COUNT);
-        mode_bytes = load64(&obs + TAIL_OBS_BYTES);
-        from_start = load64(&obs + TAIL_OBS_START);
-    }
-
-    var n_arg = flags_get_str(_tail_spec, _tail_n_idx);
-    var c_arg = flags_get_str(_tail_spec, _tail_c_idx);
-
-    # ⚠ BOTH ARE VALIDATED EVEN THOUGH ONLY ONE IS USED: a bad count is a usage
-    # error whichever flag ends up losing.
-    #
-    # ⛔ AN EMPTY VALUE IS AN ERROR, NOT AN ABSENT OPTION. `--lines=` used to be
-    # skipped over — the option was thrown away and the DEFAULT ten lines
-    # printed, at exit 0. See the same note in `head.cyr`; both had it, because
-    # both were written from the same shape.
-    var n_val: i64 = 0 - 1;
-    var c_val: i64 = 0 - 1;
-    var n_from: i64 = 0;
-    var c_from: i64 = 0;
-    if (n_arg != 0) {
-        n_val = _tail_count(n_arg, &n_from);
-        if (n_val < 0) {
-            report_note("tail", n_arg, "invalid number of lines");
-            return EXIT_USAGE;
-        }
-    }
-    if (c_arg != 0) {
-        c_val = _tail_count(c_arg, &c_from);
-        if (c_val < 0) {
-            report_note("tail", c_arg, "invalid number of bytes");
-            return EXIT_USAGE;
-        }
-    }
-    var n_at: i64 = 0;
-    var c_at: i64 = 0;
-    if (n_val >= 0) { n_at = kriya_opt_seq(_tail_spec, 110, "lines"); }
-    if (c_val >= 0) { c_at = kriya_opt_seq(_tail_spec, 99,  "bytes"); }
-    if (n_at > c_at) {
-        limit = n_val;
-        mode_bytes = 0;
-        from_start = n_from;
-    }
-    if (c_at > n_at) {
-        limit = c_val;
-        mode_bytes = 1;
-        from_start = c_from;
-    }
+    var limit = load64(&obs + TAIL_OBS_COUNT);
+    var mode_bytes = load64(&obs + TAIL_OBS_BYTES);
+    var from_start = load64(&obs + TAIL_OBS_START);
 
     # GNU's warnings for the options that mean nothing without `-f`.
     if (_tail_reopen == 1) {
@@ -1299,26 +1091,11 @@ fn cmd_tail(start: i64): i64 {
         } else { _tail_had_pids = 1; }
     }
 
-    var npos = flags_positional_count(_tail_spec);
-
-    # ⛔ `-q` AND `-v` WERE A PRECEDENCE LADDER TWENTY LINES BELOW THE ONE THIS
-    # RELEASE REPLACED. Quiet won unconditionally here and verbose won
-    # unconditionally on the stdin path above, so the bug ran in both
-    # directions: `tail -q -v a b` dropped BOTH headers and concatenated two
-    # files with nothing marking the boundary, at exit 0, and `tail -v -q < f`
-    # emitted a header GNU suppresses. GNU resolves the pair by LAST
-    # OCCURRENCE, exactly as it does `-n`/`-c`.
-    #
-    # ⚠ The multi-file case is the one that costs something: `-q -v a b` is how
-    # a script forces headers back on after a wrapper injected `-q`, and the
-    # answer it got could not be split back into two files.
-    var show_headers: i64 = 0;
-    if (npos > 1) { show_headers = 1; }
-    var q_at = kriya_opt_seq(_tail_spec, 113, "quiet");
-    var v_at = kriya_opt_seq(_tail_spec, 118, "verbose");
-    if (v_at > q_at) { show_headers = 1; }
-    if (q_at > v_at) { show_headers = 0; }
-    _tail_headers = show_headers;
+    # ⛔ NOTHING ASKED FOR IS NOTHING DONE, as in GNU: no header, no operand opened, and no read, which of
+    # `yes | tail -n0` never ended (1.9.5). Nothing is 0, or from further on than any file goes.
+    var none: i64 = 0;
+    if (from_start == 1) { none = KRIYA_COUNT_MAX; }
+    if (limit == none) { if (_tail_forever == 0) { return EXIT_SUCCESS; } }
 
     # ⭐ `-f` on several files, `-F`, `--follow=name`, `--retry` and `--pid` (1.9.2): GNU's loop.
     # Until 1.9.2 `-f` took one file and refused two, exit 2.
@@ -1326,52 +1103,28 @@ fn cmd_tail(start: i64): i64 {
         return _tail_follow_main(npos, mode_bytes, limit, from_start);
     }
 
-    var any_failed: i64 = 0;
-    if (npos < 1) {
-        if (show_headers == 1) { _tail_emit_header("standard input", 1); }
-        var r = _tail_emit_one(0, "standard input", mode_bytes, limit, from_start);
-        if (r != 0) {
-            _tail_report("(stdin)", 0 - r);
-            any_failed = 1;
-        }
-        if (any_failed == 1) { return EXIT_FAILURE; }
-        return EXIT_SUCCESS;
-    }
-
+    var status: i64 = EXIT_SUCCESS;
     var i: i64 = 0;
-    var first: i64 = 1;
-    while (i < npos) {
-        var p = flags_positional(_tail_spec, i);
-        var fd: i64 = 0;
-        var name: i64 = p;
-        var is_stdin: i64 = 0;
-        if (load8(p) == 45) {
-            if (load8(p + 1) == 0) {
-                fd = 0;
-                is_stdin = 1;
-                name = "standard input";
-            }
-        }
-        if (is_stdin == 0) {
-            fd = k_open(p, 0, 0);
-            if (fd < 0) {
-                _tail_report(p, 0 - fd);
-                any_failed = 1;
-                i = i + 1;
-                continue;
-            }
-        }
-        if (show_headers == 1) { _tail_emit_header(name, first); }
-        var r = _tail_emit_one(fd, name, mode_bytes, limit, from_start);
-        if (r != 0) {
-            _tail_report(name, 0 - r);
-            any_failed = 1;
-        }
-        if (is_stdin == 0) { k_close( fd); }
-        first = 0;
+    while (i < npos || i == 0) {
+        var name = "-";                                    # standard input, and all there is without operands
+        if (npos > 0) { name = flags_positional(_tail_spec, i); }
         i = i + 1;
+        var fd: i64 = 0;
+        if (streq(name, "-") == 1) { name = "standard input"; }
+        else { fd = fs_openat(fs_at_fdcwd(), name, 0, 0); }
+        var r = fd;
+        var out: i64 = 0;
+        if (fd >= 0) {
+            _tail_header(name);
+            r = _tail_emit(fd, mode_bytes, limit, from_start);
+            if (fd > 0) { k_close(fd); }
+            out = k_flush();
+        }
+        if (r < 0) {
+            if (r != out) { errmsg_report("tail", name, 0 - r); }  # not the output's: see `head`
+            status = EXIT_FAILURE;
+        }
+        if (out < 0) { return EXIT_SUCCESS; }              # `main` reports it, and makes this 0 a 1
     }
-
-    if (any_failed == 1) { return EXIT_FAILURE; }
-    return EXIT_SUCCESS;
+    return status;
 }

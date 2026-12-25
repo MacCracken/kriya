@@ -24,14 +24,16 @@ include "src/lib/str.cyr"
 # `quote.cyr` is pure byte work and depends on nothing above it; it sits here
 # because that is its place in `src/main.cyr`.
 include "src/lib/quote.cyr"
+include "src/lib/lines.cyr"
 # ⚠ M15e, PRE-EMPTIVELY again. `src/lib/icase.cyr` is exercised directly below;
 # `grep.cyr` and `find.cyr` are its live callers but neither is in this subset,
 # so a missing include would stay green until one of them arrived.
 include "src/lib/icase.cyr"
 include "src/lib/bre.cyr"
+include "src/lib/regex.cyr"
+include "src/lib/litset.cyr"
 include "src/lib/fs.cyr"
-# ⚠ M15e. `src/lib/userdb.cyr` is exercised below and reads `FsStat` offsets,
-# so it must come AFTER fs.cyr — the same ordering `src/main.cyr` uses.
+# ⚠ M15e. `src/lib/userdb.cyr` is exercised below; its read buffer is fs.cyr's.
 include "src/lib/userdb.cyr"
 include "src/lib/protected.cyr"
 include "src/lib/args.cyr"
@@ -66,25 +68,31 @@ include "src/lib/report.cyr"
 # `md5.cyr` and `vercmp.cyr` are `sort -R` and `-V`.
 include "src/lib/md5.cyr"
 include "src/lib/vercmp.cyr"
-# `datetime.cyr` is `date -d` and `touch -d`, and `date.cyr` prints through its calendar (1.9.3).
+# `datetime.cyr` is `date -d` and `touch -d` (1.9.3); `strftime.cyr` formats for `date`, `ls` and `stat` (1.9.5).
 include "src/lib/datetime.cyr"
+include "src/lib/strftime.cyr"
+include "src/lib/human.cyr"
+include "src/cmd/df.cyr"
 include "src/cmd/sort.cyr"
 include "src/cmd/cut.cyr"
 include "src/cmd/seq.cyr"
 # ⚠ M15e, PRE-EMPTIVELY (1.6.17). `printf.cyr` is here for its number reader,
 # `_pf_num`, which reports through `report.cyr` above and reads nothing else.
 include "src/cmd/printf.cyr"
+include "src/cmd/sleep.cyr"
 # ⚠ M15e, PRE-EMPTIVELY (1.7.0). The batch builder `find -exec +` and `xargs`
 # share; pure but for the rlimit and /proc/self/environ reads.
 include "src/lib/argbatch.cyr"
 # ⚠ M15e (1.7.1): the mode compiler `find -perm` uses. Pure.
 include "src/lib/mode.cyr"
-# ⚠ M15e, PRE-EMPTIVELY (1.8.5): `date.cyr` for its directive scanner,
-# `_date_scan_directive`, which reads the format string and nothing else.
-include "src/cmd/date.cyr"
 # ⚠ M15e (1.8.6): the walk module, for its path buffer, level chunks and stack guard. It needs
 # `fs.cyr` and `report.cyr`, both above.
 include "src/lib/walk.cyr"
+# For its totals and for the rules it has where there is no device number, which no run on Linux can show (1.9.5).
+include "src/cmd/du.cyr"
+# ⚠ M15e, PRE-EMPTIVELY (1.9.5). `cp.cyr` is here for what it remembers of the files it copied, and for the
+# name a source gets in a directory: both work on a stat buffer and on text.
+include "src/cmd/cp.cyr"
 
 # ⭐ The modes the real callers use, so a test reads as "FORMAT says this, `%b`
 # says that" rather than as a bitmask.
@@ -95,8 +103,8 @@ include "src/lib/walk.cyr"
 # assertion into a failure with no hint of the cause. The `mode constants` group
 # below now PINS each literal against the enum, so the next added bit fails on a
 # line that names the problem.
-var MODE_FMT  = 14;  # ALLOW_C | ALLOW_X | DQUOTE            — printf FORMAT
-var MODE_B    = 15;  # ...| OCTAL_PREFIX                     — printf %b
+var MODE_FMT  = 30;  # ALLOW_C | ALLOW_X | DQUOTE | ALLOW_U  — printf FORMAT
+var MODE_B    = 31;  # ...| OCTAL_PREFIX                     — printf %b
 var MODE_ECHO = 7;   # ALLOW_C | ALLOW_X | OCTAL_PREFIX      — echo -e (no DQUOTE)
 
 # `str_u64_digits` of `v`, compared with `want`: 1 when they are the same bytes.
@@ -121,6 +129,40 @@ fn _t_perm(text, dir): i64 {
     return kmode_adjust(0, dir, 0, mc);
 }
 
+# `t` and three words as `seq` reads them; how many tokens stand before the operands' `--`.
+fn _t_nums(spec, a, b, c): i64 {
+    var av[32];
+    store64(&av, "t");
+    store64(&av + 8, a);
+    store64(&av + 16, b);
+    store64(&av + 24, c);
+    var n = _kriya_expand(spec, 4, &av, 0, KX_NUMBERS);
+    var i: i64 = 0;
+    while (i < n) {
+        if (streq(load64(_kriya_expanded + i * 8), "--") == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# `mv`'s question in `_cp_copy_as`: 1 when the file `ino`, now with `nlink` names, `size` bytes and `mtime`,
+# is linked to a first copy — which is then one name nearer to its last — and 0 when it is copied.
+fn _t_linked(ino, nlink, size, mtime): i64 {
+    var st[144];
+    memset(&st, 0, 144);
+    store64(&st + FS_STAT_INO, ino);
+    store64(&st + FS_STAT_NLINK, nlink);
+    store64(&st + FS_STAT_SIZE, size);
+    store64(&st + FS_STAT_MTIME, mtime);
+    var slot = fs_inoset_find(_cp_links, 0, ino);
+    if (_cp_first_copy(slot, &st) != 0) {
+        if (_cp_moving == 1) { _cp_name_met(slot, &st); }
+        return 1;
+    }
+    if (nlink > 1) { _cp_links_record(&st, &st, "d/f"); }
+    return 0;
+}
+
 # Decode the escape at the START of `lit`, which must begin with a backslash.
 # `strlen` for the bound is the same thing printf's callers pass.
 fn _t_esc(lit, mode, out): i64 {
@@ -132,6 +174,52 @@ fn _t_esc(lit, mode, out): i64 {
 fn _t_rw(pat, mode, err_p): i64 {
     var len: i64 = 0;
     return icase_rewrite(pat, strlen(pat), mode, &len, err_p);
+}
+
+# The set of `pat`, a bracket expression, under `mode`: how many bytes are in it, or minus the
+# ICASE_E_ code. `_t_in` asks for one byte, the negation applied.
+var _t_set = 0;
+fn _t_bset(pat, mode): i64 {
+    if (_t_set == 0) { _t_set = alloc(ICASE_SET_SIZE); }
+    var err: i64 = ICASE_OK;
+    if (icase_parse_set(pat, strlen(pat), 0, _t_set, mode, &err) != strlen(pat)) { return 0 - err; }
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while (i < ICASE_SET_SIZE) {
+        n = n + _t_in(i);
+        i = i + 1;
+    }
+    return n;
+}
+fn _t_in(c): i64 { return load8(_t_set + c) ^ icase_neg; }
+
+# Compile `pat` under the RX_ flags and search `text`: 100 * start + end of the match, -1 for none,
+# -2 when the pattern is refused, -3 when it is a literal (`_t_lit` has a copy of it).
+var _t_lit = 0;
+fn _t_rx(pat, flags, text): i64 {
+    var h = rx_compile(pat, strlen(pat), flags);
+    if (h == 0) { return 0 - 2; }
+    if (load64(h + RX_KIND) == RX_LITERAL) {
+        _t_lit = alloc(load64(h + RX_LLEN) + 1);
+        memcpy(_t_lit, load64(h + RX_LIT), load64(h + RX_LLEN));
+        store8(_t_lit + load64(h + RX_LLEN), 0);
+        return 0 - 3;
+    }
+    var a: i64 = 0;
+    var b: i64 = 0;
+    if (rx_find(h, text, strlen(text), 0, &a, &b) == 0) { return 0 - 1; }
+    return a * 100 + b;
+}
+
+# 1 when the message for the last refused pattern begins with `s`.
+fn _t_rxerr(s): i64 { return memeq(rx_err(), s, strlen(s)); }
+
+# Search `text` for the strings of the set `ls`: 100 * start + end, or -1.
+fn _t_ls(ls, text, flags): i64 {
+    var a: i64 = 0;
+    var b: i64 = 0;
+    if (litset_find(ls, text, strlen(text), 0, flags, &a, &b) == 0) { return 0 - 1; }
+    return a * 100 + b;
 }
 
 # Copy `lit` into a fresh writable buffer and parse it as one database line.
@@ -226,6 +314,25 @@ fn _t_dt(s): i64 {
     return load64(&out);
 }
 
+# 1 when `human_size` of these is exactly `want`.
+fn _t_hs(n, from, to, scale, want): i64 {
+    var out[40];
+    var k = human_size(n, from, to, scale, &out);
+    store8(&out + k, 0);
+    return streq(&out, want);
+}
+
+# 1 when `fmt` of the time `sec`.`ns` is exactly `want`.
+fn _t_sf(fmt, sec, ns, want): i64 {
+    var tm[64];
+    var out[256];
+    kdt_civil(sec, &tm);
+    var n = strf_buf(fmt, &tm, ns, sec, &out, 255);
+    if (n < 0) { return 0 - 1; }
+    store8(&out + n, 0);
+    return streq(&out, want);
+}
+
 # `kdt_civil` of `e`, packed as YYYYMMDD (sign on the year) for one comparison.
 fn _t_civ(e): i64 {
     var c[64];
@@ -282,6 +389,42 @@ fn _t_field(spec, line, which): i64 {
     return load64(&lim) - line;
 }
 
+# How many pairs out of the `n` strings at `list`, each ended by a NUL, the number a `sort` record keeps
+# orders otherwise than the key does: one over the whole line, with the letters `opts`.
+fn _t_head_wrong(list, n, opts): i64 {
+    _so_tables();
+    var k = _so_key_new();
+    store64(k + SO_K_SWORD, 0 - 1);
+    _so_set_ordering(opts, 0, k, 3);
+    _so_keys = &k;
+    _so_nkeys = 1;
+    _so_aux_init();
+    var ra[72];
+    var rb[72];
+    var wrong: i64 = 0;
+    var a = list;
+    var i: i64 = 0;
+    while (i < n) {
+        _so_rec_set(&ra, a, strlen(a));
+        var b = list;
+        var j: i64 = 0;
+        while (j < n) {
+            _so_rec_set(&rb, b, strlen(b));
+            var ha = load64(&ra + SO_R_AUX);
+            var hb = load64(&rb + SO_R_AUX);
+            var c = _so_keycompare(&ra, &rb);
+            if (ha < hb) { if (c >= 0) { wrong = wrong + 1; } }
+            if (ha > hb) { if (c <= 0) { wrong = wrong + 1; } }
+            b = b + strlen(b) + 1;
+            j = j + 1;
+        }
+        a = a + strlen(a) + 1;
+        i = i + 1;
+    }
+    _so_nkeys = 0;
+    return wrong;
+}
+
 fn _t_hcmp(a, b): i64 {
     _so_tables();
     return _t_sign(_so_cmp_human(a, strlen(a), b, strlen(b)));
@@ -300,6 +443,52 @@ fn _t_cut(s, fields): i64 {
     var v = _cut_parse_list(s, fields);
     if (v == 0) { return 0 - 1; }
     return vec_len(v);
+}
+
+# The ranges of the LIST `s` as `_cut_set_ranges` leaves them, in decimal: `lo * 10 + hi`, two digits
+# each, `99` for a `hi` that is open.
+fn _t_cutr(s, complement, apart): i64 {
+    _cut_set_ranges(_cut_parse_list(s, 0), complement, apart);
+    var r = _cut_rp;
+    var v: i64 = 0;
+    while (load64(r) < KRIYA_COUNT_MAX) {
+        var hi = load64(r + 8);
+        if (hi == KRIYA_COUNT_MAX) { hi = 9; }
+        v = v * 100 + load64(r) * 10 + hi;
+        r = r + 16;
+    }
+    return v;
+}
+
+# A file with no name that holds the `n` bytes at `buf`, open at its start.
+fn _t_file(buf, n): i64 {
+    var name[48];
+    memcpy(&name, "/tmp/kriya-lines-", 17);
+    var d = str_u64_digits(sys_getpid(), 10, 0, &name + 17);
+    store8(&name + 17 + d, 0);
+    var fd = k_open(&name, 706, 0o600);                    # O_RDWR | O_CREAT | O_EXCL | O_TRUNC
+    if (fd < 0) { return fd; }
+    k_unlink(&name);
+    k_write_fd(fd, buf, n);
+    k_lseek(fd, 0, 0);
+    return fd;
+}
+
+# `bytes_nth` and `bytes_count` against a loop, on `n` bytes at `p`: how many answers differ.
+fn _t_nth_wrong(p, n, c): i64 {
+    var wrong: i64 = 0;
+    var seen: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) {
+        if (load8(p + i) == c) {
+            seen = seen + 1;
+            if (bytes_nth(p, n, c, seen) != i + 1) { wrong = wrong + 1; }
+        }
+        i = i + 1;
+    }
+    if (bytes_nth(p, n, c, seen + 1) != 0 - 1 - seen) { wrong = wrong + 1; }
+    if (bytes_count(p, n, c) != seen) { wrong = wrong + 1; }
+    return wrong;
 }
 
 # Where the BRE `pat` matches in `text`, as start * 100 + end, or -1 for no match and
@@ -352,6 +541,25 @@ fn main() {
     # pointer-only function — see path.cyr header. `path_normalize`
     # produces canonical input.
 
+    test_group("path_walk_operand");
+    assert_streq(path_walk_operand("a//"),   "a/",   "a// -> a/");
+    assert_streq(path_walk_operand("a/b"),   "a/b",  "a/b stays");
+    assert_streq(path_walk_operand("a//b"),  "a//b", "a//b stays");
+    assert_streq(path_walk_operand("a/"),    "a/",   "a/ stays");
+    assert_streq(path_walk_operand("//"),    "//",   "// stays");
+    assert_streq(path_walk_operand("////"),  "/",    "//// -> /");
+    assert_streq(path_walk_operand(""),      "",     "nothing stays");
+
+    test_group("glob_excl_hit");
+    assert_eq(glob_excl_hit(glob_excl_new("a\\"), "x/a\\", 1), 1, "a lone backslash at the end is one");
+    assert_eq(glob_excl_hit(glob_excl_new("\\*"), "*", 0), 1, "an escaped star is a star");
+    assert_eq(glob_excl_hit(glob_excl_new("\\*"), "ab", 0), 0, "...and nothing else");
+    assert_eq(glob_excl_hit(glob_excl_new(""), "a/", 1), 1, "nothing is what follows the slash of a/");
+    assert_eq(glob_excl_hit(glob_excl_new(""), "a", 1), 0, "...and not in a");
+    assert_eq(glob_excl_hit(glob_excl_new("/b"), "a//b", 1), 1, "a text, between two slashes");
+    assert_eq(glob_excl_hit(glob_excl_new("/[b]"), "a//b", 1), 0, "...but not a pattern");
+    assert_eq(glob_excl_hit(glob_excl_new("b"), "a/b", 0), 0, "whole names only");
+
     test_group("path_basename_len");
     assert_eq(path_basename_len("/usr/bin/cp"), 2, "/usr/bin/cp -> 2");
     assert_eq(path_basename_len("cp"),          2, "cp -> 2");
@@ -376,6 +584,13 @@ fn main() {
     assert_eq(streq(path_dirname("/a"),     "/"),    1, "/a -> /");
     assert_eq(streq(path_dirname("/"),      "/"),    1, "/ -> /");
     assert_eq(streq(path_dirname(""),       "."),    1, "empty -> .");
+    # The slashes before the last component go too (1.9.5): `a//b` was `a/`.
+    assert_eq(streq(path_dirname("a//b"),   "a"),    1, "a//b -> a");
+    assert_eq(streq(path_dirname("//a//b/"), "//a"), 1, "//a//b/ -> //a");
+    assert_eq(streq(path_dirname("///a"),   "/"),    1, "///a -> /");
+    assert_eq(path_dirname_len("a"),        0,          "no directory in the name: 0, for `.`");
+    assert_eq(path_dirname_len("//"),       1,          "slashes only: the first of them");
+    assert_eq(path_dirname_len(0),          0,          "null -> 0");
 
     test_group("path_normalize");
     assert_eq(streq(path_normalize(""),               "."),    1, "empty -> .");
@@ -387,6 +602,11 @@ fn main() {
     assert_eq(streq(path_normalize("a/../../b"),      "../b"), 1, "relative keeps leading ..");
     assert_eq(streq(path_normalize("/a/b/"),          "/a/b"), 1, "trailing slash dropped");
     assert_eq(streq(path_normalize("//a//b"),         "/a/b"), 1, "duplicate slashes collapsed");
+    assert_eq(streq(path_normalize("../../a/../.."),  "../../.."), 1, ".. cannot take a leading .. off");
+    assert_eq(streq(path_normalize("a/b/../.."),      "."),    1, "a relative path that comes back is .");
+    assert_eq(streq(path_normalize("/a/.."),          "/"),    1, "...and an absolute one is /");
+    assert_eq(streq(path_normalize("..a/.b/..."),     "..a/.b/..."), 1, "names that only start with dots");
+    assert_eq(streq(path_normalize(0),                "."),    1, "null -> .");
 
     test_group("path_join");
     assert_eq(streq(path_join("/a/b", "c"),    "/a/b/c"), 1, "simple join");
@@ -394,6 +614,8 @@ fn main() {
     assert_eq(streq(path_join("/a", "/b"),     "/b"),     1, "absolute b wins");
     assert_eq(streq(path_join("", "b"),        "b"),      1, "empty a");
     assert_eq(streq(path_join("a", ""),        "a/"),     1, "empty b appends slash");
+    assert_eq(streq(path_join("a", 0),         "a"),      1, "null b is a copy of a");
+    assert_eq(streq(path_join(0, "b"),         "b"),      1, "null a is a copy of b");
 
     test_group("path_is_under");
     assert_eq(path_is_under("/a/b",   "/a/b/c"),       1, "child is under parent");
@@ -426,29 +648,30 @@ fn main() {
     assert_eq(kriya_parse_nonneg_int("-1"),   0 - 1,    "leading sign -> -1");
     assert_eq(kriya_parse_nonneg_int(0),      0 - 1,    "null pointer -> -1");
 
-    test_group("kriya_parse_count — GNU's xstrtoumax shape, saturating");
-    assert_eq(kriya_parse_count("0"),     0,     "\"0\" -> 0");
-    assert_eq(kriya_parse_count("3"),     3,     "\"3\" -> 3");
-    assert_eq(kriya_parse_count("007"),   7,     "leading zeros");
-    assert_eq(kriya_parse_count(" 3"),    3,     "leading blank, as GNU");
-    assert_eq(kriya_parse_count("\t3"),   3,     "leading tab, as GNU");
-    assert_eq(kriya_parse_count("+3"),    3,     "one plus");
-    assert_eq(kriya_parse_count(" +3"),   3,     "blank, then the plus");
-    assert_eq(kriya_parse_count("++3"),   0 - 1, "two pluses");
-    assert_eq(kriya_parse_count("+ 3"),   0 - 1, "a blank after the plus");
-    assert_eq(kriya_parse_count("+"),     0 - 1, "a plus and no digits");
-    assert_eq(kriya_parse_count("-3"),    0 - 1, "a minus is the CALLER's to take");
-    assert_eq(kriya_parse_count("3 "),    0 - 1, "a trailing blank");
-    assert_eq(kriya_parse_count("3k"),    0 - 1, "a suffix: units are kriya_parse_count_units's (1.9.2)");
-    assert_eq(kriya_parse_count(""),      0 - 1, "empty");
-    assert_eq(kriya_parse_count(" "),     0 - 1, "a blank alone");
-    assert_eq(kriya_parse_count(0),       0 - 1, "null");
-    assert_eq(kriya_parse_count("9223372036854775806"), 9223372036854775806, "one below the ceiling");
-    assert_eq(kriya_parse_count("9223372036854775807"), KRIYA_COUNT_MAX, "the ceiling");
-    assert_eq(kriya_parse_count("9223372036854775808"), KRIYA_COUNT_MAX, "one past it saturates");
+    test_group("kriya_parse_count_units — GNU's xstrtoumax shape, saturating");
+    assert_eq(kriya_parse_count_units("0"),     0,     "\"0\" -> 0");
+    assert_eq(kriya_parse_count_units("3"),     3,     "\"3\" -> 3");
+    assert_eq(kriya_parse_count_units("007"),   7,     "leading zeros");
+    assert_eq(kriya_parse_count_units(" 3"),    3,     "leading blank, as GNU");
+    assert_eq(kriya_parse_count_units("\t3"),   3,     "leading tab, as GNU");
+    assert_eq(kriya_parse_count_units("+3"),    3,     "one plus");
+    assert_eq(kriya_parse_count_units(" +3"),   3,     "blank, then the plus");
+    assert_eq(kriya_parse_count_units("++3"),   0 - 1, "two pluses");
+    assert_eq(kriya_parse_count_units("+ 3"),   0 - 1, "a blank after the plus");
+    assert_eq(kriya_parse_count_units("+"),     0 - 1, "a plus and no digits");
+    assert_eq(kriya_parse_count_units("-3"),    0 - 1, "a minus is the CALLER's to take");
+    assert_eq(kriya_parse_count_units("3 "),    0 - 1, "a trailing blank");
+    assert_eq(kriya_parse_count_units("3k"),    3072, "a unit");
+    assert_eq(kriya_parse_count_units("3x"),    0 - 1, "no unit");
+    assert_eq(kriya_parse_count_units(""),      0 - 1, "empty");
+    assert_eq(kriya_parse_count_units(" "),     0 - 1, "a blank alone");
+    assert_eq(kriya_parse_count_units(0),       0 - 1, "null");
+    assert_eq(kriya_parse_count_units("9223372036854775806"), 9223372036854775806, "one below the ceiling");
+    assert_eq(kriya_parse_count_units("9223372036854775807"), KRIYA_COUNT_MAX, "the ceiling");
+    assert_eq(kriya_parse_count_units("9223372036854775808"), KRIYA_COUNT_MAX, "one past it saturates");
     # ⛔ The value that WRAPPED to one line through kriya_parse_nonneg_int.
-    assert_eq(kriya_parse_count("18446744073709551617"), KRIYA_COUNT_MAX, "2^64 + 1 saturates, never wraps");
-    assert_eq(kriya_parse_count("99999999999999999999"), KRIYA_COUNT_MAX, "twenty nines");
+    assert_eq(kriya_parse_count_units("18446744073709551617"), KRIYA_COUNT_MAX, "2^64 + 1 saturates, never wraps");
+    assert_eq(kriya_parse_count_units("99999999999999999999"), KRIYA_COUNT_MAX, "twenty nines");
     var cdl: i64 = 0;
     assert_eq(kriya_count_digits("12ab", &cdl), 12, "digits stop at a letter");
     assert_eq(cdl, 2, "...and say how many they were");
@@ -558,44 +781,177 @@ fn main() {
     assert_eq(_t_cut("-", 1), 0 - 1, "no endpoint");
     assert_eq(_t_cut("1-18446744073709551616", 0), 0 - 1, "past 2^64: too large (was everything)");
 
-    test_group("_seq_parse_signed — refuses what an i64 cannot hold (1.6.16)");
-    assert_eq(_seq_parse_signed("9223372036854775807"), KRIYA_COUNT_MAX, "the ceiling");
-    assert_eq(_seq_err, 0, "...parses");
-    _seq_parse_signed("18446744073709551617");
-    assert_eq(_seq_err, 2, "2^64 + 1: overflow (was 1)");
-    assert_eq(_seq_parse_signed("-9223372036854775807"), 0 - KRIYA_COUNT_MAX, "the floor + 1");
+    test_group("_cut_set_ranges — in order, joined, inverted (1.9.5)");
+    assert_eq(_t_cutr("5,1-3", 0, 0), 1355, "put in order");
+    assert_eq(_t_cutr("1-3,2-5,4", 0, 1), 15, "overlapping ranges are one");
+    assert_eq(_t_cutr("1-2,3,4-", 0, 0), 19, "touching ones too");
+    assert_eq(_t_cutr("1-2,3,4-", 0, 1), 123349, "...unless something goes between them");
+    assert_eq(_t_cutr("2-3,5", 1, 0), 114469, "inverted: 1, 4, 6-");
+    assert_eq(_t_cutr("1,2,4-", 1, 1), 33, "inverted: touching ranges leave nothing between");
+    assert_eq(_t_cutr("1-", 1, 0), 0, "inverted: everything leaves nothing");
 
-    test_group("kriya_parse_octal_mode");
-    # Comparisons are decimal: 0o755=493, 0o700=448, 0o644=420,
-    # 0o777=511, 0o7=7, 0o70=56, 0o1000=512 (out of range).
-    assert_eq(kriya_parse_octal_mode("0"),     0,      "\"0\" -> 0");
-    assert_eq(kriya_parse_octal_mode("7"),     7,      "\"7\" -> 7");
-    assert_eq(kriya_parse_octal_mode("70"),    56,     "\"70\" -> 56");
-    assert_eq(kriya_parse_octal_mode("755"),   493,    "\"755\" -> 0o755");
-    assert_eq(kriya_parse_octal_mode("0755"),  493,    "\"0755\" -> 0o755");
-    assert_eq(kriya_parse_octal_mode("700"),   448,    "\"700\" -> 0o700");
-    assert_eq(kriya_parse_octal_mode("0644"),  420,    "\"0644\" -> 0o644");
-    assert_eq(kriya_parse_octal_mode("777"),   511,    "\"777\" -> 0o777");
-    assert_eq(kriya_parse_octal_mode("7777"),  4095,   "\"7777\" -> 0o7777 (full 12-bit)");
-    assert_eq(kriya_parse_octal_mode(""),      0 - 1,  "empty -> -1");
-    assert_eq(kriya_parse_octal_mode("8"),     0 - 1,  "non-octal digit 8 -> -1");
-    assert_eq(kriya_parse_octal_mode("9"),     0 - 1,  "non-octal digit 9 -> -1");
-    assert_eq(kriya_parse_octal_mode("u+x"),   0 - 1,  "symbolic mode -> -1 (deferred to chmod)");
-    assert_eq(kriya_parse_octal_mode("10000"), 0 - 1,  "value 0o10000 overflows 12 bits -> -1");
-    assert_eq(kriya_parse_octal_mode("755a"),  0 - 1,  "trailing non-digit -> -1");
-    assert_eq(kriya_parse_octal_mode("-1"),    0 - 1,  "leading sign -> -1");
-    assert_eq(kriya_parse_octal_mode(0),       0 - 1,  "null pointer -> -1");
+    test_group("lines — one line at a time, of any length (1.9.5)");
+    # `ab`, a line longer than the first buffer, one with NULs, an empty one, and one without its newline.
+    var lb = alloc(400000);
+    memset(lb, 120, 400000);
+    memcpy(lb, "ab\n", 3);
+    memcpy(lb + 300003, "\n\0c\0\n\ntail", 10);
+    var lfd = _t_file(lb, 300013);
+    assert(lfd >= 0, "a scratch file opens");
+    var ln = lines_new();
+    lines_open(ln, lfd);
+    assert_eq(lines_next(ln, 10), 1, "the first line");
+    assert_eq(lines_len(ln), 2, "...is `ab`");
+    assert_eq(load8(lines_ptr(ln) + 1), 98, "...and says so");
+    assert_eq(lines_next(ln, 10), 1, "a line of 300,000 bytes");
+    assert_eq(lines_len(ln), 300000, "...is whole (was cut at 65,535)");
+    assert_eq(load8(lines_ptr(ln) + 299999), 120, "...to its last byte");
+    assert_eq(lines_term(ln), 1, "...and had its newline");
+    assert_eq(lines_next(ln, 10), 1, "a line with NULs in it");
+    assert_eq(lines_len(ln), 3, "...is three bytes");
+    assert_eq(lines_next(ln, 10), 1, "an empty line");
+    assert_eq(lines_len(ln), 0, "...is a line");
+    assert_eq(lines_next(ln, 10), 1, "the last line");
+    assert_eq(lines_len(ln), 4, "...is `tail`");
+    assert_eq(lines_term(ln), 0, "...without its newline");
+    assert_eq(lines_next(ln, 10), 0, "then the end");
+    assert_eq(lines_next(ln, 10), 0, "...which stays the end");
+    # The same reader on the same file again, by NULs: two, and what is left.
+    k_lseek(lfd, 0, 0);
+    lines_open(ln, lfd);
+    assert_eq(lines_next(ln, 0), 1, "by NUL: the first record");
+    assert_eq(lines_len(ln), 300004, "...is everything before one");
+    assert_eq(lines_next(ln, 0), 1, "...the second");
+    assert_eq(lines_len(ln), 1, "...is `c`");
+    assert_eq(lines_next(ln, 0), 1, "...and the last");
+    assert_eq(lines_len(ln), 6, "...is the rest");
+    assert_eq(lines_next(ln, 0), 0, "...and no more");
+    lines_open(ln, lfd);
+    assert_eq(lines_next(ln, 10), 0, "nothing to read is no line");
+    k_close(lfd);
+    # A newline that ends one read, and the line after it.
+    memset(lb, 120, 65600);
+    store8(lb + 65535, 10);
+    lfd = _t_file(lb, 65600);
+    lines_open(ln, lfd);
+    lines_next(ln, 10);
+    assert_eq(lines_len(ln), 65535, "a newline as the last byte of a read");
+    assert_eq(lines_next(ln, 10), 1, "...and what follows it");
+    assert_eq(lines_len(ln), 64, "...is a line of its own");
+    k_close(lfd);
+    assert_eq(lines_next(ln, 10), 0, "...the last");
+    lines_open(ln, 0 - 1);
+    assert_eq(lines_next(ln, 10), 0 - 9, "a read that fails is a negative errno");
+    assert_eq(lines_part(ln, 10), 0 - 9, "...by parts too");
 
+    test_group("lines_part — a line as it is read (1.9.5)");
+    memset(lb, 120, 65536);
+    memcpy(lb + 65530, "yz\n\nabcd", 8);                   # one read ends in the middle of `abcd`
+    lfd = _t_file(lb, 65538);
+    lines_open(ln, lfd);
+    assert_eq(lines_part(ln, 10), 1, "a line that is all there");
+    assert_eq(lines_len(ln) * 10 + lines_more(ln), 655320, "...is one part");
+    assert_eq(lines_part(ln, 10), 1, "an empty one");
+    assert_eq(lines_len(ln) * 10 + lines_more(ln), 0, "...as well");
+    assert_eq(lines_part(ln, 10), 1, "the start of the next");
+    assert_eq(lines_len(ln) * 10 + lines_more(ln), 21, "...is what was read of it");
+    lines_back(ln, 1);
+    assert_eq(lines_part(ln, 10), 1, "given back, a byte comes again");
+    assert_eq(lines_len(ln) * 10 + lines_more(ln), 31, "...in front of the next read");
+    assert_eq(load8(lines_ptr(ln)), 98, "...and is the same one");
+    lines_back(ln, 3);
+    assert_eq(lines_part(ln, 10), 1, "and at the end of the input");
+    assert_eq(lines_len(ln) * 10 + lines_more(ln), 30, "...what was given back is the last part");
+    assert_eq(lines_term(ln), 0, "...of a line without its newline");
+    assert_eq(lines_part(ln, 10), 0, "then the end");
+    assert_eq(lines_part(ln, 10), 0, "...which stays the end");
+    k_lseek(lfd, 65534, 0);
+    lines_open(ln, lfd);
+    lines_part(ln, 10);
+    assert_eq(lines_part(ln, 10), 1, "a line that was begun is always ended");
+    assert_eq(lines_len(ln) * 10 + lines_more(ln), 0, "...by a part with nothing in it");
+    assert_eq(lines_part(ln, 10), 0, "...and that was the last");
+    k_close(lfd);
+
+    test_group("_cut_whole — no character in two halves (1.9.5)");
+    assert_eq(_cut_whole("abc", 3), 3, "ASCII is whole");
+    assert_eq(_cut_whole("ab\xc3", 3), 2, "the first of two bytes waits");
+    assert_eq(_cut_whole("a\xc3\xa9", 3), 3, "...both do not");
+    assert_eq(_cut_whole("a\xe2\x82", 3), 1, "two of three bytes wait");
+    assert_eq(_cut_whole("\xe2\x82\xac", 3), 3, "...three do not");
+    assert_eq(_cut_whole("\xf0\x9d\x84", 3), 0, "three of four bytes wait");
+    assert_eq(_cut_whole("\xf0\x9d\x84\x9e", 4), 4, "...four do not");
+    assert_eq(_cut_whole("\x80\x80\x80\x80", 4), 4, "what begins nowhere waits for nothing");
+    assert_eq(_cut_whole("\xc3z", 2), 2, "nor does a character that was broken off");
+
+    test_group("bytes_nth — a word at a time (1.9.5)");
+    # Every byte near the ones the word test could take for another: 0, 1, 127, 128, 129, 255.
+    var near = "\0\x01\x7f\x80\x81\xff\n\x0b";
+    var bi: i64 = 0;
+    var bs: i64 = 12345;
+    while (bi < 500) {
+        bs = (bs * 1103515245 + 12345) & 0x7fffffff;
+        store8(lb + bi, load8(near + ((bs >> 16) & 7)));
+        bi = bi + 1;
+    }
+    assert_eq(_t_nth_wrong(lb, 500, 10), 0, "newlines, and how many");
+    assert_eq(_t_nth_wrong(lb + 3, 401, 0), 0, "NULs, from an odd address");
+    assert_eq(_t_nth_wrong(lb + 5, 90, 128), 0, "a byte with the top bit set");
+    assert_eq(_t_nth_wrong(lb, 7, 255), 0, "less than a word");
+    assert_eq(bytes_nth(lb, 0, 10, 1), 0 - 1, "nothing at all");
+
+    test_group("input_last_at — the last lines from the end of a file (1.9.5)");
+    # 40,000 lines of five bytes over three reads, then one without its newline.
+    bi = 0;
+    while (bi < 40000) { memcpy(lb + bi * 5, "abcd\n", 5); bi = bi + 1; }
+    memcpy(lb + 200000, "end", 3);
+    lfd = _t_file(lb, 200003);
+    assert_eq(input_size(lfd), 200003, "a file longer than one read has a size");
+    assert_eq(input_last_at(lfd, 0, 200003, 1), 200000, "the unended line is the last one");
+    assert_eq(input_last_at(lfd, 0, 200003, 2), 199995, "...and there is one before it");
+    assert_eq(input_last_at(lfd, 0, 200000, 1), 199995, "a newline at the end ends the last line");
+    assert_eq(input_last_at(lfd, 0, 200000, 20000), 100000, "20,000 lines, over more than one read");
+    assert_eq(input_last_at(lfd, 0, 200000, 40000), 0, "all of them");
+    assert_eq(input_last_at(lfd, 0, 200000, KRIYA_COUNT_MAX), 0, "more than there are");
+    assert_eq(input_last_at(lfd, 199990, 200000, 5), 199990, "not in front of where it is to begin");
+    assert_eq(input_last_at(lfd, 0, 200000, 0), 200000, "none");
+    assert_eq(input_last_at(lfd, 0, 300000, 1), 0 - 61, "a file shorter than it said");
+    k_close(lfd);
+    lfd = _t_file(lb, 65536);
+    assert_eq(input_size(lfd), 0 - 1, "a size of one read or less is not relied on");
+    k_close(lfd);
+
+    test_group("kmode — a mode for a new directory (1.9.5)");
+    assert_eq(kmode_adjust(0o777, 1, 0o022, kmode_compile("0")), 0, "0");
+    assert_eq(kmode_adjust(0o777, 1, 0o022, kmode_compile("755")), 0o755, "755");
+    assert_eq(kmode_adjust(0o777, 1, 0o022, kmode_compile("7777")), 0o7777, "all twelve bits");
+    assert_eq(kmode_adjust(0o777, 1, 0o022, kmode_compile("0000755")), 0o755, "leading zeros (was refused)");
+    assert_eq(kmode_adjust(0o2777, 1, 0o022, kmode_compile("755")), 0o2755, "an inherited set-group-ID stays");
+    assert_eq(kmode_adjust(0o2777, 1, 0o022, kmode_compile("00755")), 0o755, "...unless five digits say otherwise");
+    assert_eq(kmode_adjust(0o777, 1, 0o022, kmode_compile("u=rwx,go=")), 0o700, "u=rwx,go= (was refused)");
+    assert_eq(kmode_adjust(0o777, 1, 0o022, kmode_compile("+t")), 0o1777, "+t");
+    assert_eq(kmode_bits, 0o1000, "...speaks of the sticky bit alone");
+    kmode_adjust(0o777, 1, 0o022, kmode_compile("755"));
+    assert_eq(kmode_bits, 0o1777, "755 speaks of all but the set-ID bits of a directory");
+    kmode_adjust(0o777, 1, 0o022, kmode_compile("00755"));
+    assert_eq(kmode_bits, 0o7777, "...and 00755 of those too");
+    kmode_adjust(0o777, 1, 0o022, kmode_compile("-w,g=r"));
+    assert_eq(kmode_bits, 0o0270, "-w under umask 022, and g=r");
+    assert_eq(kmode_compile(""), 0, "empty");
+    assert_eq(kmode_compile("8"), 0, "not an octal digit");
+    assert_eq(kmode_compile("10000"), 0, "past the twelve bits");
+    assert_eq(kmode_compile("755a"), 0, "a trailing letter");
 
     # =================================================================
     # ADR 0004 root guard — the highest-consequence predicate in kriya.
     #
     # ⛔ THESE ARE NOT STYLE TESTS. `is_protected_path` is the only thing
-    # standing between a mistyped `rm -rf` operand and the filesystem, and it
-    # decides purely on TEXT: `fs_path_absolute` then a string compare against
-    # the table. That makes it exactly as strong as `path_normalize`'s handling
-    # of `..`, `.` and duplicate slashes — so every spelling of "/" that a shell
-    # can produce is pinned here rather than trusted.
+    # standing between a mistyped `rm -rf` operand and the filesystem. It asks
+    # twice: by device and inode, and by TEXT (`fs_path_absolute`, then a string
+    # compare against the table) for a path `lstat` cannot see. The text half is
+    # as strong as `path_normalize`'s handling of `..`, `.` and duplicate slashes,
+    # so every spelling of "/" that a shell can produce is pinned here rather than
+    # trusted.
     #
     # ⚠ There is no safe way to test this end-to-end: exercising it through
     # `rm` means running `rm` against `/` and finding out. The predicate is the
@@ -623,6 +979,32 @@ fn main() {
     assert_eq(is_protected_path("/home/.."),          1, "(control: /home/.. IS /)");
     assert_eq(is_protected_path("/home/..x"),         0, "/home/..x is a name, not a walk");
     assert_eq(is_protected_path("/..."),              0, "/... is a name, not a walk");
+    assert_eq(is_protected_path(""),                  0, "the empty name names nothing");
+
+    # ⛔ `/` UNDER ANOTHER NAME (1.9.5). /proc/self/root is a symlink to it that every process has,
+    # and with the slash the kernel resolves it. The link itself is only a link.
+    test_group("is_protected_path — / by device and inode");
+    var pst[144];
+    if (k_lstat("/proc/self/root", &pst) == 0) {
+        assert_eq(is_protected_path("/proc/self/root/"),  1, "/proc/self/root/ is / (was not seen)");
+        assert_eq(is_protected_path("/proc/self/root/."), 1, "/proc/self/root/. too");
+        assert_eq(is_protected_path("/proc/self/root"),   0, "...and without a slash it is the link");
+    }
+    assert_eq(k_stat("/", &pst), 0, "the stat of /");
+    assert_eq(protected_is(&pst), 1, "...is protected, whatever name led to it");
+    assert_eq(k_stat("/dev/null", &pst), 0, "the stat of /dev/null");
+    assert_eq(protected_is(&pst), 0, "...is not");
+
+    test_group("protected_ends_in_dots — what rm refuses as an operand");
+    assert_eq(protected_ends_in_dots("."),       1, ".");
+    assert_eq(protected_ends_in_dots(".."),      1, "..");
+    assert_eq(protected_ends_in_dots("a/."),     1, "a/.");
+    assert_eq(protected_ends_in_dots("a/..//"),  1, "a/..// (the slashes do not hide it)");
+    assert_eq(protected_ends_in_dots("//"),      1, "nothing but slashes");
+    assert_eq(protected_ends_in_dots(""),        0, "the empty name");
+    assert_eq(protected_ends_in_dots("..."),     0, "... is a name");
+    assert_eq(protected_ends_in_dots("a/..x/"),  0, "..x is a name");
+    assert_eq(protected_ends_in_dots("../a"),    0, "../a ends in a");
 
     # =================================================================
     # fs_path_absolute — the frame both the root guard and cp's
@@ -680,7 +1062,43 @@ fn main() {
     assert_eq(glob_match("[a-z]", 5, "Q", 1),      0, "range is byte-exact, not case-folded");
     assert_eq(glob_match("[!a]", 4, "b", 1),       1, "negation admits others");
     assert_eq(glob_match("[!a]", 4, "a", 1),       0, "negation rejects the listed byte");
-    assert_eq(glob_match("[a-", 3, "a", 1),        0, "unterminated bracket does not match");
+    assert_eq(glob_match("[^a]", 4, "b", 1),       1, "^ negates too");
+    assert_eq(glob_match("[^a]", 4, "a", 1),       0, "...and is not a member");
+    assert_eq(glob_match("[^a]", 4, "^", 1),       1, "...so a ^ is only one of the others");
+    assert_eq(glob_match("[a^]", 4, "^", 1),       1, "a ^ that is not first is a member");
+    assert_eq(glob_match("[]a]", 4, "]", 1),       1, "] first is a member");
+    assert_eq(glob_match("[!]a]", 5, "]", 1),      0, "...after the negation too");
+    assert_eq(glob_match("[a-]", 4, "-", 1),       1, "- last is a member");
+    assert_eq(glob_match("[b-a]", 5, "a", 1),      0, "a reversed range is empty");
+    assert_eq(glob_match("[a-c]x", 6, "bx", 2),    1, "the pattern goes on after the ]");
+
+    test_group("glob_match — classes and collating elements (1.9.5)");
+    assert_eq(glob_match("[[:digit:]]", 11, "7", 1),     1, "a class");
+    assert_eq(glob_match("[[:digit:]]", 11, "x", 1),     0, "...and what is not in it");
+    assert_eq(glob_match("[![:digit:]]", 12, "7", 1),    0, "a negated class");
+    assert_eq(glob_match("[^[:digit:]_]", 13, "x", 1),   1, "...with another member");
+    assert_eq(glob_match("[[:digit:]a-c]", 14, "b", 1),  1, "a class, then a range");
+    assert_eq(glob_match("[[:upper:]]", 11, "a", 1),     0, "a class is byte-exact");
+    assert_eq(glob_match("*.[[:alpha:]]", 13, "x.c", 3), 1, "a class after a star");
+    assert_eq(glob_match("[[:nope:]]", 10, "n", 1),      0, "a name that is no class matches nothing");
+    assert_eq(glob_match("[a[:nope:]]", 11, "a", 1),     1, "...unless a member before it matched");
+    assert_eq(glob_match("[[:Nope]", 8, "N", 1),         1, "what is no name at all is members");
+    assert_eq(glob_match("[[=a=]]", 7, "a", 1),          1, "[=a=]");
+    assert_eq(glob_match("[[.-.]]", 7, "-", 1),          1, "[.-.]");
+    assert_eq(glob_match("[[.a.]-c]", 9, "b", 1),        1, "[.a.] starts a range");
+
+    test_group("glob_match — escapes, and a [ that opens nothing (1.9.5)");
+    assert_eq(glob_match("\\*", 2, "*", 1),          1, "an escaped star is a star");
+    assert_eq(glob_match("\\*", 2, "a", 1),          0, "...and nothing else");
+    assert_eq(glob_match("\\[a]", 4, "[a]", 3),      1, "an escaped [ opens nothing");
+    assert_eq(glob_match("[\\]]", 4, "]", 1),        1, "an escaped ] is a member");
+    assert_eq(glob_match("[a\\-c]", 6, "b", 1),      0, "an escaped - makes no range");
+    assert_eq(glob_match("[a\\-c]", 6, "-", 1),      1, "...and is a member");
+    assert_eq(glob_match("[a-", 3, "a", 1),        0, "an unterminated bracket is no set");
+    assert_eq(glob_match("[ab", 3, "[ab", 3),      1, "...it is its own bytes");
+    assert_eq(glob_match("[a-", 3, "[a-", 3),      0, "...unless the end cuts a range short, as in glibc");
+    assert_eq(glob_match("x[", 2, "x[", 2),        1, "...a [ at the end too");
+    assert_eq(glob_match("[", 1, "x", 1),          0, "...and no other byte");
 
     test_group("glob_match — backtracking and slashes");
     # ⚠ The backtrack path: a pattern that must retry the star repeatedly.
@@ -769,9 +1187,52 @@ fn main() {
     assert_eq(_t_esc("\\c", 0, &esc), STR_ESC_LITERAL, "\\c is literal without ALLOW_C");
     assert_eq(_t_esc("\\x41", 0, &esc), STR_ESC_LITERAL, "\\x is literal without ALLOW_X");
 
+    test_group("str_escape_decode — \\uHHHH and \\UHHHHHHHH (1.9.5)");
+    assert_eq(_t_esc("\\u00e9f", MODE_FMT, &esc), STR_ESC_CODE, "\\u is a code point");
+    assert_eq(load64(&esc + STR_ESC_O_BYTE), 0xE9, "...U+00E9");
+    assert_eq(load64(&esc + STR_ESC_O_LEN), 6, "...of four digits exactly");
+    assert_eq(_t_esc("\\U0001F600", MODE_B, &esc), STR_ESC_CODE, "\\U too, in %b");
+    assert_eq(load64(&esc + STR_ESC_O_BYTE), 0x1F600, "...U+1F600");
+    assert_eq(load64(&esc + STR_ESC_O_LEN), 10, "...of eight");
+    assert_eq(_t_esc("\\u00e", MODE_FMT, &esc), STR_ESC_ERR, "three digits are too few");
+    assert_eq(_t_esc("\\U0001F60", MODE_FMT, &esc), STR_ESC_ERR, "...and seven");
+    assert_eq(_t_esc("\\u00e9", MODE_ECHO, &esc), STR_ESC_LITERAL, "echo -e has no \\u");
+    var u8[24];
+    assert_eq(str_utf8_put(0x7F, &u8), 1, "U+007F: one byte");
+    assert_eq(str_utf8_put(0x80, &u8), 2, "U+0080: two");
+    assert_eq(load8(&u8) * 256 + load8(&u8 + 1), 0xC280, "...C2 80");
+    assert_eq(str_utf8_put(0x7FF, &u8), 2, "U+07FF: two");
+    assert_eq(load8(&u8) * 256 + load8(&u8 + 1), 0xDFBF, "...DF BF");
+    assert_eq(str_utf8_put(0x800, &u8), 3, "U+0800: three");
+    assert_eq(load8(&u8) * 65536 + load8(&u8 + 1) * 256 + load8(&u8 + 2), 0xE0A080, "...E0 A0 80");
+    assert_eq(str_utf8_put(0xFFFF, &u8), 3, "U+FFFF: three");
+    assert_eq(str_utf8_put(0x10000, &u8), 4, "U+10000: four");
+    assert_eq(load8(&u8) * 65536 + load8(&u8 + 1) * 256 + load8(&u8 + 3), 0xF09080, "...F0 90 80 80");
+    assert_eq(str_utf8_put(0x10FFFF, &u8), 4, "U+10FFFF: four");
+    assert_eq(load8(&u8) * 256 + load8(&u8 + 1), 0xF48F, "...F4 8F BF BF");
+
+    test_group("str_hexval, str_field_digits (1.9.5)");
+    assert_eq(str_hexval(48), 0, "0");
+    assert_eq(str_hexval(102), 15, "f");
+    assert_eq(str_hexval(65), 10, "A");
+    assert_eq(str_hexval(103), 0 - 1, "g");
+    assert_eq(str_hexval(47), 0 - 1, "the byte before 0");
+    assert_eq(str_hexval(64), 0 - 1, "the byte before A");
+    var fd8[8];
+    store64(&fd8, 0 - 1);
+    assert_eq(str_field_digits("ab", 0, &fd8), 0, "no digits: where it was");
+    assert_eq(load64(&fd8), 0 - 1, "...and nothing stored");
+    assert_eq(str_field_digits("%012d", 1, &fd8), 4, "the index after them");
+    assert_eq(load64(&fd8), 12, "...and their value");
+    str_field_digits("2147483647", 0, &fd8);
+    assert_eq(load64(&fd8), 2147483647, "INT_MAX");
+    str_field_digits("18446744073709551617", 0, &fd8);
+    assert_eq(load64(&fd8), 2147483648, "past it saturates, and does not wrap to 1");
+
     test_group("mode constants still encode what they claim");
-    assert_eq(STR_ESC_ALLOW_C | STR_ESC_ALLOW_X | STR_ESC_DQUOTE,
-      MODE_FMT, "MODE_FMT == printf FORMAT mode");
+    assert_eq(_pf_esc_mode_fmt(), MODE_FMT, "MODE_FMT == printf FORMAT mode");
+    assert_eq(STR_ESC_ALLOW_C | STR_ESC_ALLOW_X | STR_ESC_ALLOW_U | STR_ESC_DQUOTE, MODE_FMT, "...and its bits");
+    assert_eq(_pf_esc_mode_b(), MODE_B, "MODE_B == printf %b mode");
     assert_eq(MODE_B, MODE_FMT | STR_ESC_OCTAL_PREFIX, "MODE_B adds the octal prefix");
     assert_eq(STR_ESC_ALLOW_C | STR_ESC_ALLOW_X | STR_ESC_OCTAL_PREFIX,
       MODE_ECHO, "MODE_ECHO == echo -e mode");
@@ -838,15 +1299,13 @@ fn main() {
     # GNU makes BOTH case classes mean `[:alpha:]` under -i.
     test_group("icase — the case classes both become [:alpha:]");
     var ie = alloc(8);
-    assert_eq(streq(_t_rw("[[:upper:]]", ICASE_MODE_FOLD, ie), "[[:alpha:]]"), 1,
-      "[:upper:] -> [:alpha:]");
-    assert_eq(streq(_t_rw("[[:lower:]]", ICASE_MODE_FOLD, ie), "[[:alpha:]]"), 1,
-      "[:lower:] -> [:alpha:]");
+    assert_eq(streq(_t_rw("[[:upper:]]", ICASE_MODE_FOLD, ie), "[a-z]"), 1, "[:upper:] is every letter");
+    assert_eq(streq(_t_rw("[[:lower:]]", ICASE_MODE_FOLD, ie), "[a-z]"), 1, "[:lower:] is every letter");
+    assert_eq(streq(_t_rw("[[:upper:]]", ICASE_MODE_CLOSED, ie), "[A-Za-z]"), 1, "...in both cases when closed");
+    assert_eq(streq(_t_rw("[[:upper:]]", ICASE_RANGE_PLAIN, ie), "[A-Z]"), 1, "...and itself without -i");
     # ⚠ Every OTHER class is untouched by -i.
-    assert_eq(streq(_t_rw("[[:digit:]]", ICASE_MODE_FOLD, ie), "[[:digit:]]"), 1,
-      "[:digit:] is unchanged");
-    assert_eq(streq(_t_rw("[[:punct:]]", ICASE_MODE_FOLD, ie), "[[:punct:]]"), 1,
-      "[:punct:] is unchanged");
+    assert_eq(streq(_t_rw("[[:digit:]]", ICASE_MODE_FOLD, ie), "[0-9]"), 1, "[:digit:] is unchanged");
+    assert_eq(streq(_t_rw("[[:blank:]]", ICASE_MODE_FOLD, ie), "[\t ]"), 1, "[:blank:] is unchanged");
 
     test_group("icase — literals and escapes");
     assert_eq(streq(_t_rw("ABC", ICASE_MODE_FOLD, ie), "abc"), 1, "literals fold");
@@ -882,9 +1341,9 @@ fn main() {
 
     test_group("icase — bracket syntax edges");
     # `]` first is a member; `-` first or last is a member; `^` only negates first.
-    assert_eq(streq(_t_rw("[]a]", ICASE_MODE_FOLD, ie), "[]a]"), 1, "] first is a member");
-    assert_eq(streq(_t_rw("[a-]", ICASE_MODE_FOLD, ie), "[a-]"), 1, "- last is a member");
-    assert_eq(streq(_t_rw("[-a]", ICASE_MODE_FOLD, ie), "[a-]"), 1, "- first re-emits last");
+    assert_eq(streq(_t_rw("[]a]", ICASE_MODE_FOLD, ie), "[\\]a]"), 1, "] first is a member");
+    assert_eq(streq(_t_rw("[a-]", ICASE_MODE_FOLD, ie), "[\\-a]"), 1, "- last is a member");
+    assert_eq(streq(_t_rw("[-a]", ICASE_MODE_FOLD, ie), "[\\-a]"), 1, "- first is one too");
     assert_eq(streq(_t_rw("[^A]", ICASE_MODE_FOLD, ie), "[^a]"), 1, "negation survives");
     # ⛔ A `-` after a COMPLETED range or class is an error unless it is last —
     # GNU refuses `[a-c-e]` and accepts `[a-c-]`.
@@ -896,18 +1355,58 @@ fn main() {
     store64(ie, ICASE_OK);
     assert_eq(_t_rw("[a-[:digit:]]", ICASE_MODE_FOLD, ie), 0, "a class cannot end a range");
 
-    # ⛔ niyama implements neither, and its failure mode is SILENT — `[[=a=]]`
-    # matched nothing where GNU matches. Refusing loudly beats numbering the
-    # wrong lines (roadmap M11).
-    test_group("icase — [=c=] and [.c.] are refused, not silently empty");
-    store64(ie, ICASE_OK);
-    assert_eq(_t_rw("[[=a=]]", ICASE_MODE_FOLD, ie), 0, "[=a=] is refused");
-    assert_eq(load64(ie), ICASE_E_EQUIV, "...as an equivalence class");
-    store64(ie, ICASE_OK);
-    assert_eq(_t_rw("[[.a.]]", ICASE_MODE_FOLD, ie), 0, "[.a.] is refused");
+    test_group("icase — [=c=] and [.c.] name one character (1.9.5)");
+    assert_eq(streq(_t_rw("[[=a=]]", ICASE_MODE_FOLD, ie), "[a]"), 1, "[=a=]");
+    assert_eq(streq(_t_rw("[[.a.]-c]", ICASE_RANGE_PLAIN, ie), "[a-c]"), 1, "[.a.] starts a range");
+    assert_eq(streq(_t_rw("[a-[.c.]]", ICASE_RANGE_PLAIN, ie), "[a-c]"), 1, "...and ends one");
+    assert_eq(_t_rw("[[=a=]-c]", ICASE_RANGE_PLAIN, ie), 0, "[=a=] starts none");
+    assert_eq(load64(ie), ICASE_E_RANGE, "...an invalid range");
+    assert_eq(_t_rw("[[.space.]]", ICASE_RANGE_PLAIN, ie), 0, "a longer name is refused");
+    assert_eq(load64(ie), ICASE_E_COLL, "...as no collating element");
+    assert_eq(_t_rw("[[:foo:]]", ICASE_RANGE_PLAIN, ie), 0, "[:foo:] is refused");
+    assert_eq(load64(ie), ICASE_E_CLASS, "...as no class");
     store64(ie, ICASE_OK);
     assert_eq(_t_rw("[abc", ICASE_MODE_FOLD, ie), 0, "an unterminated [ is refused");
     assert_eq(load64(ie), ICASE_E_BRACKET, "...as an unterminated bracket");
+
+    test_group("icase — the set of a bracket expression (1.9.5)");
+    # ⛔ POSIX: a backslash inside a bracket is itself. niyama reads an escape there.
+    assert_eq(_t_bset("[\\t]", ICASE_RANGE_PLAIN), 2, "[\\t] is two bytes");
+    assert_eq(_t_in(92) + _t_in(116), 2, "...a backslash and a t");
+    assert_eq(_t_in(9), 0, "...and no tab");
+    assert_eq(_t_bset("[\\]", ICASE_RANGE_PLAIN), 1, "[\\] is a backslash");
+    assert_eq(_t_bset("[a\\-c]", ICASE_RANGE_PLAIN), 8, "[a\\-c] is a, and backslash to c");
+    assert_eq(_t_bset("[^a-c]", ICASE_RANGE_PLAIN), 253, "a negated range");
+    assert_eq(_t_bset("[^a-c]", ICASE_MODE_FOLD) + _t_in(98), 253, "...folded: no b");
+    assert_eq(_t_bset("[%--]", ICASE_RANGE_PLAIN), 9, "a range that ends at -");
+    assert_eq(_t_bset("[[:alpha:][:digit:]_]", ICASE_RANGE_PLAIN), 63, "classes add up");
+    assert_eq(_t_bset("[:a]", ICASE_RANGE_PLAIN), 2, "[:a] is a set");
+    assert_eq(_t_bset("[:space:]", ICASE_RANGE_PLAIN), 0 - ICASE_E_FORM, "[:space:] is a class outside its bracket");
+    assert_eq(_t_bset("[:a-z:]", ICASE_RANGE_PLAIN), 27, "...but not with a range in it");
+    assert_eq(_t_bset("[[:alpha:]", ICASE_RANGE_PLAIN), 0 - ICASE_E_BRACKET, "[[:alpha:] is not closed");
+    # ⚠ What is written back is the same set, whatever its members are.
+    var allp = "[]\\[^-]";
+    assert_eq(streq(_t_rw(allp, ICASE_RANGE_PLAIN, ie), "[\\-\\[-\\^]"), 1, "every byte that is syntax, escaped");
+    assert_eq(_t_bre(_t_rw("[a-B]", ICASE_MODE_FOLD, ie), "abAB]^-\\\xff"), 0 - 1, "the empty set holds no byte");
+    assert_eq(_t_bre(_t_rw("x[a-B]*y", ICASE_MODE_FOLD, ie), "xy"), 2, "...and may be repeated no times");
+
+    test_group("icase_fold_bytes — eight at a time (1.9.5)");
+    var fbs = alloc(256);
+    var fbd = alloc(256);
+    var fbi: i64 = 0;
+    while (fbi < 256) { store8(fbs + fbi, fbi); fbi = fbi + 1; }
+    icase_fold_bytes(fbs, fbd, 256);
+    var fbad: i64 = 0;
+    fbi = 0;
+    while (fbi < 256) {
+        if (load8(fbd + fbi) != icase_to_lower(fbi)) { fbad = fbad + 1; }
+        fbi = fbi + 1;
+    }
+    assert_eq(fbad, 0, "all 256 bytes, as one at a time");
+    memset(fbd, 1, 16);
+    icase_fold_bytes("ABCDEFGHIJKLM", fbd, 13);
+    assert_eq(memeq(fbd, "abcdefghijklm", 13), 1, "a length that is no multiple of 8");
+    assert_eq(load8(fbd + 13), 1, "...and not a byte more");
 
     # ⛔ GNU `find` is NOT GNU `grep` — glibc's `RE_ICASE` translates the
     # CANDIDATE as well as the endpoints, so `[b-B]` denotes {b,B} there and
@@ -971,6 +1470,7 @@ fn main() {
     # ⚠ A leading zero does NOT make it octal: `0006004` is 6004, not 3076.
     assert_eq(_udb_parse_id("0006004", 0, 7), 6004, "leading zeros stay decimal");
     assert_eq(_udb_parse_id("+6005", 0, 5), 6005, "a leading + is accepted");
+    assert_eq(_udb_parse_id("\x09\x0b\x0c\x0d 7", 0, 6), 7, "after any blank that C's isspace has");
     assert_eq(_udb_parse_id("", 0, 0), 0 - 1, "empty is not an id");
     assert_eq(_udb_parse_id("+", 0, 1), 0 - 1, "a bare + is not an id");
     assert_eq(_udb_parse_id("12x", 0, 3), 0 - 1, "trailing junk is not an id");
@@ -1164,11 +1664,25 @@ fn main() {
     # was pushed and POPPED must read as absent, because leaving a walked
     # sibling on the stack is what turns cycle detection into silent truncation.
     test_group("fs dirstack — ancestors, not history");
+    # Past two growths: every ancestor is found, and none of them after its pop.
+    var dbig = fs_dirstack_new();
+    var dbi: i64 = 0;
+    while (dbi < 300) { fs_dirstack_push(dbig, dbi & 3, dbi * 64); dbi = dbi + 1; }
+    var dbok: i64 = 0;
+    dbi = 0;
+    while (dbi < 300) { dbok = dbok + fs_dirstack_has(dbig, dbi & 3, dbi * 64); dbi = dbi + 1; }
+    assert_eq(dbok, 300, "300 ancestors, 300 found");
+    dbok = 0;
+    while (dbi > 0) {
+        dbi = dbi - 1;
+        fs_dirstack_pop(dbig);
+        dbok = dbok + fs_dirstack_has(dbig, dbi & 3, dbi * 64);
+        if (dbi > 0) { dbok = dbok + 1 - fs_dirstack_has(dbig, (dbi - 1) & 3, (dbi - 1) * 64); }
+    }
+    assert_eq(dbok, 0, "a pop removes the last one and no other");
     var dstk = fs_dirstack_new();
-    assert_eq(fs_dirstack_depth(dstk), 0, "a new stack is empty");
     assert_eq(fs_dirstack_has(dstk, 1, 10), 0, "nothing is an ancestor yet");
     assert_eq(fs_dirstack_push(dstk, 1, 10), 0, "push the root");
-    assert_eq(fs_dirstack_depth(dstk), 1, "...depth 1");
     assert_eq(fs_dirstack_has(dstk, 1, 10), 1, "...and it is an ancestor");
     assert_eq(fs_dirstack_push(dstk, 1, 11), 0, "descend one level");
     assert_eq(fs_dirstack_has(dstk, 1, 10), 1, "the root is still an ancestor");
@@ -1176,17 +1690,17 @@ fn main() {
     assert_eq(fs_dirstack_has(dstk, 1, 12), 0, "an unvisited inode is not");
     # ⛔ THE POP IS THE WHOLE DIFFERENCE FROM A SET.
     fs_dirstack_pop(dstk);
-    assert_eq(fs_dirstack_depth(dstk), 1, "pop unwinds one level");
     assert_eq(fs_dirstack_has(dstk, 1, 11), 0, "a POPPED directory is not an ancestor");
     assert_eq(fs_dirstack_has(dstk, 1, 10), 1, "...while the root still is");
     # The key is the PAIR here too — one mount's inode 10 is not another's.
     assert_eq(fs_dirstack_has(dstk, 2, 10), 0, "same ino, other dev is not an ancestor");
     fs_dirstack_pop(dstk);
-    assert_eq(fs_dirstack_depth(dstk), 0, "unwound to empty");
     # ⚠ Popping an empty stack must not underflow into a negative depth — the
     # error paths that skip a descent can otherwise pop more than they pushed.
     fs_dirstack_pop(dstk);
-    assert_eq(fs_dirstack_depth(dstk), 0, "popping an empty stack is a no-op");
+    assert_eq(fs_dirstack_push(dstk, 1, 10), 0, "a push after popping an empty stack");
+    assert_eq(fs_dirstack_has(dstk, 1, 10), 1, "...is held");
+    fs_dirstack_pop(dstk);
     # Growth: 300 levels through a stack that starts at 64.
     var di: i64 = 0;
     var dpush_ok: i64 = 1;
@@ -1195,7 +1709,6 @@ fn main() {
         di = di + 1;
     }
     assert_eq(dpush_ok, 1, "300 levels all push");
-    assert_eq(fs_dirstack_depth(dstk), 300, "...and the depth is exact");
     assert_eq(fs_dirstack_has(dstk, 7, 5000), 1, "the deepest ancestor survived four grows");
     assert_eq(fs_dirstack_has(dstk, 7, 5299), 1, "so did the newest");
     assert_eq(fs_dirstack_has(dstk, 7, 5300), 0, "one past the range is absent");
@@ -1248,6 +1761,12 @@ fn main() {
     assert_eq(streq(errmsg_for(61), "no data available"), 1, "...and reads as GNU's does");
     assert_eq(errmsg_is_known(95), 1, "EOPNOTSUPP is known");
     assert_eq(streq(errmsg_for(95), "operation not supported"), 1, "...and reads as GNU's does");
+    # What a mount whose server has gone answers (1.9.5).
+    assert_eq(streq(errmsg_for(71),  "protocol error"), 1, "EPROTO");
+    assert_eq(streq(errmsg_for(107), "transport endpoint is not connected"), 1, "ENOTCONN");
+    assert_eq(streq(errmsg_for(111), "connection refused"), 1, "ECONNREFUSED");
+    assert_eq(streq(errmsg_for(112), "host is down"), 1, "EHOSTDOWN");
+    assert_eq(streq(errmsg_for(113), "no route to host"), 1, "EHOSTUNREACH");
     # ⛔ The gaps around them stay UNKNOWN. Widening the range instead of naming
     # the two would print "unknown error" for 41..60 and 62..94, where the
     # numeric fallback is the honest answer.
@@ -1342,12 +1861,6 @@ fn main() {
     assert_eq(kriya_parse_duration_us("106751d"), 9223286400000000, "the ceiling in days");
     assert_eq(kriya_parse_duration_us("106752d"), 0 - 2, "...and one day past it");
 
-    # The millisecond wrapper truncates the microsecond answer, once.
-    assert_eq(kriya_parse_duration_ms("1.5"), 1500, "the ms wrapper");
-    assert_eq(kriya_parse_duration_ms("0.0004"), 0, "...and it truncates");
-    assert_eq(kriya_parse_duration_ms("1x"), 0 - 1, "...and forwards -1");
-    assert_eq(kriya_parse_duration_ms("9999999999999999"), 0 - 2, "...and forwards -2");
-
     # ================================================================
     # backup.cyr — the control matrix, measured against GNU (ADR 0017)
     # ================================================================
@@ -1369,6 +1882,85 @@ fn main() {
     assert_eq(backup_control_from(""),         BACKUP_INVALID,  "the empty string");
     assert_eq(backup_control_from("bogus"),    BACKUP_INVALID,  "anything else");
 
+    # 1.9.5: one read of the directory finds the highest number, so this decides which names count.
+    test_group("_backup_number — which names are numbered backups");
+    assert_eq(_backup_number("f.~1~", "f", 1), 1, "f.~1~");
+    assert_eq(_backup_number("f.~1500~", "f", 1), 1500, "f.~1500~, past any gap");
+    assert_eq(_backup_number("f.~01~", "f", 1), 0, "no leading zero");
+    assert_eq(_backup_number("f.~0~", "f", 1), 0, "...so 0 is not one");
+    assert_eq(_backup_number("f.~~", "f", 1), 0, "a number has a digit");
+    assert_eq(_backup_number("f.~1", "f", 1), 0, "...and an end");
+    assert_eq(_backup_number("f.~1x~", "f", 1), 0, "...and nothing else");
+    assert_eq(_backup_number("f~", "f", 1), 0, "a simple backup");
+    assert_eq(_backup_number("ff.~1~", "f", 1), 0, "another file's");
+    assert_eq(_backup_number("f", "f", 1), 0, "the file itself");
+    assert(_backup_number("f.~99999999999999999999999~", "f", 1) > 0, "a number no i64 holds does not wrap");
+
+    test_group("backup names");
+    backup_resolve(1, "numbered", ".bak");
+    assert_streq(_backup_numbered_name("d/f", 12), "d/f.~12~", "beside the file");
+    assert_streq(_backup_numbered_name("d/f///", 1), "d/f.~1~", "trailing slashes go");
+    var bn_long = alloc(300);
+    memset(bn_long, 120, 255);
+    store8(bn_long + 255, 0);
+    var bn_cut = _backup_numbered_name(bn_long, 1);
+    assert_eq(strlen(bn_cut), 255, "a name too long for a directory is cut");
+    assert_eq(load8(bn_cut + 254), 126, "...and ends in ~");
+    assert_eq(load8(bn_cut + 253), 120, "...after the name");
+    store8(bn_long + 251, 0);
+    assert_streq(_backup_numbered_name(bn_long, 1) + 249, "xx.~1~", "the longest that is not cut");
+    assert_eq(backup_named_like("d/f", "x/f.bak"), 1, "f.bak may be the backup of f");
+    assert_eq(backup_named_like("d/f", "x/f~"), 0, "...f~ is not, with this suffix");
+    assert_eq(backup_named_like("d/f", "x/g.bak"), 0, "...nor another file's");
+    backup_resolve(1, "simple", "a/b");
+    assert_streq(backup_suffix(), "~", "a suffix with a slash is the default one");
+    backup_resolve(1, "simple", "");
+    assert_streq(backup_suffix(), "~", "...and so is an empty one");
+    backup_off();
+    assert_eq(backup_control(), BACKUP_NONE, "off again");
+
+    test_group("fs_parent_path / fs_absent");
+    assert_streq(fs_parent_path("f"), ".", "f is in .");
+    assert_streq(fs_parent_path("a/b/f"), "a/b/", "a/b/f is in a/b/");
+    assert_streq(fs_parent_path("/f"), "/", "/f is in /");
+    assert_streq(fs_parent_path("a/b/"), "a/", "a/b/ is in a/");
+    assert_eq(fs_absent(0 - 2), 1, "ENOENT: nothing there");
+    assert_eq(fs_absent(0 - 13), 0, "EACCES: not known, so not absent");
+    assert_eq(fs_absent(0), 0, "0: it is there");
+
+    # ⛔ 1.9.5: `mv` removes what it copied, and the inode number then belongs to whatever is made next. A
+    # smoke test can show that only where the file system gives the number out again at once.
+    test_group("_cp_first_copy — which names mv links to a first copy");
+    _cp_links = fs_inoset_new();
+    _cp_moving = 1;
+    assert_eq(_t_linked(7, 3, 5, 100), 0, "the first of three names is copied");
+    assert_eq(_t_linked(7, 3, 5, 100), 1, "the second is linked, the first not removed yet");
+    assert_eq(_t_linked(7, 1, 5, 100), 1, "...and the third, with the two removed");
+    assert_eq(_t_linked(7, 1, 5, 100), 0, "all three met: the number is another file's");
+    assert_eq(_t_linked(8, 2, 5, 100), 0, "a file with two names in one directory");
+    assert_eq(_t_linked(8, 2, 5, 100), 1, "...the second, which still counts both");
+    assert_eq(_t_linked(8, 2, 5, 100), 0, "...and another file with their number, two names and their size");
+    assert_eq(_t_linked(9, 4, 5, 100), 0, "a file with four names");
+    assert_eq(_t_linked(9, 2, 5, 100), 1, "...two of them removed: this one and one more");
+    assert_eq(_t_linked(9, 1, 5, 100), 1, "...which is the last");
+    assert_eq(_t_linked(9, 1, 5, 100), 0, "...and forgotten, whatever the first count was");
+    assert_eq(_t_linked(10, 3, 5, 100), 0, "a file that is written to");
+    assert_eq(_t_linked(10, 3, 6, 100), 0, "...is longer than its first copy");
+    assert_eq(_t_linked(10, 3, 6, 101), 0, "...or newer");
+    assert_eq(_t_linked(10, 3, 6, 101), 1, "...and its next name is linked to the newest copy");
+    _cp_moving = 0;
+    assert_eq(_t_linked(11, 2, 5, 100), 0, "cp: the first name");
+    assert_eq(_t_linked(11, 2, 6, 101), 1, "...and the second, written to meanwhile or not");
+    _cp_links = 0;
+
+    test_group("_cp_dest_in — the name a source gets in a directory");
+    assert_streq(_cp_dest_in("d", "s/f"), "d/f", "s/f");
+    assert_streq(_cp_dest_in("d", "s/x//"), "d/x", "s/x//, without the slashes");
+    assert_streq(_cp_dest_in("d", "s/."), "d/.", "s/.");
+    assert_streq(_cp_dest_in("d", "s/.."), "d/.", "s/.. goes into d, which may be a symlink");
+    assert_streq(_cp_dest_in("..", ".."), "../.", "...and whose parent is not `.`");
+    assert_streq(_cp_dest_in("d", "/"), "d/.", "/");
+
     # ⭐ `ls --quoting-style` beyond shell-escape (1.6.12). Every expected value
     # is GNU's own output under `LC_ALL=C`; the smoke suite re-asks GNU at run
     # time, so these pin the algorithm without a second binary.
@@ -1377,6 +1969,14 @@ fn main() {
     var q_tab = _t_sub("tab~here", 126, 9);
     var q_hi  = _t_sub("caf%", 37, 233);
     var q_bel = _t_sub("bel@", 64, 7);
+    # The names that are copied whole, and the bytes at both edges of what may be.
+    test_group("quote — shell-escape-always: a plain name in one block");
+    assert_eq(_t_q("", QUOTE_ALWAYS, "''"), 1, "nothing at all");
+    assert_eq(_t_q(" /a~", QUOTE_ALWAYS, "' /a~'"), 1, "from the space to the ~");
+    assert_eq(_t_q("it's", QUOTE_ALWAYS, _t_sub("#it's#", 35, 34)), 1, "a ' is not plain");
+    assert_eq(_t_q(_t_sub("a#", 35, 31), QUOTE_ALWAYS, "'a'$'\\037'"), 1, "nor is the byte before the space");
+    assert_eq(_t_q(_t_sub("a#", 35, 127), QUOTE_ALWAYS, "'a'$'\\177'"), 1, "nor the byte after the ~");
+    assert_eq(_t_q(_t_sub("#a", 35, 233), QUOTE_ALWAYS, "''$'\\351''a'"), 1, "nor a high byte, in the first place");
     test_group("quote — c: always double quotes, C escapes, octal");
     assert_eq(_t_q("a b", QUOTE_C, _t_sub("#a b#", 35, 34)), 1, "a space is quoted");
     assert_eq(_t_q("plain", QUOTE_C, _t_sub("#plain#", 35, 34)), 1, "...and so is nothing at all");
@@ -1410,6 +2010,13 @@ fn main() {
     assert_eq(_t_q(q_hi, QUOTE_SHELL, q_hi), 1, "nor does a high byte");
     assert_eq(_t_q("plain", QUOTE_SHELL_ALWAYS, "'plain'"), 1, "shell-always quotes anyway");
     assert_eq(_t_q(q_hi, QUOTE_SHELL_ALWAYS, _t_sub("'caf%'", 37, 233)), 1, "...raw inside");
+
+    test_group("quote — an empty string shows in every style that has quotes (1.9.5)");
+    assert_eq(_t_q("", QUOTE_IF_NEEDED, "''"), 1, "shell-escape: it was nothing at all");
+    assert_eq(_t_q("", QUOTE_SHELL, "''"), 1, "...as it was under shell");
+    assert_eq(_t_q("", QUOTE_DIAGNOSTIC, "''"), 1, "...and in a message");
+    assert_eq(_t_q("", QUOTE_ALWAYS, "''"), 1, "always");
+    assert_eq(_t_q("", QUOTE_ESCAPE, ""), 1, "escape has no quotes to show it with");
 
     test_group("quote — a brace alone is shell syntax, inside a word it is not");
     assert_eq(_t_q("{", QUOTE_IF_NEEDED, "'{'"), 1, "{ alone is quoted");
@@ -1506,6 +2113,153 @@ fn main() {
     assert_eq(_t_bre("a\\|ab", "ab"), 2, "the longest alternative, not the first");
     assert_eq(_t_bre("\\(.\\)\\1", "abba"), 103, "\\1");
     assert_eq(_t_bre("\\1", "a"), 0 - 2, "\\1 with no group is refused");
+
+    # ⛔ `grep -E` read RE2's language, and `grep` niyama's own BRE. Both are POSIX's now.
+    test_group("rx_compile — what an ERE means (1.9.5)");
+    assert_eq(_t_rx("ab+c", RX_ERE, "xabbc"), 105, "+");
+    assert_eq(_t_rx("a|ab", RX_ERE, "ab"), 2, "the longest alternative");
+    assert_eq(_t_rx("(a|b){2}", RX_ERE, "xab"), 103, "an interval");
+    assert_eq(_t_rx("a{,2}b", RX_ERE, "aaab"), 104, "{,n} is {0,n}");
+    assert_eq(_t_rx("(a)(b)\\2\\1", RX_ERE, "abba"), 4, "back-references");
+    assert_eq(_t_rx("a\\<b", RX_ERE, "ab"), 0 - 1, "\\< is a word's start");
+    assert_eq(_t_rx("\\<b.", RX_ERE, "ab bc"), 305, "...and is found there");
+    assert_eq(_t_rx("x^a", RX_ERE, "x^a"), 0 - 1, "^ is an anchor everywhere");
+    assert_eq(_t_rx("^a.b$", RX_ERE, "a\nb"), 3, ". takes a newline");
+    assert_eq(_t_rx("^b", RX_ERE, "a\nb"), 0 - 1, "...and ^ does not hold after one");
+    assert_eq(_t_rx("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", RX_ERE, "xabcdefghij"), 111, "ten groups");
+    assert_eq(_t_rx("\\(a\\)\\(b\\)\\(c\\)\\(d\\)\\(e\\)\\(f\\)\\(g\\)\\(h\\)\\(i\\)\\(j\\)", 0, "abcdefghij"),
+      10, "...in a BRE");
+
+    # ⛔ niyama's BRE engine has nine groups, so one that nothing depends on is not written out; and the
+    # one that takes more reads UTF-8, where grep reads bytes.
+    test_group("rx_compile — more groups than niyama has (1.9.5)");
+    assert_eq(_t_rx("((a)(b)(c)(d)(e)(f)(g)(h)(i)(j))-\\1", RX_ERE, "abcdefghij-abcdefghij"), 21, "\\1 of eleven");
+    assert_eq(_t_rx("(a)(b)(c)(d)(e)(f)(g)((h)\\9)?-", RX_ERE, "abcdefghh-"), 10, "\\9 has another number now");
+    assert_eq(_t_rx("((((((((((ab))))))))))+", RX_ERE, "xababa"), 105, "one of ten is repeated");
+    assert_eq(_t_rx("(a)(b)(c)(d)(e)(f)(g)(h)\\1(|-x)", RX_ERE | RX_WORD, "abcdefgha-xy"), 9, "eight, a word");
+    assert_eq(_t_rx("(a)(b)(c)(d)(e)(f)(g)(h)(i)", RX_ERE | RX_LINE, "abcdefghi"), 9, "nine, a line");
+    var ten = "(a|x)(b|x)(c|x)(d|x)(e|x)(f|x)(g|x)(h|x)(i|x)(j|x).$";
+    assert_eq(_t_rx(ten, RX_ERE, "abcdefghijk"), 11, "ten that hold a |");
+    assert_eq(_t_rx(ten, RX_ERE, "abcdefghij\xe9"), 11, "...and a byte that is no UTF-8");
+    assert_eq(_t_rx(ten, RX_ERE, "abcdefghij\xc3\xa9"), 0 - 1, "...of which there are two in a character");
+    assert_eq(_t_rx("(a|x)(b|x)(c|x)(d|x)(e|x)(f|x)(g|x)(h|x)(i|x)(j|x)\xe9", RX_ERE, ""), 0 - 2, "...in the pattern");
+    assert_eq(_t_rxerr("niyama has 9 groups"), 1, "...is refused by name");
+    assert_eq(_t_rx("(a|x)(b|x)(c|x)(d|x)(e|x)(f|x)(g|x)(h|x)(i|x)\\1", RX_ERE | RX_LINE, ""), 0 - 2,
+      "nine and a back-reference, a line");
+
+    test_group("rx_compile — a pattern with no operator is its bytes (1.9.5)");
+    assert_eq(_t_rx("a]b}c{d{1", RX_ERE, ""), 0 - 3, "] } and a { that opens nothing");
+    assert_eq(streq(_t_lit, "a]b}c{d{1"), 1, "...as they are");
+    assert_eq(_t_rx("a\\.b\\*", 0, ""), 0 - 3, "escaped operators");
+    assert_eq(streq(_t_lit, "a.b*"), 1, "...without the escapes");
+    assert_eq(_t_rx("a)b", RX_ERE, ""), 0 - 3, "a ) that closes nothing");
+    assert_eq(_t_rx("a+(b)|{c}?", 0, ""), 0 - 3, "an ERE's operators in a BRE");
+    assert_eq(_t_rx("a^b$c", 0, ""), 0 - 3, "a BRE's anchors in the middle");
+    assert_eq(_t_rx("*a", 0, ""), 0 - 3, "a BRE's * at the start");
+    assert_eq(_t_rx("AbC", RX_FOLD, ""), 0 - 3, "under -i");
+    assert_eq(streq(_t_lit, "abc"), 1, "...folded");
+    # ⛔ niyama reads `\\t` as a tab; POSIX leaves it undefined and GNU drops the backslash.
+    assert_eq(_t_rx("\\t\\d", RX_ERE, ""), 0 - 3, "a stray backslash");
+    assert_eq(streq(_t_lit, "td"), 1, "...is dropped");
+    assert_eq(rx_stray(), 100, "...and told about");
+    _t_rx("a\\.b", 0, "");
+    assert_eq(rx_stray(), 0 - 1, "a useful one is not");
+
+    test_group("rx_compile — what is refused, and why (1.9.5)");
+    assert_eq(_t_rx("*a", RX_ERE, "a"), 0 - 2, "a repetition of nothing");
+    assert_eq(_t_rxerr("a repetition operator repeats nothing"), 1, "...by that name");
+    assert_eq(_t_rx("(+a)", RX_ERE, "a"), 0 - 2, "...in a group");
+    assert_eq(_t_rx("a|{2}", RX_ERE, "a"), 0 - 2, "...in an alternative");
+    assert_eq(_t_rx("^*", RX_ERE, "a"), 0 - 2, "...after an anchor");
+    assert_eq(_t_rx("ba+?", RX_ERE, "ba"), 0 - 2, "a lazy operator is a repetition repeated");
+    assert_eq(_t_rxerr("a repetition operator repeats a repetition"), 1, "...by that name");
+    assert_eq(_t_rx("a{2}{3}", RX_ERE, "a"), 0 - 2, "...an interval too");
+    assert_eq(_t_rx("(?i)a", RX_ERE, "A"), 0 - 2, "a Perl flag");
+    assert_eq(_t_rx("a)|(b", RX_ERE | RX_LINE, "a"), 0 - 2, "a group -x would have closed");
+    assert_eq(_t_rxerr("unmatched ( or"), 1, "...unmatched");
+    assert_eq(_t_rx("a\\)", 0, "a"), 0 - 2, "\\) in a BRE");
+    assert_eq(_t_rx("a\\>*", 0, "a*"), 0 - 2, "an anchor repeated, in a BRE");
+    assert_eq(_t_rxerr("a repetition operator repeats nothing"), 1, "...by that name");
+    assert_eq(_t_rx("\\B*a", 0, "*a"), 2, "...but at the start the * is a *");
+    assert_eq(_t_rx("b\\(\\B*a\\)", 0, "b*a"), 0 - 1, "...in a group too");
+    assert_eq(_t_rx("(a)\\2", RX_ERE, "a"), 0 - 2, "\\2 with one group");
+    assert_eq(_t_rxerr("invalid back reference"), 1, "...by that name");
+    assert_eq(_t_rx("(a)\\9", RX_ERE | RX_LINE, "a"), 0 - 2, "\\9 under -x");
+    assert_eq(_t_rx("a\\", 0, "a"), 0 - 2, "a backslash at the end");
+    assert_eq(_t_rx("a{3,2}", RX_ERE, "a"), 0 - 2, "bounds the wrong way round");
+    assert_eq(_t_rx("a\\{1", 0, "a"), 0 - 2, "an interval with no end");
+    assert_eq(_t_rx("[[:nope:]]", RX_ERE, "a"), 0 - 2, "a class that is none");
+
+    test_group("rx_find — -x and -w, with the pattern's own groups (1.9.5)");
+    assert_eq(_t_rx("a|ab", RX_ERE | RX_LINE, "ab"), 2, "-x: the alternative that fits");
+    assert_eq(_t_rx("a|ab", RX_ERE | RX_LINE, "abb"), 0 - 1, "...or none");
+    assert_eq(_t_rx("(.)\\1", RX_ERE | RX_LINE, "aa"), 2, "...with a back-reference");
+    assert_eq(_t_rx("a\\|a-b", RX_WORD, "a-bc"), 1, "-w: the shorter one that fits");
+    assert_eq(_t_rx("(.)\\1", RX_ERE | RX_WORD, "xaa aa"), 406, "...with a back-reference");
+    assert_eq(_t_rx("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", RX_ERE | RX_WORD, "xabcdefghij abcdefghij"), 1222,
+      "...with ten groups");
+
+    test_group("rx_compile — the bytes every match holds (1.9.5)");
+    assert_eq(load64(rx_compile("ab*cde.f", 8, 0) + RX_LLEN), 3, "the longest run");
+    assert_eq(memeq(load64(rx_compile("ab*cde.f", 8, 0) + RX_LIT), "cde", 3), 1, "...cde");
+    assert_eq(load64(rx_compile("abc*", 4, 0) + RX_LLEN), 2, "a byte that may be there no times is not in it");
+    assert_eq(load64(rx_compile("abc\\+", 5, 0) + RX_LLEN), 3, "...one that is there once is");
+    assert_eq(load64(rx_compile("abc{2}d", 7, RX_ERE) + RX_LLEN), 3, "...with an interval too");
+    assert_eq(load64(rx_compile("abc{,2}", 7, RX_ERE) + RX_LLEN), 2, "...unless it starts at 0");
+    assert_eq(load64(rx_compile("abc\\+*", 6, 0) + RX_LLEN), 2, "...or is repeated again");
+    assert_eq(load64(rx_compile("abc|x", 5, RX_ERE) + RX_LLEN), 0, "nor anything beside an alternative");
+    assert_eq(load64(rx_compile("(abc)?x", 7, RX_ERE) + RX_LLEN), 1, "nor in a group");
+
+    test_group("litset — the leftmost, then the longest (1.9.5)");
+    var ls1 = litset_new();
+    litset_add(ls1, "ab", 2);
+    assert_eq(_t_ls(ls1, "xxab", 0), 204, "one string");
+    assert_eq(_t_ls(ls1, "xab ab", RX_WORD), 406, "...as a word");
+    assert_eq(_t_ls(ls1, "abab", RX_LINE), 0 - 1, "...as a line");
+    litset_add(ls1, "abcd", 4);
+    litset_add(ls1, "bcdefghijk", 10);
+    litset_add(ls1, "z", 1);
+    assert_eq(_t_ls(ls1, "xabcdefghijk", 0), 105, "the leftmost, not the longest of all");
+    assert_eq(_t_ls(ls1, "xabcz", 0), 103, "the longest that is there");
+    assert_eq(_t_ls(ls1, "xbcdefghijk", 0), 111, "a later one alone");
+    assert_eq(_t_ls(ls1, "ab-abcd", RX_WORD), 2, "the longest that is a word");
+    assert_eq(_t_ls(ls1, "abcd", RX_LINE), 4, "a line");
+    assert_eq(_t_ls(ls1, "abc", RX_LINE), 0 - 1, "a line that only begins like one");
+    assert_eq(_t_ls(ls1, "qqq", 0), 0 - 1, "none");
+    assert_eq(_t_ls(ls1, "", 0), 0 - 1, "...in nothing");
+    litset_add(ls1, "", 0);
+    assert_eq(_t_ls(ls1, "qab", 0), 0, "the empty string is everywhere");
+    assert_eq(_t_ls(ls1, "", RX_LINE), 0, "...and is an empty line");
+    # Strings that part, that end on the way, and that are given twice.
+    var lsp = litset_new();
+    litset_add(lsp, "abcdefgh", 8);
+    litset_add(lsp, "abcdxy", 6);
+    litset_add(lsp, "abcd", 4);
+    litset_add(lsp, "abcdxy", 6);
+    litset_add(lsp, "abce", 4);
+    assert_eq(_t_ls(lsp, "zabcdefgh", 0), 109, "the first string whole");
+    assert_eq(_t_ls(lsp, "zabcdefg", 0), 105, "...or as far as another one goes");
+    assert_eq(_t_ls(lsp, "zabcdxyz", 0), 107, "one that parts from it");
+    assert_eq(_t_ls(lsp, "zabcez", 0), 105, "...and earlier");
+    assert_eq(_t_ls(lsp, "abcabcf", 0), 0 - 1, "none, twice as far as they go together");
+    assert_eq(_t_ls(lsp, "abcdex", RX_LINE), 0 - 1, "a line that leaves them all");
+    # The tables grow, and every string is still there.
+    var lsn = litset_new();
+    var lsi: i64 = 0;
+    var lsb[16];
+    while (lsi < 3000) {
+        litset_add(lsn, &lsb, fmt_int_buf(lsi * 7919, &lsb));
+        lsi = lsi + 1;
+    }
+    var lsmiss: i64 = 0;
+    lsi = 0;
+    while (lsi < 3000) {
+        store8(&lsb + fmt_int_buf(lsi * 7919, &lsb), 0);
+        if (_t_ls(lsn, &lsb, RX_LINE) < 0) { lsmiss = lsmiss + 1; }
+        lsi = lsi + 1;
+    }
+    assert_eq(lsmiss, 0, "3,000 strings");
+    assert_eq(_t_ls(lsn, "7920", RX_LINE), 0 - 1, "...and no other");
 
     test_group("kriya_bre_search — giving up is not the same as no match");
     var bgn = 4000;
@@ -1615,6 +2369,18 @@ fn main() {
     assert_eq(_pf_failed, 1, "...not completely converted");
     assert_eq(_t_pfn("0x", 0), 0, "0x: a zero, then an x");
     assert_eq(_pf_failed, 1, "...not completely converted");
+    assert_eq(_t_pfn("0b101", 0), 5, "0b: binary, as in C23 (1.9.5)");
+    assert_eq(_pf_failed, 0, "...is a number");
+    assert_eq(_t_pfn("-0B11", 0), 0 - 3, "-0B");
+    assert_eq(_t_pfn("0b1111111111111111111111111111111111111111111111111111111111111111", 1), 0 - 1, "64 ones");
+    assert_eq(_pf_failed, 0, "...are a number, unsigned");
+    assert_eq(_t_pfn("0b10000000000000000000000000000000000000000000000000000000000000000", 1), 0 - 1,
+      "2^64 saturates");
+    assert_eq(_pf_failed, 1, "...and fails");
+    assert_eq(_t_pfn("0b", 0), 0, "0b: a zero, then a b");
+    assert_eq(_pf_failed, 1, "...not completely converted");
+    assert_eq(_t_pfn("0b12", 0), 1, "0b12: one, then a 2");
+    assert_eq(_pf_failed, 1, "...not completely converted");
     assert_eq(_t_pfn("'A", 0), 65, "a character constant");
     assert_eq(_t_pfn("'", 0), 0, "a quote alone");
     assert_eq(_pf_failed, 1, "...is not one");
@@ -1714,7 +2480,7 @@ fn main() {
     assert_eq(_t_perm(",u+w", 0), 0 - 1, "a leading comma");
     assert_eq(_t_perm("u+w,,g+w", 0), 0 - 1, "an empty clause");
     # The umask filters only a clause that named no class — the rule `mkdir -m`
-    # needs (roadmap 1.9.6). ⚠ This is `mode_adjust` alone: `mkdir -m +t` ends at
+    # needs. ⚠ This is `mode_adjust` alone: `mkdir -m +t` ends at
     # 1755 under umask 022 because mkdir(2) applies the umask AFTER, to 01777.
     assert_eq(kmode_adjust(0, 0, 0o022, kmode_compile("+w")), 0o200, "umask filters a bare +w");
     assert_eq(kmode_adjust(0, 0, 0o022, kmode_compile("a+w")), 0o222, "...not a+w");
@@ -1768,26 +2534,261 @@ fn main() {
     _k_fd_forget(5);
     assert_eq(_k_is_file(5), 0, "closed: the number is free again");
 
-    test_group("date — the directive scanner (1.8.5)");
-    # ⛔ `date +%-d` printed `%-d` at exit 0: the walker read one byte after `%`
-    # and took `-` for an unknown specifier. The scan is what decides "decorated".
-    assert_eq(_date_scan_directive("%d", 0), 1, "bare: the conversion is the next byte");
-    assert_eq(_date_scan_directive("%-d", 0), 2, "a flag");
-    assert_eq(_date_scan_directive("%_-0^#+d", 0), 7, "every flag, in any order");
-    assert_eq(_dd_caret, 1, "...and `^` is noticed among them");
-    assert_eq(_date_scan_directive("%10Y", 0), 3, "a width");
-    assert_eq(_dd_width, 1, "...and it is recorded");
-    assert_eq(_date_scan_directive("%_10Ey", 0), 5, "flag, width, then one E");
-    assert_eq(_date_scan_directive("%EEy", 0), 2, "only ONE modifier: the second E is the conversion");
-    assert_eq(_date_scan_directive("%E10d", 0), 2, "a width AFTER E is not a width: `1` is the conversion");
-    assert_eq(_dd_width, 0, "...and none is recorded");
-    assert_eq(_date_scan_directive("%:::z", 0), 4, "colons");
-    assert_eq(_dd_colons, 3, "...counted");
-    assert_eq(_date_scan_directive("a%_", 1), 3, "a trailing directive stops at the NUL");
-    assert_eq(_date_scan_directive("%5%", 0), 2, "`%` can be the conversion byte");
-    assert_eq(_date_is_conv(67), 1, "C is a GNU conversion");
-    assert_eq(_date_is_conv(102), 0, "f is not");
-    assert_eq(_date_is_conv(37), 0, "% is not, for this purpose: decorated, GNU echoes it");
+    test_group("human_size — one formatter for ls, du and df (1.9.5)");
+    assert_eq(_t_hs(0, 1, 1, 1, "0"), 1, "nothing");
+    assert_eq(_t_hs(1023, 1, 1, 1, "1023"), 1, "below the first unit");
+    assert_eq(_t_hs(1025, 1, 1, 1, "1.1K"), 1, "rounded up, never down");
+    assert_eq(_t_hs(10239, 1, 1, 1, "10K"), 1, "tenths carry into the point's place");
+    assert_eq(_t_hs(1047553, 1, 1, 1, "1.0M"), 1, "1024K is 1.0M");
+    assert_eq(_t_hs(9223372036854775807, 1, 1, 1, "8.0E"), 1, "the largest");
+    assert_eq(_t_hs(3, 512, 1024, 0, "2"), 1, "half blocks round once, in the total");
+    assert_eq(_t_hs(1048577, 1, 1024, 0, "1025"), 1, "bytes to KiB");
+    assert_eq(_t_hs(5, 4096, 1, 1, "20K"), 1, "counted in 4 KiB blocks");
+    assert_eq(_t_hs(9223372036854775807, 4096, 1024, 0, "9223372036854775807"), 1, "past 2^63 is held there");
+    assert_eq(_t_hs(4503599627370496, 4096, 1, 1, "16E"), 1, "2^64 bytes, with a suffix");
+    assert_eq(_t_hs(9223372036854775807, 4096, 1, 1, "8.0Z"), 1, "...up to 2^63 KiB");
+    # `du`'s totals are unsigned.
+    assert_eq(_t_hs(1 << 63, 1, 1, 1, "8.0E"), 1, "2^63");
+    assert_eq(_t_hs((1 << 63) + 1, 1, 1, 1, "8.1E"), 1, "...and a byte");
+    assert_eq(_t_hs(10 << 60, 1, 1, 1, "10E"), 1, "10 EiB");
+    assert_eq(_t_hs(0 - 2, 1, 1, 1, "16E"), 1, "2^64 - 2");
+    assert_eq(_t_hs(0 - 2, 1, 1024, 0, "18014398509481984"), 1, "...in KiB");
+    assert_eq(_t_hs(0 - 1024, 1, 1024, 0, "18014398509481983"), 1, "...which divides evenly");
+    assert_eq(_t_hs(0 - 2, 1, 1, 0, "18446744073709551614"), 1, "...in bytes");
+
+    test_group("du — a total is unsigned, and says when it is too large (1.9.5)");
+    var big = 9223372036854775807;
+    assert_eq(_du_add(2, 3), 5, "a sum");
+    assert_eq(_du_add(big, big), 0 - 2, "past 2^63");
+    assert_eq(_du_add(0 - 2, 1), 0 - 1, "all ones without a carry");
+    assert_eq(_du_add(0 - 2, 2), 0 - 1, "past 2^64");
+    assert_eq(_du_add(big, 0 - 2), 0 - 1, "...with the large one second");
+    assert_eq(_du_add(0 - 1, 0), 0 - 1, "infinite and nothing");
+    assert_eq(_du_add(0 - 1, big), 0 - 1, "infinite stays so");
+
+    test_group("du — which entries may lead back up, and which are looked up (1.9.5)");
+    var us[144];
+    memset(&us, 0, 144);
+    store64(&us + FS_STAT_DEV, 5);
+    store64(&us + FS_STAT_INO, 34);
+    store64(&us + FS_STAT_NLINK, 2);
+    _du_dev = 5;
+    assert_eq(_du_crosses(&us, 34, 0), 0, "a plain directory");
+    assert_eq(_du_crosses(&us, 130, 0), 1, "another inode than the directory read gave: a bind mount");
+    _du_dev = 6;
+    assert_eq(_du_crosses(&us, 34, 0), 1, "another device");
+    _du_hash_all = 1;
+    assert_eq(_du_tracked(&us, 1), 1, "two operands: every entry");
+    _du_hash_all = 0;
+    assert_eq(_du_tracked(&us, 1), 0, "one operand: no directory");
+    assert_eq(_du_tracked(&us, 0), 1, "...but a file with two links");
+    # agnos: `stat` gives no device number, and the root of a mounted dataset can have any ancestor's inode.
+    store64(&us + FS_STAT_DEV, 0);
+    _du_dev = 0;
+    assert_eq(_du_crosses(&us, 130, 0), 0, "no device number: a mounted file system is entered");
+    assert_eq(_du_crosses(&us, 130, 1), 1, "...a followed symlink may lead back up");
+    assert_eq(_du_crosses(&us, 34, 1), 1, "...whatever its inode");
+    _du_hash_all = 1;
+    assert_eq(_du_tracked(&us, 1), 0, "two operands may be two file systems with the same inodes");
+    assert_eq(_du_tracked(&us, 0), 1, "...a file with two links is still counted once");
+    store64(&us + FS_STAT_NLINK, 1);
+    assert_eq(_du_tracked(&us, 0), 0, "...and one with one link never looked up");
+    _du_hash_all = 0;
+
+    test_group("fs_mount_point — cut in place (1.9.5)");
+    var mpb[64];
+    var mps[144];
+    memcpy(&mpb, "/proc/self/status", 18);
+    assert_eq(k_stat(&mpb, &mps), 0, "there");
+    assert_eq(streq(fs_mount_point(&mpb, fs_dev(&mps)), "/proc"), 1, "up to where the device changes");
+    memcpy(&mpb, "/proc", 6);
+    assert_eq(streq(fs_mount_point(&mpb, fs_dev(&mps)), "/proc"), 1, "a mount point is its own");
+    memcpy(&mpb, "/", 2);
+    assert_eq(streq(fs_mount_point(&mpb, fs_dev(&mps)), "/"), 1, "and so is the root");
+
+    test_group("df — a line of the mount table, whoever wrote it (1.9.5)");
+    var dl[8192];
+    var dm[64];
+    var dn: i64 = 0;
+    # Every field but the numbers may be of any length: here the source has 3000 bytes.
+    memcpy(&dl, "36 35 98:300 /r /a\\040b\\012\\134 rw,x master:1 shared:2 - fuse.x /", 65);
+    dn = 65;
+    while (dn < 3065) { store8(&dl + dn, 110); dn = dn + 1; }
+    memcpy(&dl + dn, " rw", 4);
+    assert_eq(_df_parse_line(&dl, &dm), 0, "parsed");
+    assert_eq(load64(&dm + DM_DEV), 1073708, "the device as stat packs it");
+    assert_eq(streq(load64(&dm + DM_ROOT), "/r"), 1, "the source's directory");
+    assert_eq(streq(load64(&dm + DM_DIR), "/a b\n\\"), 1, "the mount point, its escapes undone");
+    assert_eq(streq(load64(&dm + DM_TYPE), "fuse.x"), 1, "the type, past the optional fields");
+    assert_eq(strlen(load64(&dm + DM_SRC)), 3001, "the source, whole");
+    memcpy(&dl, "36 35 98:0 / /a rw shared:1 ext4 /dev/x rw", 43);
+    assert_eq(_df_parse_line(&dl, &dm), 0 - 1, "no lone dash: not a mount");
+    memcpy(&dl, "36 35", 6);
+    assert_eq(_df_parse_line(&dl, &dm), 0 - 1, "cut short");
+
+    test_group("df — which mount of a device names it (1.9.5)");
+    # GNU's `filter_mount_list`: does the later mount replace the kept one?
+    var dma[64];
+    var dmb[64];
+    store64(&dma + DM_ROOT, "/");
+    store64(&dmb + DM_ROOT, "/");
+    store64(&dma + DM_SRC, "tmpfs");
+    store64(&dma + DM_DIR, "/a");
+    store64(&dmb + DM_SRC, "tmpfs");
+    store64(&dmb + DM_DIR, "/b");
+    assert_eq(_df_better(&dma, &dmb), 0, "alike: the first stays");
+    store64(&dma + DM_SRC, "/dev/x");
+    assert_eq(_df_better(&dma, &dmb), 1, "a source with a slash wins");
+    assert_eq(_df_better(&dmb, &dma), 0, "and is not replaced by one without");
+    store64(&dma + DM_SRC, "x/y");
+    assert_eq(_df_better(&dma, &dmb), 1, "wherever the slash is");
+    store64(&dma + DM_SRC, "tmpfs");
+    store64(&dmb + DM_DIR, "/bb");
+    assert_eq(_df_better(&dma, &dmb), 1, "a shorter mount point wins");
+    assert_eq(_df_better(&dmb, &dma), 0, "a longer one does not");
+    store64(&dma + DM_ROOT, "/sub");
+    assert_eq(_df_better(&dma, &dmb), 0, "nor a shorter one deeper in the source");
+    store64(&dma + DM_ROOT, "/");
+    store64(&dma + DM_DIR, "/bb");
+    assert_eq(_df_better(&dma, &dmb), 0, "the same mount twice");
+    store64(&dma + DM_SRC, "other");
+    assert_eq(_df_better(&dma, &dmb), 1, "another source on top of it");
+
+    test_group("df — Use% as GNU's (1.9.5)");
+    assert_eq(streq(_df_percent(3600, 0 - 200), "106%"), 1, "past what a user can have");
+    assert_eq(streq(_df_percent(1, 1000), "1%"), 1, "rounded up");
+    assert_eq(streq(_df_percent(0, 1000), "0%"), 1, "nothing used");
+    assert_eq(streq(_df_percent(0, 0), "-"), 1, "nothing there");
+    assert_eq(streq(_df_percent(0 - 1000, 2000), "-"), 1, "more free than there is");
+    assert_eq(streq(_df_percent(4611686018427387904, 4611686018427387904), "50%"), 1, "times 100 is past 2^63");
+
+    test_group("options — one walk, in order (1.9.5)");
+    var osp = flags_new();
+    var o_n = flags_add_bool(osp, 110, "none", 0, "");
+    var o_w = flags_add_str(osp, 119, "width", 0, "");
+    var o_o = flags_add_bool(osp, 73, "iso", 0, "");
+    var oav[96];
+    store64(&oav, "t");
+    store64(&oav + 8, "-n");
+    store64(&oav + 16, "-w");
+    store64(&oav + 24, "-n");
+    store64(&oav + 32, "--width=5=6");
+    store64(&oav + 40, "op");
+    store64(&oav + 48, "--none");
+    store64(&oav + 56, "--width");
+    store64(&oav + 64, "--");
+    store64(&oav + 72, "--");
+    store64(&oav + 80, "-w");
+    store64(&oav + 88, "-n");
+    var oopt[96];
+    var oz: i64 = 0;
+    while (oz < 96) { store64(&oopt + oz, 0); oz = oz + 8; }
+    _kriya_expanded = &oav;
+    _kriya_expanded_n = 12;
+    _kriya_expanded_val = &oopt;
+    kriya_opt_rewind();
+    assert_eq(kriya_opt_next(osp), o_n, "-n");
+    assert_eq(kriya_opt_value(), 0, "...has no value");
+    assert_eq(kriya_opt_next(osp), o_w, "-w");
+    assert_eq(streq(kriya_opt_value(), "-n"), 1, "...takes the next word, whatever it looks like");
+    assert_eq(kriya_opt_next(osp), o_w, "--width=");
+    assert_eq(streq(kriya_opt_value(), "5=6"), 1, "...up to the first `=`");
+    assert_eq(kriya_opt_next(osp), o_n, "past an operand");
+    assert_eq(kriya_opt_next(osp), o_w, "--width with a word");
+    assert_eq(streq(kriya_opt_value(), "--"), 1, "...which may be `--`");
+    assert_eq(kriya_opt_next(osp), 0 - 1, "`--` ends it");
+    assert_eq(kriya_opt_next(osp), 0 - 1, "...for good");
+    assert_eq(kriya_opt_seq(osp, o_n), 6, "the last -n");
+    assert_eq(kriya_opt_seq(osp, o_o), 0, "one never given");
+    var ovec = vec_new();
+    assert_eq(kriya_argv_collect(osp, o_w, ovec), 3, "every -w before `--`");
+    assert_eq(streq(vec_get(ovec, 2), "--"), 1, "...in order");
+
+    test_group("KX_NUMBERS — seq's operands, negative ones among them (1.9.5)");
+    var nsp = flags_new();
+    flags_add_bool(nsp, 119, "wide", 0, "a switch");
+    flags_add_str(nsp, 115, "sep", 0, "takes a value");
+    assert_eq(_t_nums(nsp, "-5", "-.5", "7"), 1, "-5 and -.5 are operands");
+    assert_eq(_t_nums(nsp, "-w", "-1", "-w"), 3, "options on either side of one");
+    assert_eq(streq(load64(_kriya_expanded + 8), "-w"), 1, "...written first");
+    assert_eq(streq(load64(_kriya_expanded + 24), "--"), 1, "...then a --");
+    assert_eq(streq(load64(_kriya_expanded + 32), "-1"), 1, "...then the operand");
+    assert_eq(_t_nums(nsp, "1", "-inf", "-NaN"), 1, "-inf and -NaN after an operand");
+    assert_eq(_kx_err, KUSE_OK, "...are not options");
+    _t_nums(nsp, "-inf", "1", "2");
+    assert_eq(_kx_err, KUSE_UNKNOWN, "-inf before one is a cluster, as in GNU");
+    assert_eq(_t_nums(nsp, "--", "-w", "-x"), 1, "after `--` everything is an operand");
+    assert_eq(_kx_err, KUSE_OK, "...and one `--` is enough");
+
+    test_group("seq -w — a number as wide as an argument can be (1.9.5)");
+    # ⛔ Its zeros went on past an 8 KiB buffer. The output was right all the same, so what tells is
+    # the memory handed out next: fresh, so zero, unless they ran into it.
+    k_flush();
+    var so_was = sys_dup(1);
+    var so_null = sys_open("/dev/null", O_WRONLY, 0);
+    sys_dup2(so_null, 1);
+    # ⛔ `k_write` makes its own 64 KiB buffer on first use. Made during the loop, it would stand between
+    # the two and take the overrun.
+    k_write(1, "x", 1);
+    # The most the buffer ever holds: one number and its newline end a byte short of a block, so the
+    # next is added to them.
+    _seq_int_loop(1, 1, 3, "\n", 1, SEQ_BLOCK - 2);
+    var so_after = alloc(100000);
+    k_flush();
+    sys_dup2(so_was, 1);
+    sys_close(so_null);
+    sys_close(so_was);
+    var so_dirty: i64 = 0;
+    var so_i: i64 = 0;
+    while (so_i < 100000) {
+        if (load8(so_after + so_i) != 0) { so_dirty = so_dirty + 1; }
+        so_i = so_i + 1;
+    }
+    assert_eq(so_dirty, 0, "nothing written past the buffer");
+
+    test_group("sleep — never less than was asked for (1.9.5)");
+    var sl0 = clock_now_ns();
+    _sleep_total_us(900);
+    # ⛔ 900 us was cut to 0 ms, and the process did not sleep at all.
+    var slept = (clock_now_ns() - sl0) / 1000;
+    var slok: i64 = 0;
+    if (slept >= 900) { slok = 1; }
+    assert_eq(slok, 1, "900 us");
+    sl0 = clock_now_ns();
+    _sleep_total_us(1999);
+    slept = (clock_now_ns() - sl0) / 1000;
+    slok = 0;
+    if (slept >= 1999) { slok = 1; }
+    assert_eq(slok, 1, "1999 us, which was 1 ms");
+
+    test_group("strftime — GNU's formatter, in UTC (1.9.5)");
+    # 2001-02-03 04:05:06.12, a Saturday.
+    assert_eq(_t_sf("%Y-%m-%d %H:%M:%S.%N %z", 981173106, 120000000, "2001-02-03 04:05:06.120000000 +0000"), 1,
+      "the plain forms");
+    assert_eq(_t_sf("%-d|%_d|%0e|%4d|%^a|%#p", 981173106, 0, "3| 3|03|0003|SAT|am"), 1, "flags and widths");
+    assert_eq(_t_sf("%F|%12F|%+F|%-F", 981173106, 0, "2001-02-03|002001-02-03|2001-02-03|2001-02-03"), 1,
+      "%F's year takes the width");
+    assert_eq(_t_sf("%F|%Y|%+6Y|%+Y", 253402300800, 0, "+10000-01-01|10000|+10000|+10000"), 1, "a year past 9999");
+    assert_eq(_t_sf("%Y|%y|%C|%x|%EC", 0 - 95436249703, 0, "-1055|55|-10|09/29/45|-11"), 1,
+      "before year 0, and the C library's %x");
+    assert_eq(_t_sf("%N|%3N|%_N|%-_5N", 0, 120000000, "120000000|120|12       |12   "), 1,
+      "nanoseconds end in padding");
+    assert_eq(_t_sf("%G-W%V-%u %U %W %j", 1230508800, 0, "2009-W01-1 52 52 364"), 1, "an ISO week of the next year");
+    assert_eq(_t_sf("%:z|%::z|%:::z|%_7z|%:d", 0, 0, "+00:00|+00:00:00|+00|     +0|%:d"), 1, "colons");
+    assert_eq(_t_sf("%s|%06s", 0 - 5, 0, "-5|-00005"), 1, "a negative epoch");
+    var least = (0 - 9223372036854775807) - 1;
+    assert_eq(_t_sf("%s", least, 0, "-9223372036854775808"), 1, "the least i64, which has no positive twin");
+    assert_eq(_t_sf("%Q|%5Q|%05^j|%Ea|%", 0, 0, "%Q|  %5Q|0%05^j|%Ea|%"), 1, "what is no directive is written back");
+    assert_eq(_t_sf("%5%d", 0, 0, "   %501"), 1, "a `%` after a width starts the next directive");
+    var sfb[16];
+    var sft[64];
+    kdt_civil(0, &sft);
+    assert_eq(strf_buf("%16d", &sft, 0, 0, &sfb, 16), 16, "exactly the buffer");
+    assert_eq(strf_buf("%17d", &sft, 0, 0, &sfb, 16), 0 - 1, "one byte more is refused");
+    assert_eq(strf_buf("%15d%d", &sft, 0, 0, &sfb, 16), 0 - 1, "...over two directives as well");
+    assert_eq(strf_buf("%9223372036854775807d", &sft, 0, 0, &sfb, 16), 0 - 1, "the widest width");
+    assert_eq(strf_buf("%9223372036854775808d", &sft, 0, 0, &sfb, 16), 0 - 1, "...and one past it");
+    assert_eq(strf_buf("", &sft, 0, 0, &sfb, 16), 0, "an empty format");
 
     test_group("quote — `/` bare, and `ls -m`'s comma (1.8.8)");
     # ⛔ `/` was quoted for `ls` alone, so a path OPERAND came out `'src/x.c'` on a terminal.
@@ -1802,6 +2803,39 @@ fn main() {
     assert_eq(_t_qn("a,b", QUOTE_DIAGNOSTIC, "a,b"), 1, "-m: a diagnostic is not a name");
     assert_eq(_t_qh("c,d", QUOTE_IF_NEEDED, "c,d"), 1, "-m: nor is a section header");
     _q_comma = 0;
+
+    test_group("quote — `ls -F`'s indicators, and `#` and `~` (1.9.5)");
+    assert_eq(_t_qn("a@", QUOTE_IF_NEEDED, "a@"), 1, "an @ is bare without -F");
+    _q_ind = 1;
+    assert_eq(_t_qn("a@", QUOTE_IF_NEEDED, "'a@'"), 1, "-F: shell-escape quotes an @");
+    assert_eq(_t_qn("a@", QUOTE_SHELL, "'a@'"), 1, "-F: ...and shell");
+    assert_eq(_t_qn("a=b>c@d|e*f/", QUOTE_ESCAPE, "a\\=b\\>c\\@d\\|e*f/"), 1,
+      "-F: escape writes a backslash, not for * or /");
+    assert_eq(_t_qn("a@", QUOTE_C, "\"a\\@\""), 1, "-F: ...and c");
+    assert_eq(_t_qn("a'@b", QUOTE_SHELL_ALWAYS, "\"a'@b\""), 1,
+      "-F: a shell reads the name back, where GNU's has a backslash");
+    assert_eq(_t_qn("a@", QUOTE_DIAGNOSTIC, "a@"), 1, "-F: a diagnostic is not a name");
+    assert_eq(_t_qh("c@d", QUOTE_ESCAPE, "c@d"), 1, "-F: nor is a section header");
+    _q_ind = 0;
+    assert_eq(_t_qn("~a'b", QUOTE_IF_NEEDED, "\"~a'b\""), 1, "a ~ that comes first is safe in double quotes");
+    assert_eq(_t_qn("a~'b", QUOTE_IF_NEEDED, "'a~'\\''b'"), 1, "...and later in the name is not");
+    assert_eq(_t_qn("#a'b", QUOTE_IF_NEEDED, "\"#a'b\""), 1, "a # is the same");
+    assert_eq(_t_qn("a#'b", QUOTE_IF_NEEDED, "'a#'\\''b'"), 1, "...later too");
+
+    test_group("quote — an empty name shows; a mode with no type (1.9.5)");
+    assert_eq(_t_q("", QUOTE_IF_NEEDED, "''"), 1, "shell-escape: two quotes");
+    assert_eq(_t_q("", QUOTE_SHELL, "''"), 1, "...and shell");
+    assert_eq(_t_q("", QUOTE_ALWAYS, "''"), 1, "...once, where it always quotes");
+    assert_eq(_t_q("", QUOTE_DIAGNOSTIC, "''"), 1, "...in a diagnostic");
+    assert_eq(_t_q("", QUOTE_C, "\"\""), 1, "c: its own quotes");
+    assert_eq(_t_q("", QUOTE_ESCAPE, ""), 1, "escape has none");
+    var tsp[16];
+    assert_eq(fs_symperm(0, &tsp), 10, "a mode with no type is ten characters too");
+    assert_eq(memeq(&tsp, "?---------", 10), 1, "...and the first is a ?");
+    fs_symperm(0o600, &tsp);
+    assert_eq(memeq(&tsp, "?rw-------", 10), 1, "an eventfd's");
+    fs_symperm(0o100600, &tsp);
+    assert_eq(memeq(&tsp, "-rw-------", 10), 1, "a regular file's");
 
     test_group("walk — the path buffer and the level chunks (1.8.6)");
     var tw = wk_new(WK_READ, "test");
@@ -1838,7 +2872,6 @@ fn main() {
     assert_eq(tok, 1, "chunks: levels 0, 1023, 1024, 2047 and 3000 are five records");
     assert_eq(wk_fd(tw, 0 - 1), 0 - 100, "wk_fd above level 0 is AT_FDCWD");
     assert_eq(wk_fd(tw, 2500), 0 - 9, "wk_fd of a level never opened is EBADF, not descriptor 0");
-    assert_eq(wk_top(tw), 0 - 1, "a new walk has no level in use");
 
     # --- 1.9.0: src/lib/xfloat.cyr, GNU's long double in integers ---
     var xr = xf_new();
@@ -1864,16 +2897,33 @@ fn main() {
     assert_eq(xf_to_f64(xr), 0x3FB999999999999A, "0.1 as a double is binary64's");
     xf_parse("738.495", XF_LDBL, xr);
     xf_format(xr, 102, 0, 0 - 1, 2);
-    assert_eq(streq(xf_to_str(), "738.49"), 1, "%.2f of 738.495 rounds down at 64 bits");
+    assert_eq(streq(xf_text(), "738.49"), 1, "%.2f of 738.495 rounds down at 64 bits");
     xf_parse("1", XF_LDBL, xr);
     xf_format(xr, 97, 0, 0 - 1, 0 - 1);
-    assert_eq(streq(xf_to_str(), "0x8p-3"), 1, "%a of 1 leads with the top nibble");
+    assert_eq(streq(xf_text(), "0x8p-3"), 1, "%a of 1 leads with the top nibble");
     xf_parse("2.5", XF_LDBL, xr);
     xf_format(xr, 102, 0, 0 - 1, 0);
-    assert_eq(streq(xf_to_str(), "2"), 1, "%.0f of 2.5 is even");
+    assert_eq(streq(xf_text(), "2"), 1, "%.0f of 2.5 is even");
     xf_parse("-0", XF_LDBL, xr);
     xf_format(xr, 103, XF_FL_PLUS, 8, 0 - 1);
-    assert_eq(streq(xf_to_str(), "      -0"), 1, "%+8g of -0 keeps the sign");
+    assert_eq(streq(xf_text(), "-0"), 1, "%+8g of -0 keeps the sign");
+    assert_eq(_xo_lpad, 6, "...after six blanks, which are not the number's text");
+    xf_parse("1.5", XF_LDBL, xr);
+    xf_format(xr, 102, 0, 0 - 1, 2147483647);
+    # ⛔ Two gigabytes were allocated for this, and `seq` crashed under a memory limit (1.9.5).
+    assert_eq(streq(xf_text(), "1.5"), 1, "%.2147483647f of 1.5: its zeros are not spelled out");
+    assert_eq(_xo_zr, 2147483646, "...but counted");
+    assert_eq(xf_from_i64(0 - 5, xr), 0, "-5");
+    xf_format(xr, 102, 0, 0 - 1, 0);
+    assert_eq(streq(xf_text(), "-5"), 1, "...from an i64");
+    xf_from_i64((0 - KRIYA_COUNT_MAX) - 1, xr);
+    xf_format(xr, 102, 0, 0 - 1, 0);
+    assert_eq(streq(xf_text(), "-9223372036854775808"), 1, "i64's minimum");
+    xf_from_i64(KRIYA_COUNT_MAX, xr);
+    xf_format(xr, 102, 0, 0 - 1, 0);
+    assert_eq(streq(xf_text(), "9223372036854775807"), 1, "and its maximum");
+    xf_from_i64(0, xr);
+    assert_eq(xf_is_zero(xr), 1, "and 0");
     var xa = xf_new();
     var xb = xf_new();
     var xc = xf_new();
@@ -1884,11 +2934,21 @@ fn main() {
     xf_parse("0x1.8p-64", XF_LDBL, xb);
     xf_add(xa, xb, xc);
     assert_eq(load64(xc + XF_SIG), 0x8000000000000001, "1 + 1.5 * 2^-64 rounds up one ulp");
+    xf_parse("inf", XF_LDBL, xa);
+    xf_add(xa, xb, xc);
+    assert_eq(load64(xc + XF_CLS), XF_INF, "infinity plus a number is infinity");
+    xf_add(xb, xa, xc);
+    assert_eq(load64(xc + XF_CLS), XF_INF, "either way round");
+    xf_parse("-inf", XF_LDBL, xb);
+    xf_add(xa, xb, xc);
+    assert_eq(load64(xc + XF_CLS), XF_NAN, "infinity less infinity is no number");
+    xf_add(xb, xb, xc);
+    assert_eq(load64(xc + XF_CLS), XF_INF, "and two of one sign are infinity");
     xf_parse("3", XF_LDBL, xa);
     xf_parse("0.5", XF_LDBL, xb);
     xf_mul(xa, xb, xc);
     xf_format(xc, 103, 0, 0 - 1, 0 - 1);
-    assert_eq(streq(xf_to_str(), "1.5"), 1, "3 * 0.5 is 1.5");
+    assert_eq(streq(xf_text(), "1.5"), 1, "3 * 0.5 is 1.5");
     assert_eq(xf_cmp(xb, xa), 0 - 1, "0.5 < 3");
     xf_parse("nan", XF_LDBL, xb);
     assert_eq(xf_cmp(xb, xa), 2, "a NaN is unordered");
@@ -1901,11 +2961,11 @@ fn main() {
     assert_eq(_t_md5("message digest", "f96b697d7cb7938d525a2f31aaf161d0"), 1, "message digest");
     assert_eq(_t_md5("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"), 1, "the alphabet");
     assert_eq(_t_md5("12345678901234567890123456789012345678901234567890123456789012345678901234567890",
-      "57edf4a22be3c955ac49da2e2107b67a"), 1, "80 digits: two blocks");
+        "57edf4a22be3c955ac49da2e2107b67a"), 1, "80 digits: two blocks");
     assert_eq(_t_md5("0123456789012345678901234567890123456789012345678901234",
-      "6e7a4fc92eb1c3f6e652425bcc8d44b5"), 1, "55 bytes: the padding fits one block");
+        "6e7a4fc92eb1c3f6e652425bcc8d44b5"), 1, "55 bytes: the padding fits one block");
     assert_eq(_t_md5("01234567890123456789012345678901234567890123456789012345",
-      "8af270b2847610e742b0791b53648c09"), 1, "56 bytes: the padding needs a second");
+        "8af270b2847610e742b0791b53648c09"), 1, "56 bytes: the padding needs a second");
 
     test_group("filenvercmp — gnulib's version order, as GNU sort -V measures it (1.9.1)");
     assert_eq(_t_vc("1.2", "1.10"), 0 - 1, "digit runs are numbers");
@@ -1995,11 +3055,33 @@ fn main() {
     assert_eq(_t_gcmp("-0", "0"), 0, "-0 is 0");
     assert_eq(_t_gcmp("1e3", "0x3e9"), 0 - 1, "1000 < 1001");
     assert_eq(_t_gcmp("1e5000", "inf"), 0, "an overflow is inf");
-    assert_eq(kriya_argmatch("q", "quiet\0silent\0diagnose-first", "CCc", 3), 67, "a prefix");
-    assert_eq(kriya_argmatch("", "quiet\0silent\0diagnose-first", "CCc", 3), 0 - 2, "empty is ambiguous");
-    assert_eq(kriya_argmatch("x", "quiet\0silent\0diagnose-first", "CCc", 3), 0 - 1, "no match");
-    assert_eq(kriya_argmatch("n", "general-numeric\0human-numeric\0month\0numeric\0random\0version",
-      "ghMnRV", 6), 110, "n is numeric");
+    var cw = "quiet\0silent\0diagnose-first";
+    assert_eq(kriya_argmatch("silent", cw, "CCc", 3), 67, "a word in the middle");
+    assert_eq(kriya_argmatch("diagnose-first", cw, "CCc", 3), 99, "the last word");
+    assert_eq(kriya_argmatch("q", cw, "CCc", 3), 0 - 1, "a prefix is no match (ADR 0002)");
+    assert_eq(kriya_argmatch("quiets", cw, "CCc", 3), 0 - 1, "nor is a longer word");
+    assert_eq(kriya_argmatch("", cw, "CCc", 3), 0 - 1, "nor is an empty one");
+
+    test_group("sort — the number kept for a key never contradicts the key (1.9.5)");
+    assert_eq(_t_head_wrong("0\0-0\0.0000001\0-.0000001\0.000001\0-.000002\0001.5\0 1.50\0-1.5\0-2\09\0" +
+        "10\099999999999.999999\099999999999.9999999\0100000000000\0-99999999999\0-100000000000\0" +
+        "123456789012345678901234567890\0-9223372036854775808\09223372036854775807\0x\0\0+7", 23, "n"), 0, "-n");
+    assert_eq(_so_head_num("12.3456789", 10), 12345678, "millionths, cut off");
+    assert_eq(_so_head_num("-0.05", 5), 0 - 50000, "with its sign");
+    assert_eq(_t_head_wrong("\0a\0ab\0b\0abcdefgh\0abcdefghi\0abcdefgi\0\x01\0a\x01\0\xff\0\x7f\0\x80zz\0" +
+        "A\0abcdefg\0abcdefg\xff", 15, ""), 0, "text, bytes from 0x80 on the high side");
+    var units = "0\0-0\0" + "0Q\01\0-1\01K\01k\0-1K\01M\0 1M\0-1M\099999999999K\0100000000000K\0-100000000000K\0" +
+        "9223372036854775808K\01.5K\01.0000001K\01.0000002K\0-100000000000M\01Y\01R\01Q\0-1Q\0123456789012Q\0" +
+        "K\0x\0\01e3\01E\01m";
+    assert_eq(_t_head_wrong(units, 30, "h"), 0, "-h, the unit before any number of digits");
+    assert_eq(_t_head_wrong(units, 30, "hf"), 0, "-h under -f, where 1e3 is an exa");
+    assert_eq(_t_head_wrong("JAN\0feb\0 mar\0DECEMBER\0de\0\0x\0nov\0NOVA\0 Aug\0oct", 11, "M"), 0, "-M");
+    var mixed = "a\0A\0_\0Z\0z\0ab\0aB\0-a-b\0a b\0a\tb\0--\0\0abcdefgh\0ABCDEFGHI\0-a-b-c-d-e-f-g-h-j\0\x01a\0" +
+        "\xffz\0\x80";
+    assert_eq(_t_head_wrong(mixed, 18, "f"), 0, "-f");
+    assert_eq(_t_head_wrong(mixed, 18, "d"), 0, "-d");
+    assert_eq(_t_head_wrong(mixed, 18, "i"), 0, "-i");
+    assert_eq(_t_head_wrong(mixed, 18, "df"), 0, "-d -f");
 
     # --- 1.9.2: the byte-suffix parser and sort -S ---
     test_group("kriya_xstrtou — gnulib's xstrtoumax and its units (1.9.2)");
@@ -2049,6 +3131,10 @@ fn main() {
     assert_eq(_so_parse_size("1Kb"), 0 - 3, "b only after digits");
     assert_eq(_so_parse_size("x"), 0 - 1, "junk");
     assert_eq(_so_parse_size("0%"), 0, "0%");
+    assert_eq(_so_parse_size("100%"), k_physmem(), "all of memory");
+    assert_eq(_so_default_size(536870912), 67108864, "without -S, an eighth of memory");
+    assert_eq(_so_default_size(4294967296), 536870912, "512 MiB of four gibibytes");
+    assert_eq(_so_default_size(1099511627776), 536870912, "and at most");
 
     # --- 1.9.3: GNU's parse_datetime, in UTC ---
     test_group("kdt_civil / kdt_days_from_civil — any epoch, before 1970 too (1.9.3)");
@@ -2095,12 +3181,16 @@ fn main() {
     assert_eq(_t_dt("Jan"), 0 - 1, "a month alone");
     assert_eq(_t_dt("@1e3"), 0 - 1, "no exponent after @");
     assert_eq(_t_dt("TZ=\"UTC\" 2024-01-15"), 0 - 2, "a TZ= kriya does not read");
+    # Where GNU's `ckd_add` and `ckd_sub` refuse, and where they do not (1.9.5).
+    assert_eq(_t_dt("@-9223372036854775808.5"), 0 - 1, "half a second before the least i64");
+    assert_eq(_t_dt("@-9223372036854775807.5"), (0 - 9223372036854775807) - 1, "...and half a second after it");
+    assert_eq(_t_dt("2024-01-15 10:00 +153722867280912930:8"), 0 - 1, "a zone offset one minute too far");
+    assert_eq(_t_dt("2024-01-15 10:00 +153722867280912930:9223372036854775807"), 0 - 1, "...and one that wraps");
+    assert_eq(_t_dt("2024-01-15 -2147483650 days"), 1705276800 - 2147483650 * 86400, "days past an int whose sum fits");
+    assert_eq(_t_dt("1960-01-01 +2147483649 days"), 0 - 1, "...and one that does not");
+    assert_eq(_t_dt("10:4294967326 2024-01-15"), 0 - 1, "a minute past an int is not taken modulo 2^32");
 
     return assert_summary();
-
-
-
-
 
 }
 

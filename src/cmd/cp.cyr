@@ -7,12 +7,13 @@
 #   cp -R [opts] SRC... DIRECTORY    — recursive multi-source-into-dir
 #
 # Flags:
-#   -f / --force        overwrite an existing destination without prompt —
-#                       and, as GNU's `--force`, remove one that cannot be
-#                       opened for writing and create it afresh (ADR 0021).
+#   -f / --force        overwrite an existing destination (refused
+#                       without it) and, as GNU's `--force`, replace one
+#                       that cannot be opened for writing (ADR 0021).
 #   -i / --interactive  prompt before overwrite, even under -f. Per ADR
 #                       0002, on non-tty stdin this is a usage error
 #                       (exit 2), not a hang.
+#   -b / --backup=HOW   move an existing destination aside (`backup.cyr`).
 #   -n / --no-clobber   skip an existing destination, silently. -i and -n
 #                       are last-wins; -f cancels neither (ADR 0024).
 #   -p / --preserve     mode, ownership and timestamps; --preserve=LIST
@@ -46,12 +47,9 @@
 # explicit parent dirfd at every descent (ADR 0003 hard rule). A
 # directory entry replaced by a symlink between the lstat that
 # classified it and the open that descends fails with ELOOP — no
-# silent follow. Destination opens during recursion use O_NOFOLLOW;
-# under -f an existing symlink at the destination is unlinked first
-# and the open retried.
-#
-# Root protection (ADR 0004): cp is non-destructive of unnamed data;
-# the protected_paths check is rm-only.
+# silent follow. A symlink at the destination is written through only
+# when it is the operand's own destination; one the walk meets is refused,
+# or replaced under -f and -b.
 #
 # Hard-link preservation (`--preserve=links`, v1.6.0):
 #   Two source names that share an inode become two names for ONE
@@ -76,11 +74,6 @@ var _cp_S_idx = 0;
 var _cp_f_idx = 0;
 var _cp_i_idx = 0;
 var _cp_n_idx = 0;
-# 1 under an effective `-n`: an existing destination is skipped, silently, before
-# any prompt or `-f` is consulted (ADR 0024). `mv`'s copy never sets it.
-var _cp_noclobber = 0;
-# The resolved `-i`, for the symlink arm, which takes no `interactive` argument.
-var _cp_interactive = 0;
 var _cp_p_idx = 0;
 var _cp_v_idx = 0;
 var _cp_R_idx = 0;
@@ -92,16 +85,7 @@ var _cp_a_idx  = 0;
 var _cp_d_idx  = 0;
 var _cp_np_idx = 0;
 
-# ⛔ A DECLINED `-i` PROMPT IS EXIT 1, NOT 0. GNU returns 1 when you answer `n`
-# — verified across three pty runs — and a script testing `cp -i ... && next`
-# must not proceed on a copy the user refused. kriya returned 0.
-var _cp_declined = 0;
-
-var _cp_buf   = 0;
-var _CP_BUFSZ = 65536;
-
-# `--preserve=` attributes, as bits in the `preserve` argument threaded through
-# every copy function.
+# `--preserve=` attributes, as the bits of `_cp_pres`.
 #
 # ⛔ `-p` USED TO BE ONE BIT MEANING "mode AND timestamps", so `--preserve=mode`
 # silently preserved timestamps too and `--preserve=timestamps` silently
@@ -113,9 +97,9 @@ var _CP_BUFSZ = 65536;
 # `cp -p` and loses it through `cp --preserve=mode,timestamps`. The man page has
 # said `-p` is `--preserve=mode,ownership,timestamps` the whole time.
 #
-# ⚠ `mv` passes this positionally (`src/cmd/mv.cyr`) and passes `CP_PRES_MV` —
+# ⚠ `mv` sets `CP_PRES_MV` —
 # a cross-filesystem move should look like a rename, so it carries everything,
-# xattrs included. Measured: GNU's `mv` across a filesystem boundary preserves
+# xattrs included, and fails for none of it. Measured: GNU's `mv` across a filesystem boundary preserves
 # group AND extended attributes; kriya's dropped both (M8 audit rows 35351/35354).
 enum CpPreserve {
     CP_PRES_MODE  = 1;
@@ -134,9 +118,9 @@ enum CpPreserve {
     # ⚠ `-a` REPORTS NOTHING ABOUT XATTRS (1.6.13) — GNU's "reduced failure
     # diagnostics" — unless `--preserve=xattr` names them, which XREQ says.
     CP_PRES_QUIET = 64;
-    # "Preservation was ASKED FOR" — `--preserve=LIST` or `-a`, not bare `-p`.
-    # GNU's `require_preserve`: a mode or timestamp that cannot be carried is
-    # reported either way and FAILS the copy only under this bit.
+    # "Preservation was ASKED FOR", by `-p`, `-a` or `--preserve=LIST`: GNU's `require_preserve`.
+    # A mode, an owner or a time that cannot be carried is reported either way and FAILS the copy
+    # only under this bit. ⛔ `-p` did not set it, and POSIX's `-p` exits non-zero there (1.9.5).
     CP_PRES_REQ   = 128;
     # ⛔ `--no-preserve=mode` IS NOT JUST "DON'T COPY THE MODE". Measured: a
     # 0741 file comes out 0644 and a 0750 directory 0755 — GNU creates them at
@@ -149,12 +133,46 @@ enum CpPreserve {
     CP_PRES_ALL   = 31;
 }
 
-# (st_dev, st_ino) -> the first destination path written for that inode.
-# 0 when `--preserve=links` is off, which is also the "do not track" signal
-# every call site reads. One map per `cmd_cp` invocation, so hard links are
-# preserved ACROSS command-line operands the way GNU does — `cp
-# --preserve=links a b dir/` makes `dir/b` a link to `dir/a`.
+# ── This invocation, resolved once by `cmd_cp` — or by `cmd_mv`, whose moves across file systems are
+# copies made by this file (1.9.5: they were eight arguments to every function here) ──
+
+# ⭐ THE UTILITY NAME EVERY DIAGNOSTIC HERE CARRIES — "cp", or "mv" under `mv` (1.6.16). Until then
+# every one of them said `kriya cp:` under `mv`, and the caller was told about a command it never ran.
+var _cp_util = "cp";
+var _cp_moving = 0;         # 1 under `mv`: a source is removed once its copy is complete
+var _cp_pres = 0;           # CpPreserve bits
+var _cp_policy = 0;         # CpPolicy
+var _cp_recursive = 0;
+var _cp_force = 0;          # -f
+var _cp_interactive = 0;    # an effective -i: ask before replacing, -f or not (ADR 0024)
+# 1 under an effective `-n`: an existing destination is skipped, silently, before any prompt or `-f`
+# is consulted (ADR 0024).
+var _cp_noclobber = 0;
+var _cp_loud = 0;           # -v
+
+# ⛔ A DECLINED `-i` PROMPT IS EXIT 1, NOT 0. GNU returns 1 when you answer `n`
+# — verified across three pty runs — and a script testing `cp -i ... && next`
+# must not proceed on a copy the user refused. kriya returned 0.
+var _cp_declined = 0;
+
+var _cp_buf   = 0;
+var _CP_BUFSZ = 65536;
+
+# (st_dev, st_ino) of a source -> the first destination written for it: a record of that file's own
+# device and inode, of how the source was then (`_cp_first_copy`), and its path. 0 when links are not
+# preserved, which is also the "do not track" signal every call site reads. One map per invocation, so
+# hard links are preserved ACROSS command-line operands the way GNU does — `cp --preserve=links a b dir/`
+# makes `dir/b` a link to `dir/a`.
 var _cp_links = 0;
+enum CpLink {
+    CP_LK_DEV = 0;
+    CP_LK_INO = 8;
+    CP_LK_LEFT = 16;        # names of the source not met yet, at most
+    CP_LK_SIZE = 24;        # the source's size and modification time when it was copied
+    CP_LK_MTIME = 32;
+    CP_LK_MNSEC = 40;
+    CP_LK_PATH = 48;
+}
 
 # Set when the map could not record an inode. ⚠ Everywhere else in this file an
 # allocation failure crashes, which is LOUD; here it would be QUIET — the copy
@@ -163,47 +181,53 @@ var _cp_links = 0;
 # the one shape worth spending four lines on.
 var _cp_link_track_failed = 0;
 
-# (st_dev, st_ino) of every non-directory destination THIS invocation created.
+# ── What this invocation has written ──
+#
+# Every file, when there are several sources. ⚠ One source does not have two files for one name, and
+# there only `_cp_shared` is kept.
 #
 # ⛔ WITHOUT IT, A SECOND OPERAND SILENTLY CLOBBERS THE FIRST'S DESTINATION.
 # `cp -f a/f b/f dst/` resolves both to `dst/f`: kriya copied `a/f`, then
 # overwrote it with `b/f` and exited 0, where GNU refuses the second with
-# `will not overwrite just-created`. That was a divergence for as long as cp has
-# existed here, and `--preserve=links` turned one spelling of it into DATA LOSS —
-# with both operands on one inode the link path unlinked `dst/f` and then tried
-# to link it to itself, leaving nothing at all.
+# `will not overwrite just-created`. `--preserve=links` turned one spelling of it into DATA LOSS —
+# with both operands on one inode the link path unlinked `dst/f` and then tried to link it to itself —
+# and `mv a/f b/f dst/` was the worst of them: the first file was gone from everywhere (1.9.5).
 #
 # ⚠ Directories are deliberately NOT recorded: `cp -R a b dst/` is supposed to
 # MERGE two trees that share a subdirectory name, and GNU merges them.
-var _cp_created = 0;
+var _cp_made = 0;           # (dev, ino) of each file written
+# ⛔ THE INODE DOES NOT SAY WHICH NAME (1.9.5). A file overwritten in place keeps the other names it
+# had, and `cp -f a b d` with `d/a` and `d/b` one file refused `b`, a name it had not written, with a's
+# bytes in it. So such a file is here instead, as itself and once per name written (`_cp_name_key`).
+# ⛔ For one source as well: `cp -Rf s/. d` wrote both `s/a` and `s/b` into that one file, and exited 0.
+var _cp_shared = 0;
+var _cp_srcs = 0;           # each source operand, by its name's key
 
 # The directories the recursive walk is currently INSIDE, for `-L`.
 #
 # ⛔ WITHOUT IT `cp -RL` OVER A SYMLINK TO AN ANCESTOR NEVER TERMINATES. Three
 # commands to reproduce — a directory, a file in it, `ln -s .. dir/up` — and cp
 # descends `dir/up/dir/up/dir/...` writing a real directory at every level until
-# the stack dies, leaving the half-built tree on disk. It is the same failure the
-# in-tree `cp -r dir dir/backup` guard above already refuses (12,188 directories
-# before a core dump), reached through a symlink instead of a prefix, and the
-# textual `path_is_under` check cannot see it. GNU reports
+# the stack dies, leaving the half-built tree on disk. GNU reports
 # `cannot copy cyclic symbolic link` and copies the rest.
 var _cp_path = 0;
 
-# (st_dev, st_ino) of the destination directory the current operand is building.
+# The destination directory the current operand is building: its path, 0 for none yet, and its stat.
 #
-# ⛔ THE OTHER HALF OF THE `-L` RUNAWAY, AND GNU DOES NOT CLOSE IT EITHER. A
-# symlink that escapes the source tree into a directory which CONTAINS the
+# ⛔ NO WALK DESCENDS INTO IT, AND GNU DOES NOT CLOSE EVERY WAY THERE. A symlink
+# that escapes the source tree into a directory which CONTAINS the
 # destination — `ln -s .. t/up`, then `cp -RL t dst` — walks back down into
 # `dst` and copies it into itself, forever. Measured: GNU produced a 1,536-entry
 # `dst/up/dst/up/dst/…` tree and stopped only when the path exceeded
 # NAME_MAX/PATH_MAX, exiting 0; kriya wrote 11,635 entries and DUMPED CORE.
+# ⛔ And not only under `-L` (1.9.5): a destination operand reached through a symlink into the source
+# did the same to a plain `cp -R`, so the question is asked for every directory.
 #
-# ⚠ Refusing to descend into the destination is a deliberate deviation from the
-# oracle, in the direction the in-tree `cp -r dir dir/backup` guard above already
-# takes — see ADR 0012. The textual `path_is_under` check cannot see this one,
-# because the destination is not under the source by NAME, only by traversal.
-var _cp_dst_root_dev = 0;
-var _cp_dst_root_ino = 0;
+# ⚠ Refusing is a deliberate deviation from the oracle — see ADR 0012.
+var _cp_dst_root = 0;
+var _cp_dst_root_st[18];    # 144 bytes: a global array counts words
+# 1 when this invocation made that directory, and so may take it away again (`mv`).
+var _cp_root_made = 0;
 
 # Symlink policy enum encoded as small integers.
 #   POLICY_P = 0: preserve everywhere (default with -R).
@@ -236,13 +260,9 @@ fn _cp_init_spec(): i64 {
     _cp_d_idx     = flags_add_bool(s, 100, "",            0, "same as --no-dereference --preserve=links");
     _cp_np_idx    = flags_add_str(s, 0, "no-preserve", 0,
       "don't preserve the listed attributes (mode,ownership,timestamps,links,xattr,context,all)");
-    # ⭐ THE BACKUP TRIO, shared with the other two utilities via
-    # `src/lib/backup.cyr`. ⛔ `-b` IS SHORT-ONLY AND `--backup` REQUIRES ITS
-    # VALUE, because GNU's `--backup[=CONTROL]` is an optional-value flag and
-    # ADR 0002 rule 3 forbids those — the same split `tee` got for `-p` and
-    # `--output-error=MODE` at 1.6.4.
+    # The three backup options, read by `backup_options` (src/lib/backup.cyr).
     _cp_b_idx  = flags_add_bool(s, 98, 0, 0, "back up each existing destination");
-    _cp_bk_idx = flags_add_str(s, 0, "backup", 0, "none|off|numbered|t|existing|nil|simple|never");
+    _cp_bk_idx = flags_add_bool(s, 0, "backup", 0, "as -b; =none|off|numbered|t|existing|nil|simple|never: how");
     _cp_S_idx  = flags_add_str(s, 83, "suffix", 0, "simple-backup suffix (implies -b)");
     _cp_spec = s;
     cp_help_declare();
@@ -257,7 +277,7 @@ fn cp_help_declare(): i64 {
       "cp [OPTIONS] SOURCE... DEST");
     help_positional(2, HELP_POS_UNBOUNDED, "SOURCE,DEST");
     help_destructive(1);
-    help_operands("With one SOURCE, DEST is the new name or an existing directory. With several, DEST must be a directory. Directories need -R/-r. Existing destinations are refused without -f — or without -b, which moves the old one aside instead of losing it (ADR 0003, ADR 0004). -b honours $VERSION_CONTROL and $SIMPLE_BACKUP_SUFFIX (ADR 0017); the command line wins.");  #skip-lint
+    help_operands("With one SOURCE, DEST is the new name or an existing directory. With several, DEST must be a directory. Directories need -R/-r. Existing destinations are refused without -f — or without -b, which moves the old one aside instead of losing it (ADR 0024). -b honours $VERSION_CONTROL and $SIMPLE_BACKUP_SUFFIX (ADR 0017); the command line wins.");  #skip-lint
     help_exit(1, "a copy failed, or a destination existed without -f");
     help_example("cp notes.txt backup.txt");
     help_example("cp -r src/ dest/");
@@ -271,135 +291,108 @@ fn _cp_buf_get(): i64 {
     return _cp_buf;
 }
 
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
+# ── Saying what happened ──
+
 fn _cp_report(operand, errno): i64 { return errmsg_report(_cp_util, operand, errno); }
 
-# ⭐ THE UTILITY NAME EVERY cp DIAGNOSTIC CARRIES — "cp", or "mv" when `mv` is
-# moving across filesystems through this file's copy (1.6.16). Until then every
-# one of them said `kriya cp:` under `mv`, where GNU says `mv:`, so the caller
-# was told about a command it never ran. One name, set once by the utility that
-# is running; never a second reporter.
-var _cp_util = "cp";
-var _cp_swk = 0;            # the source walk (src/lib/walk.cyr), made in `_cp_dir_top`
-var _cp_dwk = 0;            # ...and the destination's
-
-# `kriya <util>: ` on stderr, for the diagnostics written piecewise.
-fn _cp_prefix(): i64 {
-    k_write( 2, "kriya ", 6);
-    k_write( 2, _cp_util, strlen(_cp_util));
-    k_write( 2, ": ", 2);
-    return 0;
-}
-
-# `errno NNN` for a value outside `errmsg.cyr`'s 1..40 table — the fallback that
-# module's own header promises and that this file's diagnostics did not use.
-fn _cp_write_errno(e): i64 {
-    k_write( 2, "errno ", 6);
-    var buf[8];
-    var i: i64 = 7;
-    store8(&buf + i, 0);
-    i = i - 1;
-    var v = e;
-    if (v == 0) { store8(&buf + i, 48); i = i - 1; }
-    while (v > 0) {
-        store8(&buf + i, 48 + (v - (v / 10) * 10));
-        v = v / 10;
-        i = i - 1;
-    }
-    k_write( 2, &buf + i + 1, 6 - i);
-    return 0;
-}
-
-fn _cp_isatty(fd): i64 {
-    # Portable tty probe: k_isatty does the ioctl(TCGETS) on Linux and
-    # returns 0 on agnos (no ioctl/termios) — so -i prompting is never
-    # interactive on agnos and falls through to the non-tty path.
-    if (k_isatty(fd) == 1) { return 1; }
-    return 0;
-}
-
-fn _cp_prompt(dst): i64 {
-    _cp_prefix(); k_write( 2, "overwrite '", 11);
-    k_write( 2, dst, strlen(dst));
-    k_write( 2, "'? ", 3);
-    var c[8];
-    var n = k_read( 0, &c, 8);
-    if (n < 1) { return 0; }
-    var ch = load8(&c);
-    if (ch == 121) { return 1; }
-    if (ch == 89)  { return 1; }
-    return 0;
-}
-
-fn _cp_is_dir_path(path): i64 {
-    var buf[144];
-    var r = k_stat(path, &buf);
-    if (r != 0) { return 0; }
-    if (fs_is_dir(&buf) == 1) { return 1; }
-    return 0;
-}
-
-fn _cp_verbose(src_display, dst_display): i64 {
-    k_write( 1, "'", 1);
-    k_write( 1, src_display, strlen(src_display));
-    k_write( 1, "' -> '", 6);
-    k_write( 1, dst_display, strlen(dst_display));
-    k_write( 1, "'\n", 2);
-    return 0;
-}
-
-# `-v`'s note that `-f` removed a destination before re-creating it. ⚠ GNU prints
-# it AFTER the `'src' -> 'dst'` line, measured, so every caller does too.
-fn _cp_verbose_removed(dst_display): i64 {
-    k_write( 1, "removed '", 9);
-    k_write( 1, dst_display, strlen(dst_display));
-    k_write( 1, "'\n", 2);
-    return 0;
-}
-
-# GNU's wording for a destination `-f` could not remove — the directory's
-# permissions, not the file's, decide that.
-fn _cp_report_cannot_remove(dst_display, errno): i64 {
-    _cp_prefix(); k_write( 2, "cannot remove '", 15);
-    k_write( 2, dst_display, strlen(dst_display));
-    k_write( 2, "': ", 3);
-    if (errmsg_is_known(errno) == 1) {
-        var m = errmsg_for(errno);
-        k_write( 2, m, strlen(m));
-    } else {
-        _cp_write_errno(errno);
+# One line with one or two names in it: `kriya cp: A'N1'B'N2'C`, then `: REASON` for a positive
+# `errno`. `n2` is 0 when there is one name. ⭐ The names are ALWAYS quoted, as GNU's are in these
+# messages: a newline or an escape sequence in one cannot split the line or reach the terminal.
+fn _cp_say(a, n1, b, n2, c, errno): i64 {
+    _report_prefix(_cp_util);
+    k_write( 2, a, strlen(a));
+    quote_put(2, n1);
+    k_write( 2, b, strlen(b));
+    if (n2 != 0) { quote_put(2, n2); }
+    k_write( 2, c, strlen(c));
+    if (errno > 0) {
+        k_write( 2, ": ", 2);
+        report_errno(errno);
     }
     k_write( 2, "\n", 1);
     return 0;
 }
 
-# ⛔ `-f` REMOVES A DESTINATION IT CANNOT OPEN, AND CREATES IT AFRESH (1.6.13,
-# ADR 0021) — GNU's `--force`. A read-only file in a writable directory, or a
-# running executable (ETXTBSY), cannot be opened for writing but can be
-# unlinked, and GNU replaces it and exits 0 where kriya exited 1. 1 when the
-# open failure `errno` qualifies: never ENOENT (nothing to remove) and never
-# EISDIR (a directory is not replaced by a file, `-f` or not).
-fn _cp_force_retries(force, dst_existed, errno): i64 {
-    if (force == 0) { return 0; }
-    if (dst_existed == 0) { return 0; }
-    if (errno == 2) { return 0; }
-    if (errno == 21) { return 0; }
+fn _cp_verbose(src_display, dst_display): i64 {
+    if (_cp_loud == 0) { return 0; }
+    if (_cp_moving == 1) { k_write( 1, "copied ", 7); }
+    quote_put(1, src_display);
+    k_write( 1, " -> ", 4);
+    quote_put(1, dst_display);
+    backup_note(dst_display);
+    k_write( 1, "\n", 1);
+    return 0;
+}
+
+fn _cp_verbose_removed(display): i64 {
+    if (_cp_loud == 0) { return 0; }
+    k_write( 1, "removed ", 8);
+    quote_put(1, display);
+    k_write( 1, "\n", 1);
+    return 0;
+}
+
+# ── The names written, and the links ──
+
+# The set key of the name `name` in `dirfd` for the file `ino`.
+fn _cp_name_key(dirfd, name, ino): i64 {
+    var p[144];
+    var dir: i64 = 0;
+    if (fs_fstatat(dirfd, fs_parent_path(name), &p, 0) == 0) { dir = fs_ino(&p); }
+    var h = (ino * 1099511628211) ^ dir;
+    var b = path_basename_ptr(name);
+    var n = path_basename_len(name);
+    var i: i64 = 0;
+    while (i < n) {
+        h = (h * 1099511628211) ^ load8(b + i);
+        i = i + 1;
+    }
+    return h;
+}
+
+# Who wrote the file `st` that is at `name` in `dirfd`: 0, not this invocation; 1, this invocation, by
+# this name; 2, this invocation, by another name the file had already.
+fn _cp_ours(dirfd, name, st): i64 {
+    if (fs_inoset_find(_cp_shared, fs_dev(st), fs_ino(st)) != 0) {
+        if (fs_inoset_find(_cp_shared, fs_dev(st), _cp_name_key(dirfd, name, fs_ino(st))) != 0) { return 1; }
+        return 2;
+    }
+    if (_cp_made == 0) { return 0; }
+    return fs_inobits_has(_cp_made, fs_dev(st), fs_ino(st));
+}
+
+# 1, and said, when putting `sdisp` at `name` in `dirfd` (`st`) would lose what this invocation put
+# there. ⚠ Not under numbered backups: they keep it.
+fn _cp_just_made(dirfd, name, st, sdisp, ddisp): i64 {
+    if (backup_control() == BACKUP_NUMBERED) { return 0; }
+    if (_cp_ours(dirfd, name, st) != 1) { return 0; }
+    _cp_say("will not overwrite just-created ", ddisp, " with ", sdisp, "", 0);
     return 1;
+}
+
+# Remember that `name` in `dirfd` is the file `st` now, `old` 1 when that file was there before: written
+# into, or moved.
+# ⚠ A hard link `cp` makes needs no record of its own: it shares the inode of the first copy.
+fn _cp_note_made(dirfd, name, st, old): i64 {
+    if (old == 1 && fs_nlink(st) > 1) {
+        if (_cp_shared == 0) { _cp_shared = fs_inoset_new(); }
+        fs_inoset_add(_cp_shared, fs_dev(st), fs_ino(st), 0);
+        fs_inoset_add(_cp_shared, fs_dev(st), _cp_name_key(dirfd, name, fs_ino(st)), 0);
+    } elif (_cp_made != 0) {
+        fs_inobits_add(_cp_made, fs_dev(st), fs_ino(st));
+    }
+    return 0;
 }
 
 # Should this entry's inode take part in link preservation?
 #
-# ⭐ DELIBERATELY THE SAME SHAPE AS `_cp_should_follow` ABOVE, because it is the
+# ⭐ DELIBERATELY THE SAME SHAPE AS `_cp_should_follow`, because it is the
 # same question one step on: a link count of 1 proves "cannot be reached twice"
 # only while we are not dereferencing. Measured — `cp -RL --preserve=links` over
 # a directory holding one file and two symlinks to it produces ONE inode with
 # three names, and every one of those three entries stats to `st_nlink == 1`.
-# GNU gates on `1 < st_nlink || command-line-arg-with--H || -L`; passing this the
-# `follow` its caller already computed from `_cp_should_follow` says the same
-# thing in one argument, because `follow` is 1 in exactly those two cases.
+# GNU gates on `1 < st_nlink || command-line-arg-with--H || -L`; `follow` is 1 in exactly
+# those two cases.
 fn _cp_links_track(follow, st): i64 {
     if (_cp_links == 0) { return 0; }
     if (follow == 1) { return 1; }
@@ -407,129 +400,322 @@ fn _cp_links_track(follow, st): i64 {
     return 0;
 }
 
-# Create `dst` as a second name for the master destination already written for
-# this inode. Returns 0, or a negative errno after reporting.
-#
-# ⛔ BOTH DIRFDS ARE AT_FDCWD, not the walk's destination dirfd. Not a style
-# choice: `fs_linkat` on agnos routes to the path-based `k_link`, which has no
-# relative resolution and answers -ENOSYS the moment either side is a real fd.
-# The dirfd form would work here and fail mid-walk on the target kriya is for.
-#
-# ⚠ That re-resolves the master path from the cwd, so every intermediate
-# component is walked again — the hazard `fs.cyr`'s header names. It is narrower
-# here than for a descent: the path names a file THIS cp created moments ago,
-# and `flags = 0` (not AT_SYMLINK_FOLLOW) leaves the FINAL component
-# undereferenced, so a symlink swapped in at the master name would be linked as
-# the symlink rather than followed out of the tree.
-#
-# ⚠ A FAILED LINK IS A FAILED COPY, not a quiet fallback to an independent copy.
-# Degrading would be the accepts-and-lies shape v1.2.1 went through cp to
-# remove — `--preserve=links` exiting 0 having preserved nothing. GNU errors here
-# too (its `cannot create hard link` diagnostic is this one).
-fn _cp_link_master(master, dst_path, remove_first): i64 {
-    # ⚠ `link` refuses an existing destination, so an accepted overwrite has to
-    # unlink first. The regular-file callers pass "the destination existed AND
-    # the overwrite rules already passed" rather than `force` alone, so an `-i`
-    # prompt the user answered yes to is honoured; the symlink callers pass
-    # `force`, which is what the `symlinkat` right below them already does.
-    if (remove_first == 1) { fs_unlinkat(fs_at_fdcwd(), dst_path, 0); }
-    var r = fs_linkat(fs_at_fdcwd(), master, fs_at_fdcwd(), dst_path, 0);
-    if (r != 0) {
-        _cp_prefix(); k_write( 2, "cannot create hard link '", 25);
-        k_write( 2, dst_path, strlen(dst_path));
-        k_write( 2, "' to '", 6);
-        k_write( 2, master, strlen(master));
-        k_write( 2, "': ", 3);
-        if (errmsg_is_known(0 - r) == 1) {
-            var m = errmsg_for(0 - r);
-            k_write( 2, m, strlen(m));
-        }
-        k_write( 2, "\n", 1);
-    }
-    return r;
-}
-
-# Remember `dst_path` as the master destination for this inode. Called only
+# Remember `dst_path`, the file `made`, as the first destination for the source `st`. Called only
 # after the copy SUCCEEDED — a destination that failed or was refused at an `-i`
 # prompt must not become the thing later names get linked to.
-fn _cp_links_record(st, dst_path): i64 {
-    if (_cp_links == 0) { return 0; }
+fn _cp_links_record(st, made, dst_path): i64 {
     # ⛔ A COPY, since 1.8.9: the set keeps the pointer, and a recursive copy's destination path is
     # the walk's one buffer, rewritten for the very next entry.
-    var dl = strlen(dst_path);
-    var keep = alloc(dl + 1);
-    memcpy(keep, dst_path, dl + 1);
-    dst_path = keep;
-    if (fs_inoset_add(_cp_links, fs_dev(st), fs_ino(st), dst_path) < 0) {
-        _cp_prefix(); k_write( 2, "--preserve=links: cannot track '", 32);
-        k_write( 2, dst_path, strlen(dst_path));
-        k_write( 2, "': out of memory\n", 17);
+    var n = strlen(dst_path);
+    var keep = alloc(CP_LK_PATH + n + 1);
+    store64(keep + CP_LK_DEV, fs_dev(made));
+    store64(keep + CP_LK_INO, fs_ino(made));
+    store64(keep + CP_LK_LEFT, fs_nlink(st) - 1);
+    store64(keep + CP_LK_SIZE, load64(st + FS_STAT_SIZE));
+    store64(keep + CP_LK_MTIME, load64(st + FS_STAT_MTIME));
+    store64(keep + CP_LK_MNSEC, load64(st + FS_STAT_MTIME_NSEC));
+    memcpy(keep + CP_LK_PATH, dst_path, n + 1);
+    var slot = fs_inoset_find(_cp_links, fs_dev(st), fs_ino(st));
+    if (slot != 0) {                                       # its file is gone, or changed (`_cp_first_copy`)
+        store64(slot + FS_INOSET_S_DATA, keep);
+        return 0;
+    }
+    if (fs_inoset_add(_cp_links, fs_dev(st), fs_ino(st), keep) < 0) {
+        _cp_say("--preserve=links: cannot track ", dst_path, "", 0, "", 12);
         _cp_link_track_failed = 1;
-        return 0 - 1;
     }
     return 0;
 }
 
-# Read/write loop. Both fds are already open. Returns 0 on success,
-# negative errno on failure (and emits the error report).
-fn _cp_copy_loop(src_fd, dst_fd, src_display, dst_display): i64 {
-    var buf = _cp_buf_get();
-    var bufsz = _CP_BUFSZ;
-    var loop: i64 = 1;
-    var failed: i64 = 0;
-    var first_errno: i64 = 0;
-    while (loop == 1) {
-        var n = k_read( src_fd, buf, bufsz);
-        if (n < 0) {
-            if ((0 - n) == 4) {
-                # EINTR — retry.
-            } else {
-                _cp_report(src_display, 0 - n);
-                first_errno = 0 - n;
-                failed = 1;
-                loop = 0;
-            }
-        } else {
-            if (n == 0) {
-                loop = 0;
-            } else {
-                var written: i64 = 0;
-                var write_done: i64 = 0;
-                while (write_done == 0) {
-                    var w = k_write( dst_fd, buf + written, n - written);
-                    if (w < 0) {
-                        if ((0 - w) != 4) {
-                            _cp_report(dst_display, 0 - w);
-                            first_errno = 0 - w;
-                            failed = 1;
-                            write_done = 1;
-                            loop = 0;
-                        }
-                    } else {
-                        written = written + w;
-                        if (written >= n) { write_done = 1; }
-                    }
-                }
+# The record of the first copy of `st`, for this name of it to be linked to, or 0. `slot` is its slot.
+#
+# ⛔ AN INODE NUMBER IS A FILE'S ONLY WHILE THE FILE HAS A NAME (1.9.5), and `mv` removes what it copied: a
+# file made there since gets the number, was taken for one more name of the file that had it, and was
+# removed unread. `_cp_name_met` forgets a file once all its names have been met. This is for the ones
+# that another command removed, and for a file written to since its first copy, which does not hold it.
+# ⚠ `cp` keeps its source, and links the names of a file somebody is writing to, as GNU does. Not on
+# agnos, where two volumes use one number (`_cp_same`).
+fn _cp_first_copy(slot, st): i64 {
+    var m = fs_inoset_data(slot);
+    if (m == 0) { return 0; }
+    if (_cp_moving == 0 && K_HAVE_ATFAMILY == 1) { return m; }
+    if (load64(m + CP_LK_SIZE) != load64(st + FS_STAT_SIZE)) { return 0; }
+    if (load64(m + CP_LK_MTIME) != load64(st + FS_STAT_MTIME)) { return 0; }
+    if (load64(m + CP_LK_MNSEC) != load64(st + FS_STAT_MTIME_NSEC)) { return 0; }
+    return m;
+}
+
+# One more name of the file `st` was linked to its first copy, and `mv` is to remove that name.
+# ⚠ Counted from the link count of the FIRST name: the names in a directory are removed all together,
+# after the last of them was copied, and until then the count says that all are there.
+fn _cp_name_met(slot, st): i64 {
+    var m = fs_inoset_data(slot);
+    var left = load64(m + CP_LK_LEFT) - 1;
+    if (left >= fs_nlink(st)) { left = fs_nlink(st) - 1; }
+    store64(m + CP_LK_LEFT, left);
+    if (left <= 0) { store64(slot + FS_INOSET_S_DATA, 0); }
+    return 0;
+}
+
+# ── One file, or two with one number ──
+
+#ifdef CYRIUS_TARGET_AGNOS
+var _cp_real_b[4];          # two growing buffers (`_fs_put`), one for each side of a question
+var _cp_mounts = 0;
+
+# Where `path` really is, in buffer `which`; `st` is its lstat when it is a symlink, its stat otherwise.
+# Negative when that cannot be told: `..` after a symlink is not what `fs_realpath` takes it for there.
+# ⚠ A volume that is the root is mounted a second time, at `/mnt/zfs`, say: that prefix comes off.
+fn _cp_real(path, st, which): i64 {
+    var link = fs_is_lnk(st);
+    var from = path;
+    if (link == 1) { from = fs_parent_path(path); }
+    var p = fs_realpath(from, FS_REALPATH_ALLOW_MISSING);
+    if (p < 0) { return p; }
+    var b = &_cp_real_b + which * 16;
+    var n = strlen(p);
+    p = _fs_put(b, 0, p, n);
+    if (link == 1) {
+        if (n > 1) {
+            _fs_put(b, n, "/", 1);
+            n = n + 1;
+        }
+        p = _fs_put(b, n, path_basename_ptr(path), path_basename_len(path));
+    }
+    var now[144];
+    if (k_lstat(p, &now) != 0) { return 0 - 1; }
+    if (fs_same_file(&now, st) == 0) { return 0 - 1; }
+
+    if (_cp_mounts == 0) { _cp_mounts = alloc(16 * 80); }
+    var mounts = sys_mountlist(_cp_mounts, 16);            # records: volume, the prefix's length, the prefix
+    var root: i64 = 0 - 1;
+    var i: i64 = 0;
+    while (i < mounts) {
+        if (load64(_cp_mounts + i * 80 + 8) == 1) { root = load64(_cp_mounts + i * 80); }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < mounts) {
+        var m = _cp_mounts + i * 80;
+        var len = load64(m + 8);
+        if (load64(m) == root && len > 1 && strlen(p) >= len) {
+            if (memeq(p, m + 16, len) == 1) {
+                if (load8(p + len) == 47) { return p + len; }
+                if (load8(p + len) == 0) { return "/"; }
             }
         }
+        i = i + 1;
     }
-    if (failed == 1) { return 0 - first_errno; }
+    return p;
+}
+#endif
+
+# 1 when `a` (`ast`) and `b` (`bst`) are one file.
+# ⚠ agnos's stat has no device number, and its volumes, and the datasets of one ZFS pool, use the same
+# inode numbers: a file or a directory with the number of what it was copied over was refused as the
+# same one (1.9.5). What has one name has one path, so there the paths decide. ⛔ Where they cannot, it is
+# the same file: that is refused and said, where the other mistake empties it.
+fn _cp_same(a, ast, b, bst): i64 {
+    if (fs_same_file(ast, bst) == 0) { return 0; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    if ((load64(ast + FS_STAT_MODE) & FS_S_IFMT) != (load64(bst + FS_STAT_MODE) & FS_S_IFMT)) { return 0; }
+    if (fs_is_dir(ast) == 0 && fs_nlink(ast) > 1 && fs_nlink(bst) > 1) { return 1; }
+    var ra = _cp_real(a, ast, 0);
+    if (ra < 0) { return 1; }
+    var rb = _cp_real(b, bst, 1);
+    if (rb < 0) { return 1; }
+    return streq(ra, rb);
+    #endif
+    return 1;
+}
+
+# ── Contents ──
+
+# Copy `left` bytes, or everything to the end when `left` is negative. The bytes copied, or -errno once
+# the failure is reported.
+fn _cp_bytes(src_fd, dst_fd, left, src_display, dst_display): i64 {
+    var buf = _cp_buf_get();
+    var total: i64 = 0;
+    var going: i64 = 1;
+    while (going == 1) {
+        var want = _CP_BUFSZ;
+        if (left >= 0) {
+            if (left - total < want) { want = left - total; }
+        }
+        var n: i64 = 0;
+        if (want > 0) { n = k_read( src_fd, buf, want); }
+        if (n < 0) {
+            _cp_report(src_display, 0 - n);
+            return n;
+        }
+        if (n == 0) {
+            going = 0;
+        } else {
+            var w = k_write_fd(dst_fd, buf, n);
+            if (w < 0) {
+                _cp_report(dst_display, 0 - w);
+                return w;
+            }
+            total = total + n;
+        }
+    }
+    return total;
+}
+
+# ⭐ A FILE WITH HOLES KEEPS THEM (1.9.5), as GNU's `--sparse=auto` does: 100 MB of nothing took 100 MB
+# and 70 ms, on a file system it could have filled. Data is copied, and a hole is stepped over in both
+# files. 0, or -errno once reported.
+# ⚠ The file may grow meanwhile. Its end is read BEFORE the question "is there data after `pos`?", so
+# what is appended after the end was read is still found as data.
+fn _cp_holes(src_fd, dst_fd, src_display, dst_display): i64 {
+    var pos: i64 = 0;
+    var going: i64 = 1;
+    while (going == 1) {
+        # ⛔ Every seek is checked (1.9.5): a network file system can fail one, and `mv` left out the data
+        # it did not get to, at exit 0, and removed the source.
+        var end = k_lseek(src_fd, 0, 2);
+        if (end < 0) {
+            _cp_report(src_display, 0 - end);
+            return end;
+        }
+        var data = k_lseek(src_fd, pos, 3);                # SEEK_DATA
+        if (data == (0 - 6)) {                             # ENXIO: nothing but a hole from here
+            if (end > pos) {
+                var tr = sys_ftruncate(dst_fd, end);
+                if (tr != 0) {
+                    _cp_report(dst_display, 0 - tr);
+                    return tr;
+                }
+            }
+            return 0;
+        }
+        var left: i64 = 0 - 1;
+        if (data < 0) { data = pos; }                      # the file system does not say: the rest as it is
+        else {
+            var hole = k_lseek(src_fd, data, 4);           # SEEK_HOLE
+            if (hole > data) { left = hole - data; }
+        }
+        var back = k_lseek(src_fd, data, 0);
+        if (back < 0) {
+            _cp_report(src_display, 0 - back);
+            return back;
+        }
+        var sr = k_lseek(dst_fd, data, 0);
+        if (sr < 0) {
+            _cp_report(dst_display, 0 - sr);
+            return sr;
+        }
+        var n = _cp_bytes(src_fd, dst_fd, left, src_display, dst_display);
+        if (n < 0) { return n; }
+        if (left < 0) { return 0; }
+        pos = data + n;
+        if (n < left) { going = 0; }                       # cut short meanwhile
+    }
+    return 0;
+}
+
+# The bytes of the open source `st` into the open, empty destination. 0, or -errno once reported.
+fn _cp_contents(src_fd, dst_fd, st, src_display, dst_display): i64 {
+    # Fewer blocks than its size needs. ⚠ A hint only: `_cp_holes` asks the file system. (Not on agnos,
+    # where a descriptor has no stat.)
+    if (fs_is_reg(st) == 1 && load64(st + FS_STAT_BLOCKS) * 512 < load64(st + FS_STAT_SIZE)) {
+        var d[144];
+        if (fs_fstatat(dst_fd, "", &d, 4096) == 0) {
+            if (fs_is_reg(&d) == 1) { return _cp_holes(src_fd, dst_fd, src_display, dst_display); }
+        }
+    }
+    var n = _cp_bytes(src_fd, dst_fd, 0 - 1, src_display, dst_display);
+    if (n < 0) { return n; }
+    return 0;
+}
+
+# ── Metadata ──
+
+var _cp_umask_v: i64 = 0 - 1;
+fn _cp_umask(): i64 {
+    if (_cp_umask_v < 0) {
+        _cp_umask_v = k_umask(0o022);
+        k_umask(_cp_umask_v);
+    }
+    return _cp_umask_v;
+}
+
+# `kriya cp: preserving WHAT for 'DST': REASON`, GNU's wording. 1 when that fails the copy: the
+# attribute was asked for, by `-p`, `-a` or name, and `mv` asks for none.
+fn _cp_not_preserved(what, display, errno): i64 {
+    _report_prefix(_cp_util);
+    k_write( 2, "preserving ", 11);
+    k_write( 2, what, strlen(what));
+    k_write( 2, " for ", 5);
+    quote_put(2, display);
+    k_write( 2, ": ", 2);
+    report_errno(errno);
+    k_write( 2, "\n", 1);
+    if ((_cp_pres & CP_PRES_REQ) != 0) { return 1; }
+    return 0;
+}
+
+# What was asked for and the kernel has no call for (agnos: no chmod, no utimensat): said once, not for every
+# file. 1 when there was anything.
+# ⛔ `cp -p` and `cp -a` skipped it without a word there, at exit 0 (1.9.5).
+fn _cp_no_call(): i64 {
+    if ((_cp_pres & CP_PRES_REQ) == 0) { return 0; }
+    var mode: i64 = 0;
+    var times: i64 = 0;
+    if ((_cp_pres & CP_PRES_MODE) != 0)  { mode = 1 - K_HAVE_CHMOD; }
+    if ((_cp_pres & CP_PRES_TIMES) != 0) { times = 1 - K_HAVE_UTIMES; }
+    if (mode + times == 0) { return 0; }
+    var what = "permissions";
+    if (times == 1) { what = "times"; }
+    if (mode + times == 2) { what = "permissions and times"; }
+    _report_prefix(_cp_util);
+    k_write( 2, "preserving ", 11);
+    k_write( 2, what, strlen(what));
+    k_write( 2, ": ", 2);
+    report_errno(38);                                      # ENOSYS
+    k_write( 2, "\n", 1);
+    return 1;
+}
+
+# A refused chown: 1 when it fails the copy.
+# ⛔ REPORTED ONLY WHEN WE HAD THE PRIVILEGE TO SUCCEED. GNU
+# draws the line at `geteuid() == 0`, not at whether the call
+# could have worked: an unprivileged `cp -p` of a root-owned
+# file is an everyday command that cannot preserve ownership,
+# and saying so on every one would be noise. A root-run
+# backup that silently changed a file's owner is the opposite
+# — it reported complete success on a copy it had altered.
+# ⚠ And it fails `cp`, never `mv` (1.9.5): root could not move anything to a file system without
+# owners, vfat or exfat, because the complete copy counted as a failed one and was taken away again.
+fn _cp_owner_refused(display, errno): i64 {
+    if (errno == 1 || errno == 22) {                       # EPERM, EINVAL
+        if (k_geteuid() != 0) { return 0; }
+    }
+    _cp_say("failed to preserve ownership for ", display, "", 0, "", errno);
+    if ((_cp_pres & CP_PRES_REQ) != 0) { return 1; }
+    return 0;
+}
+
+fn _cp_times(st, ts): i64 {
+    store64(ts + 0,  load64(st + FS_STAT_ATIME));
+    store64(ts + 8,  load64(st + FS_STAT_ATIME_NSEC));
+    store64(ts + 16, load64(st + FS_STAT_MTIME));
+    store64(ts + 24, load64(st + FS_STAT_MTIME_NSEC));
     return 0;
 }
 
 # Apply the requested metadata to a destination that is STILL OPEN, in the one
 # order that is safe. Returns 0, or -1 after reporting a failure the caller must
-# turn into a non-zero exit.
+# turn into a non-zero exit. `src_fd` is -1 when there is no source to read attributes from.
 #
 # ⛔ THE ORDER IS THE SECURITY PROPERTY, not a style choice:
 #
-#   1. xattrs   — fd to fd, per the M8 audit (row 35354). They go first because
-#                 setting one needs write access to the file, and this runs
-#                 while the descriptor cp opened for writing is still in hand,
-#                 whatever the final mode turns out to be.
-#   2. ownership — `fchown` BEFORE the mode. Doing it after would leave a window
+#   1. ownership — `fchown` BEFORE everything else. Doing it after the mode would leave a window
 #                 in which a file already carrying setuid bits changes owner
-#                 (uutils CVE-2026-35350, audit row 35350).
+#                 (uutils CVE-2026-35350, audit row 35350). ⛔ And before the xattrs: a chown makes
+#                 the kernel strip `security.capability`, so one written first was destroyed by it.
+#   2. xattrs   — fd to fd, per the M8 audit (row 35354), and before the mode, since
+#                 setting one needs write access to the file.
 #   3. mode     — ⛔ **with S_ISUID and S_ISGID CLEARED when ownership was asked
 #                 for and could not be fully set.** Measured against GNU:
 #                 `cp -p /usr/bin/passwd out` yields mode 755 while
@@ -538,60 +724,28 @@ fn _cp_copy_loop(src_fd, dst_fd, src_display, dst_display): i64 {
 #                 owned by the copying user, made out of one that was not.
 #   4. times    — last, so nothing above moves the mtime again.
 #
-# ⚠ AN OWNERSHIP FAILURE IS SILENT FOR AN UNPRIVILEGED CALLER, and that is GNU's
-# behaviour rather than laziness: measured, `cp --preserve=ownership
-# /etc/hostname out` as a normal user exits 0 with no diagnostic. GNU only
-# complains when it had the privilege to succeed and still failed.
-# `kriya cp: preserving WHAT for 'DST': REASON` — GNU's wording for a mode or a
-# timestamp it could not carry across.
-fn _cp_report_preserving(what, dst_display, errno): i64 {
-    _cp_prefix(); k_write( 2, "preserving ", 11);
-    k_write( 2, what, strlen(what));
-    k_write( 2, " for '", 6);
-    k_write( 2, dst_display, strlen(dst_display));
-    k_write( 2, "': ", 3);
-    if (errmsg_is_known(errno) == 1) {
-        var m = errmsg_for(errno);
-        k_write( 2, m, strlen(m));
-    } else {
-        _cp_write_errno(errno);
-    }
-    k_write( 2, "\n", 1);
-    return 0;
-}
-
-fn _cp_restore_fd(dst_fd, src_fd, src_st, preserve, dst_display, src_display): i64 {
+# ⚠ `dst_fd` may be an O_PATH descriptor (a destination directory cp could
+# write into but not read — see `wk_open`), so every call below goes
+# through an `fs_fd_*` helper that takes either kind.
+fn _cp_restore_fd(dst_fd, src_fd, src_st, dst_display): i64 {
     var failed: i64 = 0;
-    # ⚠ `dst_fd` may be an O_PATH descriptor (a destination directory cp could
-    # write into but not read — see `fs_opendir_dest`), so every call below goes
-    # through an `fs_fd_*` helper that takes either kind.
-
-    # ⛔ OWNERSHIP FIRST, AND NOT ONLY BECAUSE OF THE MODE. A chown sets
-    # ATTR_KILL_PRIV on every non-directory, so the kernel strips
-    # `security.capability` — meaning xattrs written BEFORE it are destroyed by
-    # it. Measured: a file carrying `security.capability` copied with
-    # `cp -p --preserve=xattr` kept the attribute under GNU and lost it under the
-    # first version of this function, which wrote attributes first.
     var owner_kept: i64 = 1;
-    if ((preserve & CP_PRES_OWNER) != 0) {
+    if ((_cp_pres & CP_PRES_OWNER) != 0) {
         owner_kept = 0;
         if (K_HAVE_CHOWN == 1) {
-            var uid = load64(src_st + 28) & 4294967295;
-            var gid = load64(src_st + 32) & 4294967295;
+            var uid = load64(src_st + FS_STAT_UID) & 4294967295;
+            var gid = load64(src_st + FS_STAT_GID) & 4294967295;
             # ⭐ SKIP A CHOWN THAT WOULD CHANGE NOTHING. GNU guards on
             # `SAME_OWNER_AND_GROUP` and this is why it matters: the strip above
             # happens even when the ids are identical, so an unconditional
             # "preserve" call destroys a capability it was asked to keep.
             var dcur[144];
-            var same: i64 = 0;
             if (fs_fstatat(dst_fd, "", &dcur, 4096) == 0) {          # AT_EMPTY_PATH
-                if ((load64(&dcur + 28) & 4294967295) == uid) {
-                    if ((load64(&dcur + 32) & 4294967295) == gid) { same = 1; }
+                if ((load64(&dcur + FS_STAT_UID) & 4294967295) == uid) {
+                    if ((load64(&dcur + FS_STAT_GID) & 4294967295) == gid) { owner_kept = 1; }
                 }
             }
-            if (same == 1) {
-                owner_kept = 1;
-            } else {
+            if (owner_kept == 0) {
                 var cr = fs_fd_chown(dst_fd, uid, gid);
                 if (cr == 0) {
                     owner_kept = 1;
@@ -599,134 +753,78 @@ fn _cp_restore_fd(dst_fd, src_fd, src_st, preserve, dst_display, src_display): i
                     # ⚠ GNU retries with the GROUP alone when the pair is refused, so a
                     # caller who cannot become the owner still keeps the group when it
                     # is one of theirs. ⛔ It does NOT count as ownership preserved —
-                    # the set-id bits still have to go. Reasoned from GNU's source and
-                    # confirmed by a syscall trace rather than by a fixture of our own:
-                    # constructing the case needs a file owned by someone else whose
-                    # group the tester is in, which needs root to create.
+                    # the set-id bits still have to go.
                     fs_fd_chown(dst_fd, 0 - 1, gid);
-                    # ⛔ REPORTED ONLY WHEN WE HAD THE PRIVILEGE TO SUCCEED. GNU
-                    # draws the line at `geteuid() == 0`, not at whether the call
-                    # could have worked: an unprivileged `cp -p` of a root-owned
-                    # file is an everyday command that cannot preserve ownership,
-                    # and saying so on every one would be noise. A root-run
-                    # backup that silently changed a file's owner is the opposite
-                    # — it reported complete success on a copy it had altered.
-                    if (k_geteuid() == 0) {
-                        _cp_prefix(); k_write( 2, "failed to preserve ownership for '", 34);
-                        k_write( 2, dst_display, strlen(dst_display));
-                        k_write( 2, "': ", 3);
-                        var oe = 0 - cr;
-                        if (errmsg_is_known(oe) == 1) {
-                            var om = errmsg_for(oe);
-                            k_write( 2, om, strlen(om));
-                        } else {
-                            _cp_write_errno(oe);
-                        }
-                        k_write( 2, "\n", 1);
-                        failed = 1;
-                    }
+                    if (_cp_owner_refused(dst_display, 0 - cr) == 1) { failed = 1; }
                 }
             }
         }
     }
 
-    if ((preserve & CP_PRES_XATTR) != 0) {
-        if (src_fd >= 0) {
-            var xr[32];
-            var xrc = fs_xattr_copy(src_fd, dst_fd, &xr);
-            if (xrc != 0) {
-                # ⛔ THREE BEHAVIOURS, NOT TWO, and the third was measured only
-                # after a review pass questioned the second. GNU picks its error
-                # handler on `require_preserve_xattr`:
-                #   asked for BY NAME  → report everything, exit non-zero;
-                #   otherwise (`mv`)   → report everything EXCEPT ENOTSUP, and
-                #                        carry on with exit 0.
-                # So `mv` onto a filesystem with no xattr support is silent, while
-                # `mv` that merely could not fit one attribute WARNS and still
-                # moves the file. Both measured: the first says nothing, the
-                # second prints `setting attribute 'user.big' … No space left on
-                # device` and exits 0.
-                var xreq: i64 = 0;
-                if ((preserve & CP_PRES_XREQ) != 0) { xreq = 1; }
-                var xreport: i64 = xreq;
-                if (xreport == 0) {
-                    if (load64(&xr + FS_XR_ERRNO) != FS_XR_ENOTSUP) { xreport = 1; }
-                    # ⚠ ...and under `-a`, nothing at all: GNU's `-a` is "with
-                    # reduced failure diagnostics" and names xattrs only when
-                    # `--preserve=xattr` does, which is XREQ above.
-                    if ((preserve & CP_PRES_QUIET) != 0) { xreport = 0; }
-                }
-                if (xreport == 1) {
-                    # ⚠ Printed HERE, before anything else can touch the shared
-                    # list buffer the name points into — see `FsXattr` in fs.cyr.
-                    _cp_prefix(); k_write( 2, "setting attribute '", 19);
-                    var nm = load64(&xr + FS_XR_NAME);
-                    if (nm != 0) { k_write( 2, nm, strlen(nm)); }
-                    k_write( 2, "' for '", 7);
-                    k_write( 2, dst_display, strlen(dst_display));
-                    k_write( 2, "': ", 3);
-                    var xe = load64(&xr + FS_XR_ERRNO);
-                    # ⛔ WITH A NUMERIC FALLBACK. `errmsg_for` covers errnos 1..40
-                    # and the two this path actually produces are outside it —
-                    # ENOTSUP (95) from a filesystem without xattr support and
-                    # ENODATA (61) from a vanished attribute — so the reason came
-                    # out EMPTY on exactly the failures worth reporting.
-                    if (errmsg_is_known(xe) == 1) {
-                        var xm = errmsg_for(xe);
-                        k_write( 2, xm, strlen(xm));
-                    } else {
-                        _cp_write_errno(xe);
-                    }
-                    k_write( 2, "\n", 1);
-                }
-                # ⚠ Reporting and FAILING are separate: only a caller who named
-                # the attribute set gets a non-zero exit out of it.
-                if (xreq == 1) { failed = 1; }
+    if ((_cp_pres & CP_PRES_XATTR) != 0 && src_fd >= 0) {
+        var xr[32];
+        if (fs_xattr_copy(src_fd, dst_fd, &xr) != 0) {
+            # ⛔ THREE BEHAVIOURS, NOT TWO, and the third was measured only
+            # after a review pass questioned the second. GNU picks its error
+            # handler on `require_preserve_xattr`:
+            #   asked for BY NAME  → report everything, exit non-zero;
+            #   otherwise (`mv`)   → report everything EXCEPT ENOTSUP, and
+            #                        carry on with exit 0.
+            # So `mv` onto a filesystem with no xattr support is silent, while
+            # `mv` that merely could not fit one attribute WARNS and still
+            # moves the file. Both measured: the first says nothing, the
+            # second prints `setting attribute 'user.big' … No space left on
+            # device` and exits 0.
+            var xe = load64(&xr + FS_XR_ERRNO);
+            var xreq: i64 = 0;
+            if ((_cp_pres & CP_PRES_XREQ) != 0) { xreq = 1; }
+            var xreport: i64 = xreq;
+            if (xreport == 0) {
+                if (xe != FS_XR_ENOTSUP) { xreport = 1; }
+                # ⚠ ...and under `-a`, nothing at all: GNU's `-a` is "with
+                # reduced failure diagnostics" and names xattrs only when
+                # `--preserve=xattr` does, which is XREQ above.
+                if ((_cp_pres & CP_PRES_QUIET) != 0) { xreport = 0; }
             }
+            if (xreport == 1) {
+                # ⚠ Printed HERE, before anything else can touch the shared
+                # list buffer the name points into — see `FsXattr` in fs.cyr.
+                var nm = load64(&xr + FS_XR_NAME);
+                if (nm == 0) { nm = ""; }
+                _cp_say("setting attribute ", nm, " for ", dst_display, "", xe);
+            }
+            # ⚠ Reporting and FAILING are separate: only a caller who named
+            # the attribute set gets a non-zero exit out of it.
+            if (xreq == 1) { failed = 1; }
         }
     }
 
-    if ((preserve & CP_PRES_MODE) != 0) {
+    if ((_cp_pres & CP_PRES_MODE) != 0 && K_HAVE_CHMOD == 1) {
         var mode = fs_perms(src_st);
         # ⛔ 0o777: THE STICKY BIT GOES TOO, and that is measured rather
         # than assumed: `cp -pR /var/spool/mail out` — a root-owned 1777
         # directory — yields **777** under GNU, while `cp --preserve=mode -R` of
         # the same source yields 1777. GNU clears S_ISUID, S_ISGID *and* S_ISVTX
         # when ownership was requested and could not be set; POSIX names only the
-        # first two.
-        #
-        # ⚠ The first version of this masked with 0o1777 and kept sticky,
-        # and the test written beside it could not see the difference: it used a
-        # sticky file the CALLER OWNED, where the chown succeeds and nothing is
-        # dropped at all. The fixture has to be foreign-owned for this line to
+        # first two. ⚠ The fixture has to be foreign-owned for this line to
         # mean anything.
         if (owner_kept == 0) { mode = mode & 0o777; }
-        # ⛔ A MODE THAT DID NOT STICK IS REPORTED (1.6.13). The result was never
-        # read, so a filesystem refusing the chmod left the destination at its
-        # creation mode and `cp -p` said nothing. GNU reports it, and fails the
-        # copy when the attribute was named (`--preserve=mode`, `-a`).
+        # ⛔ A MODE THAT DID NOT STICK IS REPORTED (1.6.13), and fails a copy that asked for it: -p
+        # too since 1.9.5, as POSIX and GNU have it. Only `-a` and a named attribute did.
         var mr = fs_fd_chmod(dst_fd, mode);
         if (mr != 0) {
-            _cp_report_preserving("permissions", dst_display, 0 - mr);
-            if ((preserve & CP_PRES_REQ) != 0) { failed = 1; }
+            if (_cp_not_preserved("permissions", dst_display, 0 - mr) == 1) { failed = 1; }
         }
     }
 
-    if ((preserve & CP_PRES_TIMES) != 0) {
-        if (K_HAVE_UTIMES == 1) {
-            var ts[32];
-            store64(&ts + 0,  load64(src_st + 72));
-            store64(&ts + 8,  load64(src_st + 80));
-            store64(&ts + 16, load64(src_st + 88));
-            store64(&ts + 24, load64(src_st + 96));
-            # ⚠ utimensat(fd, NULL, ...) IS futimens — the fd form, verified
-            # against the kernel, so this restore never re-resolves the path.
-            # ⚠ Reported like the mode above, and for the same reason.
-            var tr = fs_fd_utimens(dst_fd, &ts);
-            if (tr != 0) {
-                _cp_report_preserving("times", dst_display, 0 - tr);
-                if ((preserve & CP_PRES_REQ) != 0) { failed = 1; }
-            }
+    if ((_cp_pres & CP_PRES_TIMES) != 0 && K_HAVE_UTIMES == 1) {
+        var ts[32];
+        _cp_times(src_st, &ts);
+        # ⚠ utimensat(fd, NULL, ...) IS futimens — the fd form, verified
+        # against the kernel, so this restore never re-resolves the path.
+        var tr = fs_fd_utimens(dst_fd, &ts);
+        if (tr != 0) {
+            if (_cp_not_preserved("times", dst_display, 0 - tr) == 1) { failed = 1; }
         }
     }
 
@@ -734,631 +832,584 @@ fn _cp_restore_fd(dst_fd, src_fd, src_st, preserve, dst_display, src_display): i
     return 0;
 }
 
-# The mode a destination FILE is created with.
+# The metadata a SYMLINK can carry, given the parent dirfd and the name. 0, or -1 as above.
 #
-# ⛔ A COPY THAT IS NOT PRESERVING THE MODE MUST NOT CARRY THE SET-ID OR STICKY
-# BITS. The kernel already drops setuid and setgid on an unprivileged
-# `open(O_CREAT)` — but it keeps S_ISVTX, so a plain `cp` of a 1755 file
-# produced a 1755 destination where GNU produces 755. Found by a differential
-# fuzz over the `--preserve=` matrix, and pre-existing: the create call is older
-# than this release, and no fixture had a sticky regular file in it until the
-# fuzz started generating them.
-#
-# ⚠ DIRECTORIES ARE DIFFERENT, and measured: `cp -R` of a 1777 directory keeps
-# the sticky bit under GNU too. Only the file path masks.
-fn _cp_create_mode(src_st, preserve): i64 {
-    # ⛔ ALWAYS 0o777, IN BOTH DIRECTIONS, and the second reason is a window
-    # rather than a parity bug. Withholding the set-id bits at CREATE time means
-    # the destination never exists as a set-user-ID file owned by the copying
-    # user while its bytes are still being written — which it did, for the whole
-    # duration of a `cp -p` of a set-id source, in a directory another user might
-    # reach. `_cp_restore_fd` puts them back at the end, and only when the
-    # ownership they depend on was actually preserved.
-    #
-    # ⚠ Safe precisely BECAUSE the restore exists: `CP_PRES_MODE` guarantees an
-    # `fchmod` at the end, so nothing is lost by starting narrower. The
-    # not-preserving case wanted this anyway — the kernel drops setuid and setgid
-    # on an unprivileged `open(O_CREAT)` but KEEPS S_ISVTX, so a plain `cp` of a
-    # 1755 file produced a 1755 destination where GNU produces 755.
-    #
-    # ⚠ DIRECTORIES ARE NOT MASKED, and that is measured: `cp -R` of a 1777
-    # directory keeps the sticky bit under GNU, and a directory's mode is only
-    # restored when `--preserve=mode` is set — so masking there would drop the
-    # bit permanently on a plain recursive copy. ⭐ The directory path has its own
-    # withhold-and-restore now — see `_cp_enter` — so the two sides of
-    # this function are no longer asymmetric: files start narrower and are
-    # restored by `_cp_restore_fd`, directories start narrower and are restored
-    # at the end of the descend.
-    # `--no-preserve=mode`: GNU's default for a new file, 0666 under the umask.
-    if ((preserve & CP_PRES_NOMODE) != 0) { return 0o666; }
-    return fs_perms(src_st) & 0o777;
-}
-
-# 1 when `dst_st` names a file this same invocation created, in which case the
-# copy must be refused rather than performed. GNU's wording, verbatim.
-fn _cp_guard_created(dst_st, dst_display, src_display): i64 {
-    if (_cp_created == 0) { return 0; }
-    if (fs_inoset_find(_cp_created, fs_dev(dst_st), fs_ino(dst_st)) == 0) { return 0; }
-    _cp_prefix(); k_write( 2, "will not overwrite just-created '", 33);
-    k_write( 2, dst_display, strlen(dst_display));
-    k_write( 2, "' with '", 8);
-    k_write( 2, src_display, strlen(src_display));
-    k_write( 2, "'\n", 2);
-    return 1;
-}
-
-# Record a destination this invocation created.
-#
-# ⚠ A hard link made by `_cp_link_master` needs NO record of its own: it shares
-# the master's inode, and the master is already in the set.
-fn _cp_created_record(dst_st): i64 {
-    if (_cp_created == 0) { return 0; }
-    fs_inoset_add(_cp_created, fs_dev(dst_st), fs_ino(dst_st), 0);
-    return 0;
-}
-
-# Single-file copy (path-based). Used by both the non-recursive and
-# the top-level recursive entry when the source is a regular file.
-# Source open is path-based (POSIX: follows symlinks).
-fn _cp_one(src, dst, force, interactive, preserve, verbose): i64 {
-    var src_stat[144];
-    var sr = k_stat(src, &src_stat);
-    if (sr != 0) {
-        _cp_report(src, 0 - sr);
-        return sr;
-    }
-    if (fs_is_dir(&src_stat) == 1) {
-        _cp_report(src, 21);
-        return 0 - 21;
-    }
-
-    var dst_stat[144];
-    var dr = k_stat(dst, &dst_stat);
-    var dst_existed: i64 = 0;
-    if (dr == 0) { dst_existed = 1; }
-
-    # ⛔ A DANGLING SYMLINK DESTINATION IS NOT AN ABSENT ONE, AND WRITING THROUGH
-    # IT CREATES A FILE THE CALLER DID NOT NAME. `k_stat` follows, so a link
-    # pointing at nothing reads as "no destination" and the copy then creates the
-    # link's TARGET — measured before this: `cp -f src dst` with `dst -> nowhere`
-    # exited 0 and produced `nowhere`. GNU refuses: "not writing through dangling
-    # symlink 'dst'", exit 1.
-    #
-    # ⭐ `-b` RESCUES IT, which is GNU's behaviour too: the backup renames the
-    # dangling link aside, so there is nothing to write through and the copy
-    # lands on a fresh name. Measured — `cp -b` gives `dst dst~` under both.
-    if (dr != 0) {
-        var dl_stat[144];
-        if (fs_lstat_at(0 - 100, dst, &dl_stat) == 0) {
-            if (fs_is_lnk(&dl_stat) == 1) {
-                if (backup_control() == BACKUP_NONE) {
-                    _cp_prefix(); k_write( 2, "not writing through dangling symlink ", 37);
-                    k_write( 2, dst, strlen(dst));
-                    k_write( 2, "\n", 1);
-                    return 0 - 17;
-                }
-                var dbk = backup_make(dst);
-                if (dbk != 0) {
-                    _cp_report(dst, 0 - dbk);
-                    return dbk;
-                }
-            }
-        }
-    }
-    if (dr == 0) {
-        if (load64(&src_stat + 0) == load64(&dst_stat + 0)) {
-            if (load64(&src_stat + 8) == load64(&dst_stat + 8)) {
-                _cp_prefix(); k_write( 2, "'", 1);
-                k_write( 2, src, strlen(src));
-                k_write( 2, "' and '", 7);
-                k_write( 2, dst, strlen(dst));
-                k_write( 2, "' are the same file\n", 20);
-                return 0 - 17;
-            }
-        }
-        # ⚠ BEFORE the -f / -i decision, exactly as GNU orders it: a just-created
-        # destination is refused outright and never prompted for.
-        if (_cp_guard_created(&dst_stat, dst, src) == 1) { return 0 - 17; }
-        # `-n` skips silently; `-i` asks, `-f` or no `-f`; only then does `-f`
-        # (or a backup) decide (ADR 0024).
-        if (_cp_noclobber == 1) { return 0; }
-        if (interactive == 1) {
-            if (_cp_isatty(0) == 0) {
-                _cp_prefix(); k_write( 2, "error: -i requires stdin to be a terminal\n", 42);
-                return 0 - 9999;
-            }
-            if (_cp_prompt(dst) == 0) { _cp_declined = 1; return 0; }
-        } else {
-            if (force == 0) {
-                # ⭐ `-b` IS ITSELF AN ANSWER TO "may I replace this?". kriya
-                # refuses a silent overwrite without `-f`, and a backup is not a
-                # silent overwrite — the old contents survive under a new name.
-                # ⚠ GNU needs no `-f` either: measured, `cp -b src dst` and
-                # `ln -b src dst` both succeed on an existing destination.
-                # Without this, every backup invocation would need `-bf` and the
-                # flag would be useless on its own.
-                if (backup_control() == BACKUP_NONE) {
-                    _cp_report(dst, 17);
-                    return 0 - 17;
-                }
-            }
-        }
-        # ⭐ THE BACKUP GOES HERE TOO, and `cp` having TWO copy paths is exactly
-        # why the helper lives in `src/lib/`. `_cp_one` handles a single file and
-        # `_cp_file_at` handles each entry of a `-R` walk; a backup hooked into
-        # only one of them would make `cp -b` work and `cp -Rb` silently not.
-        #
-        # ⚠ Same position in both: after the rules that decide WHETHER the
-        # destination may be replaced, before it is opened. A failed backup
-        # aborts the operand rather than clobbering it anyway.
-        if (backup_control() != BACKUP_NONE) {
-            var bkr1 = backup_make(dst);
-            if (bkr1 != 0) {
-                _cp_report(dst, 0 - bkr1);
-                return bkr1;
-            }
-        }
-    } else {
-        if (interactive == 1) {
-            if (_cp_isatty(0) == 0) {
-                _cp_prefix(); k_write( 2, "error: -i requires stdin to be a terminal\n", 42);
-                return 0 - 9999;
-            }
-        }
-    }
-
-    # ⭐ A NAME ALREADY COPIED UNDER THIS INODE BECOMES A LINK, NOT A SECOND COPY.
-    # This sits after the overwrite rules deliberately: `--preserve=links` decides
-    # HOW the destination is made, never WHETHER it may be made.
-    if (_cp_links != 0) {
-        var slot = fs_inoset_find(_cp_links, fs_dev(&src_stat), fs_ino(&src_stat));
-        if (slot != 0) {
-            var lr = _cp_link_master(fs_inoset_data(slot), dst, dst_existed);
-            if (lr != 0) { return lr; }
-            if (verbose == 1) { _cp_verbose(src, dst); }
-            return 0;
-        }
-    }
-
-    var src_fd = k_open(src, 0, 0);
-    if (src_fd < 0) {
-        _cp_report(src, 0 - src_fd);
-        return src_fd;
-    }
-
-    var perms = _cp_create_mode(&src_stat, preserve);
-    var dst_fd = k_open(dst, 577, perms);
-    # ⚠ The retry is `O_CREAT | O_EXCL`: whatever reappears at the name between
-    # the unlink and the create is refused, never written through.
-    var removed: i64 = 0;
-    if (dst_fd < 0) {
-        if (_cp_force_retries(force, dst_existed, 0 - dst_fd) == 1) {
-            var ur = k_unlink(dst);
-            if (ur == 0) { removed = 1; }
-            if (ur != 0) {
-                if ((0 - ur) != 2) {
-                    k_close( src_fd);
-                    _cp_report_cannot_remove(dst, 0 - ur);
-                    return ur;
-                }
-            }
-            dst_fd = k_open(dst, 193, perms);                  # O_WRONLY | O_CREAT | O_EXCL
-        }
-    }
-    if (dst_fd < 0) {
-        k_close( src_fd);
-        _cp_report(dst, 0 - dst_fd);
-        if (removed == 1) { if (verbose == 1) { _cp_verbose_removed(dst); } }
-        return dst_fd;
-    }
-
-    # ⛔ TWO HOOK SITES, AND THIS IS THE OTHER ONE. `_cp_one` handles a single
-    # file operand and `_cp_file_at` each entry of a `-R` walk; the ownership
-    # withhold wired into one alone would close the window for `cp -pR` and
-    # leave it open for `cp -p`. ⚠ 1.6.5's backup work recorded this exact trap
-    # and it caught this change anyway — the first version withheld only in the
-    # recursive path, and a top-level `cp -p big out` still spent the whole copy
-    # world-readable. See `_cp_file_at` for the measurement.
-    var file_restore_mode: i64 = 0;
-    if ((preserve & CP_PRES_OWNER) != 0) {
-        var fmade[144];
-        if (fs_fstatat(dst_fd, "", &fmade, 4096) == 0) {              # AT_EMPTY_PATH
-            var fmode = fs_perms(&fmade) & 0o7777;
-            var fwork = fmode & 0o700;
-            if (fwork != fmode) {
-                if (k_fchmod(dst_fd, fwork) == 0) {
-                    if ((preserve & CP_PRES_MODE) == 0) { file_restore_mode = fmode; }
-                }
-            }
-        }
-    }
-
-    var r = _cp_copy_loop(src_fd, dst_fd, src, dst);
-
-    # ⛔ THE RESTORE RUNS BEFORE THE CLOSES, and that ordering is the M8 audit's
-    # requirement rather than a tidiness preference — see `_cp_restore_fd`. It
-    # used to sit after both descriptors were closed and re-resolve `dst` by
-    # path, which is the shape row 35354 names.
-    var restore_failed: i64 = 0;
-    if (r == 0) {
-        if (_cp_restore_fd(dst_fd, src_fd, &src_stat, preserve, dst, src) != 0) {
-            restore_failed = 1;
-        }
-    }
-    if (file_restore_mode != 0) { k_fchmod(dst_fd, file_restore_mode); }
-
-    k_close( src_fd);
-    k_close( dst_fd);
-
-    if (r != 0) {
-        k_unlink(dst);
-        if (removed == 1) { if (verbose == 1) { _cp_verbose_removed(dst); } }
-        return r;
-    }
-
-    # ⚠ Recorded only now, after the copy succeeded. A destination that failed or
-    # that an `-i` prompt refused must never become the file later names link to.
-    # ⚠ `follow = 1`: this path is only ever reached for a COMMAND-LINE operand,
-    # and it opens the source with a path-based `k_stat`/`k_open` — it dereferences
-    # unconditionally, which is exactly POSIX's non-`-R` rule, so the link count is
-    # not a sound filter here.
-    if (_cp_links_track(1, &src_stat) == 1) { _cp_links_record(&src_stat, dst); }
-
-    # ⚠ One extra stat of a file we just wrote — page-cache warm, no path work
-    # the copy did not already do — to learn the identity a later operand's
-    # just-created check compares against.
-    var made_stat[144];
-    if (k_stat(dst, &made_stat) == 0) { _cp_created_record(&made_stat); }
-
-    if (verbose == 1) {
-        _cp_verbose(src, dst);
-        if (removed == 1) { _cp_verbose_removed(dst); }
-    }
-    # ⚠ The bytes are on disk and the destination is correct; only an ATTRIBUTE
-    # could not be carried across. GNU reports and exits 1 without unwinding the
-    # copy, and so does this.
-    if (restore_failed == 1) { return 0 - 5; }
-    return 0;
-}
-
-# Decide whether to follow a symlink found at the current position.
-#   POLICY_P: never follow.
-#   POLICY_H: follow only when top_level == 1.
-#   POLICY_L: always follow.
-fn _cp_should_follow(policy, top_level): i64 {
-    if (policy == CP_POLICY_L) { return 1; }
-    if (policy == CP_POLICY_H) {
-        if (top_level == 1) { return 1; }
-    }
-    return 0;
-}
-
-# Apply the metadata a SYMLINK can carry, given the parent dirfd and the name.
-#
-# ⚠ A symlink has no descriptor to hold — `open` follows it, and the O_PATH form
-# that would not is a different permission model — so this is the one restore
-# that takes a name. It is still anchored: `(dirfd, name)` resolves exactly ONE
-# component against a directory the walk already has open, which is the same
-# shape as the `fs_symlinkat` that created the link, not a path re-walk.
+# ⚠ `(dirfd, name)` resolves exactly ONE component against a directory the walk already has open,
+# which is the same shape as the `fs_symlinkat` that created the link, not a path re-walk.
 #
 # ⚠ NO MODE and NO XATTRS. A symlink's permission bits are meaningless on Linux
 # and GNU does not chmod one; `user.*` attributes on a symlink are refused by
 # the kernel outright (measured: EPERM even as the owner), so there is nothing
 # to carry.
-fn _cp_symlink_meta(dst_dirfd, dst_name, src_st, preserve): i64 {
-    if ((preserve & CP_PRES_OWNER) != 0) {
-        if (K_HAVE_CHOWN == 1) {
-            var uid = load64(src_st + 28) & 4294967295;
-            var gid = load64(src_st + 32) & 4294967295;
-            # 256 = AT_SYMLINK_NOFOLLOW: the LINK's ownership, not the target's.
-            if (k_fchownat(dst_dirfd, dst_name, uid, gid, 256) != 0) {
-                k_fchownat(dst_dirfd, dst_name, 0 - 1, gid, 256);
-            }
+fn _cp_restore_link(dirfd, name, st, display): i64 {
+    var failed: i64 = 0;
+    if ((_cp_pres & CP_PRES_OWNER) != 0 && K_HAVE_CHOWN == 1) {
+        var uid = load64(st + FS_STAT_UID) & 4294967295;
+        var gid = load64(st + FS_STAT_GID) & 4294967295;
+        # 256 = AT_SYMLINK_NOFOLLOW: the LINK's ownership, not the target's.
+        var cr = k_fchownat(dirfd, name, uid, gid, 256);
+        if (cr != 0) {
+            k_fchownat(dirfd, name, 0 - 1, gid, 256);
+            if (_cp_owner_refused(display, 0 - cr) == 1) { failed = 1; }
         }
     }
-    if ((preserve & CP_PRES_TIMES) != 0) {
-        if (K_HAVE_UTIMES == 1) {
-            var ts[32];
-            store64(&ts + 0,  load64(src_st + 72));
-            store64(&ts + 8,  load64(src_st + 80));
-            store64(&ts + 16, load64(src_st + 88));
-            store64(&ts + 24, load64(src_st + 96));
-            fs_utimensat(dst_dirfd, dst_name, &ts, 256);
+    if ((_cp_pres & CP_PRES_TIMES) != 0 && K_HAVE_UTIMES == 1) {
+        var ts[32];
+        _cp_times(st, &ts);
+        var tr = fs_utimensat(dirfd, name, &ts, 256);
+        if (tr != 0) {
+            if (_cp_not_preserved("times", display, 0 - tr) == 1) { failed = 1; }
         }
     }
+    if (failed == 1) { return 0 - 1; }
     return 0;
 }
 
-# Copy a symlink: read its target text, recreate at the destination
-# under the same name. fd-based to keep TOCTOU windows tight.
+# The mode a destination FILE is to have, before the umask.
 #
-# ⚠ SYMLINKS THEMSELVES GET HARD-LINKED under `--preserve=links`, and that is not
-# a corner nobody hits — `ln -s t s1; ln s1 s2` is two names for one symlink
-# inode, and GNU reproduces it as two names for one destination symlink inode
-# (measured: both destination names come back with `st_nlink 2`). `src_st` is
-# here for that: the caller has already stat'd the entry, and this needs its
-# (dev, ino) for the same map the regular-file path uses.
-fn _cp_symlink_at(src_dirfd, src_name, src_display, dst_dirfd, dst_name, dst_display, force, verbose, src_st,
-  preserve): i64 {
-    # ⛔ `-n` AND `-i` NEVER REACHED A SYMLINK (1.6.16): this arm only unlinked
-    # under `-f` and otherwise let `symlinkat` fail with EEXIST, so `cp -Rn` and
-    # `cp -Ri` reported an error on an existing destination link where GNU skips
-    # it or asks. The same order as the file paths: `-n`, then `-i`, then `-f`.
-    var sdst_probe[144];
-    var sdst_exists: i64 = 0;
-    if (fs_fstatat(dst_dirfd, dst_name, &sdst_probe, 256) == 0) {
-        sdst_exists = 1;
-        if (_cp_guard_created(&sdst_probe, dst_display, src_display) == 1) { return 0 - 17; }
-        if (_cp_noclobber == 1) { return 0; }
-        if (_cp_interactive == 1) {
-            if (_cp_prompt(dst_display) == 0) {
-                _cp_declined = 1;
-                return 0;
-            }
-            force = 1;                 # an accepted overwrite replaces the link
+# ⛔ NEVER THE SET-ID OR STICKY BITS. `_cp_restore_fd` puts them back at the end, and only when the
+# ownership they depend on was preserved: until then the destination would be a set-user-ID file owned
+# by whoever is copying, its bytes still being written. ⚠ Without `--preserve=mode` they are not wanted
+# at all, and the kernel keeps S_ISVTX on a create: a plain `cp` of a 1755 file made a 1755 one, where
+# GNU makes 755.
+#
+# ⚠ DIRECTORIES ARE NOT MASKED, and that is measured: `cp -R` of a 1777
+# directory keeps the sticky bit under GNU — see `_cp_dir_perms`.
+fn _cp_create_mode(src_st): i64 {
+    # `--no-preserve=mode`: GNU's default for a new file, 0666 under the umask.
+    if ((_cp_pres & CP_PRES_NOMODE) != 0) { return 0o666; }
+    return fs_perms(src_st) & 0o777;
+}
+
+# ── One destination that is not a directory ──
+#
+# ⛔ EVERY FILE, LINK AND SPECIAL FILE `cp` OR `mv` MAKES IS MADE BY `_cp_make` (1.9.5). A command-line
+# operand, an entry of a `-R` walk, a symlink operand and a move across file systems each had a copy of
+# their own, and the copies disagreed: over whether `-n`, `-i` and `-b` were asked, over what counted
+# as the same file, over what a failure took away. The order is the same for all of them now:
+#
+#   look at the destination → -n → the same file? → made by this command? → -i → a directory? → -f, -b
+#   → open the source → back up → make the destination → copy → metadata → close → put it in place
+#
+# Nothing at the destination is touched before the source is open and known to be the file that was
+# asked about, and a failure takes away only what `_cp_make` made and puts the backup back.
+
+enum CpKind {
+    CP_K_DATA = 0;          # bytes: a regular file, or anything at all that is read without -R
+    CP_K_LINK = 1;          # a symlink copied as a symlink
+    CP_K_NODE = 2;          # a FIFO, a socket or a device, made anew
+}
+
+enum CpHow {
+    CP_NEW     = 0;         # nothing is there: created, and never over anything
+    CP_INPLACE = 1;         # written into the file that is there, `cp`'s ordinary overwrite
+    CP_REPLACE = 2;         # made beside it and renamed over it
+    CP_BACKUP  = 3;         # what is there is moved aside first
+    CP_SKIP    = 4;         # nothing to do, and no error
+    CP_REFUSED = 5;         # not to be done, and said so
+}
+
+fn _cp_kind(st): i64 {
+    if (fs_is_lnk(st) == 1) { return CP_K_LINK; }
+    if (fs_is_reg(st) == 1) { return CP_K_DATA; }
+    if (_cp_recursive == 1) { return CP_K_NODE; }
+    if (_cp_moving == 1) { return CP_K_NODE; }
+    return CP_K_DATA;
+}
+
+# The name a replacement is made under until it is renamed into place: `.kriya-tmp-PID-N` beside `name`.
+var _cp_tmp[2];
+var _cp_tmp_n: i64 = 0;
+fn _cp_tmp_name(name): i64 {
+    var at = path_basename_ptr(name) - name;
+    var b[64];
+    memcpy(&b, ".kriya-tmp-", 11);
+    var n: i64 = 11;
+    n = n + str_u64_digits(sys_getpid(), 10, 0, &b + n);
+    store8(&b + n, 45);
+    n = n + 1;
+    n = n + str_u64_digits(_cp_tmp_n, 10, 0, &b + n);
+    _cp_tmp_n = _cp_tmp_n + 1;
+    _fs_put(&_cp_tmp, 0, name, at);
+    return _fs_put(&_cp_tmp, at, &b, n);
+}
+
+# The text of the symlink being copied: one buffer, not 4 KiB a link that nothing gave back.
+var _cp_text = 0;
+
+fn _cp_replaced(sdisp): i64 {
+    _cp_say("skipping file ", sdisp, ", as it was replaced while being copied", 0, "", 0);
+    return 0 - 116;                                        # ESTALE
+}
+
+# Open the source, or read the symlink that it is. A descriptor for CP_K_DATA, 0 for the others, or
+# -errno once reported.
+# ⛔ THE FILE OPENED HAS TO BE THE FILE EXAMINED (1.9.5): its mode, owner and type were read from a name,
+# and the name was then opened. Another file put there in between was copied under them, a private one
+# into a copy anyone could read. ⚠ `follow` 0 opens with O_NOFOLLOW besides (CVE-2026-35359 in uutils).
+fn _cp_source(kind, sfd, sname, sdisp, st, follow): i64 {
+    if (kind == CP_K_NODE) { return 0; }
+    if (kind == CP_K_LINK) {
+        if (_cp_text == 0) { _cp_text = alloc(4097); }
+        var n = fs_readlinkat(sfd, sname, _cp_text, 4096);
+        if (n < 0) {
+            _cp_report(sdisp, 0 - n);
+            return n;
+        }
+        store8(_cp_text + n, 0);
+        return 0;
+    }
+    var flags = FS_O_CLOEXEC;
+    if (follow == 0) { flags = flags | FS_O_NOFOLLOW; }
+    var fd = wk_openat(sfd, sname, flags, 0);
+    if (fd < 0) {
+        _cp_report(sdisp, 0 - fd);
+        return fd;
+    }
+    if (K_HAVE_ATFAMILY == 1) {                            # agnos has no fstat to ask
+        var now[144];
+        var same: i64 = 0;
+        if (fs_fstatat(fd, "", &now, 4096) == 0) { same = fs_same_file(&now, st); }
+        if (same == 0) {
+            fs_close(fd);
+            return _cp_replaced(sdisp);
         }
     }
-    if (_cp_links != 0) {
-        var lslot = fs_inoset_find(_cp_links, fs_dev(src_st), fs_ino(src_st));
-        if (lslot != 0) {
-            var llr = _cp_link_master(fs_inoset_data(lslot), dst_display, force);
-            if (llr != 0) { return llr; }
-            if (verbose == 1) { _cp_verbose(src_display, dst_display); }
-            return 0;
-        }
-    }
-    var link_buf = alloc(4096);
-    var n = fs_readlinkat(src_dirfd, src_name, link_buf, 4095);
-    if (n < 0) {
-        _cp_report(src_display, 0 - n);
-        return n;
-    }
-    store8(link_buf + n, 0);
+    return fd;
+}
 
-    if (sdst_exists == 1) {
-        if (force == 1) { fs_unlinkat(dst_dirfd, dst_name, 0); }
+# Create `name`, which must not be there: a second name for the first copy when `master` is not 0, or
+# the thing `kind` says. A descriptor for CP_K_DATA, 0 for the others, or -errno.
+fn _cp_create(kind, master, dfd, name, st, mode): i64 {
+    if (master != 0) { return fs_linkat(0 - 100, master + CP_LK_PATH, dfd, name, 0); }
+    if (kind == CP_K_LINK) { return fs_symlinkat(_cp_text, dfd, name); }
+    if (kind == CP_K_NODE) {
+        return fs_mknodat(dfd, name, (load64(st + FS_STAT_MODE) & FS_S_IFMT) | mode, fs_rdev(st));
     }
+    return wk_openat(dfd, name, FS_O_WRONLY | FS_O_CREAT | FS_O_EXCL | FS_O_NOFOLLOW | FS_O_CLOEXEC, mode);
+}
 
-    var r = fs_symlinkat(link_buf, dst_dirfd, dst_name);
-    if (r != 0) {
-        _cp_report(dst_display, 0 - r);
-        return r;
-    }
-    # ⚠ follow = 0: this function is reached only when the policy did NOT follow
-    # (a followed symlink is classified as whatever it points at), so the link
-    # count is the whole gate here.
-    _cp_symlink_meta(dst_dirfd, dst_name, src_st, preserve);
-    if (_cp_links_track(0, src_st) == 1) { _cp_links_record(src_st, dst_display); }
-    var smade[144];
-    if (fs_fstatat(dst_dirfd, dst_name, &smade, 256) == 0) { _cp_created_record(&smade); }
-    if (verbose == 1) { _cp_verbose(src_display, dst_display); }
+# A new file's group and other bits, withheld until the owner was the final one (`mode`), and
+# not put back by `_cp_restore_fd`, which does it for `--preserve=mode`.
+fn _cp_widen(fd, want, mode, display): i64 {
+    if ((_cp_pres & CP_PRES_MODE) != 0) { return 0; }
+    var u = _cp_umask();
+    var final = want - (want & u);
+    if (final == mode - (mode & u)) { return 0; }
+    var r = fs_fd_chmod(fd, final);
+    if (r != 0) { return _cp_not_preserved("permissions", display, 0 - r); }
     return 0;
 }
 
-# fd-based regular-file copy used during recursion. Source is opened
-# from the parent dirfd; destination is opened with O_NOFOLLOW per
-# ADR 0003 (under -f, an existing dest symlink is unlinked first).
-# `follow` carries the lstat-vs-stat decision from the caller:
-# follow=0 means the source was classified via lstat (POLICY_P/H in-walk)
-# so we must open with O_NOFOLLOW to close the TOCTOU window where the
-# entry could be swapped for a symlink between classify and open
-# (M8 mitigation, see CVE-2026-35359 in uutils-coreutils).
-fn _cp_file_at(src_dirfd, src_name, src_display, dst_dirfd, dst_name, dst_display, force, interactive, preserve,
-  verbose, src_st, follow): i64 {
-    var src_open_flags: i64 = 0;
-    if (follow == 0) { src_open_flags = FS_O_NOFOLLOW; }
-    var src_fd = wk_openat(src_dirfd, src_name, src_open_flags, 0);
-    if (src_fd < 0) {
-        _cp_report(src_display, 0 - src_fd);
-        return src_fd;
+# The metadata of a node just made at `name`. ⚠ Through an O_PATH descriptor: opening a FIFO to read it
+# waits for a writer, and naming it again could reach another file by then.
+fn _cp_restore_node(dfd, name, st, want, mode, display): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var fd = wk_openat(dfd, name, FS_O_PATH | FS_O_NOFOLLOW | FS_O_CLOEXEC, 0);
+    if (fd < 0) { return _cp_not_preserved("permissions", display, 0 - fd); }
+    var now[144];
+    var r: i64 = 0;
+    if (fs_fstatat(fd, "", &now, 4096) == 0) {
+        if ((load64(&now + FS_STAT_MODE) & FS_S_IFMT) == (load64(st + FS_STAT_MODE) & FS_S_IFMT)) {
+            r = _cp_restore_fd(fd, 0 - 1, st, display);
+            if (_cp_widen(fd, want, mode, display) != 0) { r = 0 - 1; }
+        }
+    }
+    fs_close(fd);
+    return r;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+}
+
+# Say that the destination could not be made: the link, the file, or the one `-f` meant to replace.
+fn _cp_make_failed(master, forced, ddisp, errno): i64 {
+    if (master != 0) {
+        # ⚠ `mv` then copies instead, so there is nothing to say (`_cp_copy_as`).
+        if (_cp_moving == 1) { return 0; }
+        return _cp_say("cannot create hard link ", ddisp, " to ", master + CP_LK_PATH, "", errno);
+    }
+    if (forced == 1) { return _cp_say("cannot remove ", ddisp, "", 0, "", errno); }
+    return _cp_report(ddisp, errno);
+}
+
+# Make the destination `dname` in `dfd`, the way `how` says, from the open source `rfd` (or `_cp_text`,
+# or `st` alone; or as a link to `master`). 0; 1 when it is made and an attribute asked for is not on it;
+# or -errno, reported, with nothing of ours left behind.
+fn _cp_make(kind, how, master, rfd, sdisp, dfd, dname, ddisp, st, follow, top): i64 {
+    var want = _cp_create_mode(st);
+    # ⛔ PRIVATE UNTIL THE OWNER IS RIGHT, FROM THE CREATING CALL ON (1.9.5). Until the chown the file is
+    # owned by whoever runs `cp`, in that user's group, and a 0640 file of another group was readable by
+    # that group for the whole copy. Narrowing it right after the open was too late: a descriptor
+    # opened in between reads everything written later. ⚠ Not on agnos, where nothing could give the bits
+    # back: it has no chmod, and no owners either.
+    var mode = want;
+    if ((_cp_pres & CP_PRES_OWNER) != 0 && K_HAVE_CHMOD == 1) { mode = want & 0o700; }
+    var at = dname;
+    var fd: i64 = 0;
+    var forced: i64 = 0;
+    if (how == CP_INPLACE) {
+        # ⛔ No O_CREAT: the file is there, and one that has gone is made with O_EXCL below.
+        var oflags = FS_O_WRONLY | FS_O_TRUNC | FS_O_CLOEXEC;
+        if (top == 0) { oflags = oflags | FS_O_NOFOLLOW; }
+        fd = wk_openat(dfd, dname, oflags, 0);
+        if (fs_absent(fd) == 1) {
+            how = CP_NEW;
+        } elif (fd < 0) {
+            # ⛔ `-f` REPLACES A DESTINATION IT CANNOT OPEN (1.6.13, ADR 0021): a read-only file in a
+            # writable directory, or a running executable (ETXTBSY). Never a directory.
+            if (_cp_force == 0 || fd == (0 - 21)) {
+                _cp_report(ddisp, 0 - fd);
+                return fd;
+            }
+            how = CP_REPLACE;
+            forced = 1;
+        }
+    }
+    if (how != CP_INPLACE) {
+        if (how == CP_REPLACE) { at = _cp_tmp_name(dname); }
+        fd = _cp_create(kind, master, dfd, at, st, mode);
+        var tries: i64 = 0;
+        while (how == CP_REPLACE && fd == (0 - 17) && tries < 1000) {
+            at = _cp_tmp_name(dname);
+            fd = _cp_create(kind, master, dfd, at, st, mode);
+            tries = tries + 1;
+        }
+        if (fd < 0) {
+            _cp_make_failed(master, forced, ddisp, 0 - fd);
+            return fd;
+        }
     }
 
-    # ⛔ THE RECURSIVE PATH USED TO CLOBBER UNCONDITIONALLY. It opened the
-    # destination with O_TRUNC and never asked, so `cp -i -R src dst` overwrote
-    # without a single prompt (verified under a real pty: GNU asks, kriya did
-    # not), and `cp -R src dst` with no `-f` silently replaced existing files —
-    # while the NON-recursive `_cp_one` right above has always refused that
-    # without `-f`. cp was inconsistent with itself, and the recursive half was
-    # the one contradicting CLAUDE.md's "no silent file overwrites without -f".
-    var dst_probe[144];
-    var dpr = fs_fstatat(dst_dirfd, dst_name, &dst_probe, 256);   # AT_SYMLINK_NOFOLLOW
-    var dst_existed: i64 = 0;
-    if (dpr == 0) { dst_existed = 1; }
-    if (dpr == 0) {
-        if (_cp_guard_created(&dst_probe, dst_display, src_display) == 1) {
-            fs_close(src_fd);
-            return 0 - 17;
-        }
-        # The same order as `_cp_one`: `-n`, then `-i`, then `-f` (ADR 0024).
-        if (_cp_noclobber == 1) {
-            fs_close(src_fd);
-            return 0;
-        }
-        if (interactive == 1) {
-            if (_cp_prompt(dst_display) == 0) {
-                fs_close(src_fd);
-                _cp_declined = 1;
-                return 0;                    # declined: not an error, but exit 1
-            }
-        } else {
-            if (force == 0) {
-                # ⭐ Same rule in the `-R` walk: a backup makes room, so it does
-                # not need `-f` to do it.
-                if (backup_control() == BACKUP_NONE) {
-                    fs_close(src_fd);
-                    _cp_report(dst_display, 17);     # EEXIST
-                    return 0 - 17;
+    var r: i64 = 0;
+    var attr: i64 = 0;
+    var made[144];                                         # what was made, once `known`
+    var known: i64 = 0;
+    if (kind == CP_K_DATA && master == 0) {
+        var narrowed: i64 = 0 - 1;
+        if (how == CP_INPLACE && (_cp_pres & CP_PRES_MODE) != 0 && (_cp_pres & CP_PRES_OWNER) != 0) {
+            # The same for a file that is there, when it is to have the source's mode at the end.
+            if (fs_fstatat(fd, "", &made, 4096) == 0) {
+                if ((fs_perms(&made) & 0o077) != 0 && fs_is_reg(&made) == 1) {
+                    narrowed = fs_perms(&made) & 0o777;
+                    k_fchmod(fd, narrowed & 0o700);
                 }
             }
         }
-        # ⭐ THE BACKUP GOES HERE: after the rules that decide WHETHER the
-        # destination may be replaced, and before it is opened. ⛔ It is a
-        # RENAME, so the destination stops existing and the `O_CREAT|O_TRUNC`
-        # below creates a fresh inode — which is GNU's behaviour, measured by
-        # inode, and the reason a hard link to the old destination follows the
-        # BACKUP rather than the new file.
-        #
-        # ⚠ A failed backup does NOT proceed to overwrite. Losing the old
-        # destination is the one outcome `-b` exists to prevent, so a rename
-        # failure aborts this operand rather than clobbering it anyway.
-        if (backup_control() != BACKUP_NONE) {
-            var bkr = backup_make(dst_display);
-            if (bkr != 0) {
-                fs_close(src_fd);
-                _cp_report(dst_display, 0 - bkr);
-                return bkr;
+        r = _cp_contents(rfd, fd, st, sdisp, ddisp);
+        if (r == 0) {
+            attr = _cp_restore_fd(fd, rfd, st, ddisp);
+            if (how != CP_INPLACE) {
+                if (_cp_widen(fd, want, mode, ddisp) != 0) { attr = 0 - 1; }
+            }
+        } elif (narrowed >= 0) {
+            k_fchmod(fd, narrowed);
+        }
+        if (fs_fstatat(fd, "", &made, 4096) == 0) { known = 1; }
+        # ⛔ THE LAST WORD ON WHETHER THE BYTES ARRIVED IS `close`'S (1.9.5): NFS and a file system over
+        # its quota report the failure there, and it was not looked at, so `mv` deleted the source of a
+        # copy that was not on the disk. ⚠ EINTR is not one: the descriptor is closed.
+        var cr = fs_close(fd);
+        if (r == 0 && cr < 0 && cr != (0 - 4)) {
+            _cp_report(ddisp, 0 - cr);
+            r = cr;
+        }
+    } else {
+        if (fs_lstat_at(dfd, at, &made) == 0) { known = 1; }
+        if (master == 0) {
+            if (kind == CP_K_LINK) { attr = _cp_restore_link(dfd, at, st, ddisp); }
+            else { attr = _cp_restore_node(dfd, at, st, want, mode, ddisp); }
+        } elif (known == 1) {
+            # ⛔ A LINK TO THE FIRST COPY, OR TO WHATEVER HAS ITS PATH NOW (1.9.5): a later operand can have
+            # moved that file aside with `-b`, and someone else can have swapped a directory on the way.
+            if (fs_dev(&made) != load64(master + CP_LK_DEV) || fs_ino(&made) != load64(master + CP_LK_INO)) {
+                r = 0 - 116;                               # ESTALE: `_cp_copy_as` copies instead
             }
         }
     }
 
-    # ⭐ A NAME WHOSE INODE IS ALREADY IN THE MAP BECOMES A LINK. Placed after the
-    # overwrite checks above and before the destination is opened, so the
-    # existing-destination rules decide WHETHER, and this decides HOW.
-    #
-    # ⚠ The destination side goes through `dst_display` and AT_FDCWD rather than
-    # (`dst_dirfd`, `dst_name`) — see `_cp_link_master`. The source fd opened
-    # above is closed on this path; it was opened before the probe and there is
-    # no ordering that avoids that without duplicating the probe.
+    if (r == 0 && how == CP_REPLACE) {
+        r = fs_renameat(dfd, at, dfd, dname);
+        if (r != 0) { _cp_report(ddisp, 0 - r); }
+        # ⚠ rename(2) does nothing at all, and says 0, when both names are the same file.
+        elif (master != 0) { fs_unlinkat(dfd, at, 0); }
+    }
+    if (r != 0) {
+        # ⛔ ONLY WHAT WAS MADE HERE IS TAKEN AWAY (1.9.5). A copy that failed unlinked the destination
+        # whatever it was: a device node, a symlink written through, one name of a hard-linked file.
+        if (how != CP_INPLACE && known == 1) {
+            var there[144];
+            if (fs_lstat_at(dfd, at, &there) == 0) {
+                if (fs_same_file(&there, &made) == 1) { fs_unlinkat(dfd, at, 0); }
+            }
+        }
+        return r;
+    }
+
+    if (known == 1) {
+        if (master == 0) {
+            if (_cp_links_track(follow, st) == 1) { _cp_links_record(st, &made, ddisp); }
+        }
+        var old: i64 = 0;
+        if (how == CP_INPLACE) { old = 1; }
+        _cp_note_made(dfd, dname, &made, old);
+    }
+    # ⚠ GNU says `removed` first when it removes a name before copying, and last when an open or a link
+    # failed over it.
+    var says: i64 = 0;
+    if (how == CP_REPLACE && _cp_moving == 0) {
+        says = 1;
+        if (forced == 1 || master != 0) { says = 2; }
+    }
+    if (says == 1) { _cp_verbose_removed(ddisp); }
+    _cp_verbose(sdisp, ddisp);
+    if (says == 2) { _cp_verbose_removed(ddisp); }
+    if (attr != 0) { return 1; }
+    return 0;
+}
+
+# Move the destination aside for `sname`, under the resolved control. 0, or -errno once reported.
+fn _cp_back_up(sfd, sname, sdisp, dfd, dname, ddisp): i64 {
+    var own[144];
+    var src_st: i64 = 0;
+    if (backup_named_like(dname, sname) == 1) {
+        if (fs_lstat_at(sfd, sname, &own) == 0) { src_st = &own; }
+    }
+    var b = backup_make(dfd, dname, src_st);
+    if (b == BACKUP_IS_SOURCE) {
+        var tail = " not copied";
+        if (_cp_moving == 1) { tail = " not moved"; }
+        _cp_say("backing up ", ddisp, " might destroy source;  ", sdisp, tail, 0);
+        return 0 - 17;
+    }
+    if (b == BACKUP_IS_OURS) {
+        var left = " not copied";
+        if (_cp_moving == 1) { left = " not moved"; }
+        _cp_say("backing up ", ddisp, " would overwrite a file just created;  ", sdisp, left, 0);
+        return 0 - 17;
+    }
+    if (b != 0) { _cp_say("cannot back up ", ddisp, "", 0, "", 0 - b); }
+    return b;
+}
+
+fn _cp_put_back(ddisp): i64 {
+    var r = backup_undo();
+    if (r != 0) { _cp_say("cannot put back the backup of ", ddisp, "", 0, "", 0 - r); }
+    return r;
+}
+
+# Copy the source to `dname` as `how` says: `_cp_entry` has decided it, or `mv` has. 0; 1 when an
+# attribute asked for is not on the copy; or -errno, reported, with the destination as it was.
+fn _cp_copy_as(kind, how, sfd, sname, sdisp, dfd, dname, ddisp, st, follow, top): i64 {
+    # ⭐ A NAME ALREADY COPIED UNDER THIS INODE BECOMES A LINK, NOT A SECOND COPY.
+    # This comes after the overwrite rules deliberately: `--preserve=links` decides
+    # HOW the destination is made, never WHETHER it may be made.
+    var master: i64 = 0;
+    var slot: i64 = 0;
     if (_cp_links != 0) {
-        var lslot = fs_inoset_find(_cp_links, fs_dev(src_st), fs_ino(src_st));
-        if (lslot != 0) {
-            fs_close(src_fd);
-            var llr = _cp_link_master(fs_inoset_data(lslot), dst_display, dst_existed);
-            if (llr != 0) { return llr; }
-            if (verbose == 1) { _cp_verbose(src_display, dst_display); }
-            return 0;
-        }
+        slot = fs_inoset_find(_cp_links, fs_dev(st), fs_ino(st));
+        master = _cp_first_copy(slot, st);
     }
-
-    var perms = _cp_create_mode(src_st, preserve);
-    # O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW — O_NOFOLLOW is per-arch (see fs.cyr).
-    var dst_flags = FS_O_WRONLY | FS_O_CREAT | FS_O_TRUNC | FS_O_NOFOLLOW;
-    var dst_fd = wk_openat(dst_dirfd, dst_name, dst_flags, perms);
-    # ⭐ ONE RULE FOR EVERY FAILED OPEN UNDER `-f` (1.6.13). This arm used to
-    # retry ELOOP alone — the destination was a symlink O_NOFOLLOW refused — and
-    # that case is still here, now beside the read-only file and the busy binary
-    # GNU's `--force` also replaces (`_cp_force_retries`, ADR 0021). ⚠ The retry
-    # is `O_CREAT | O_EXCL | O_NOFOLLOW`: the old one re-used O_TRUNC, so a name
-    # that reappeared between the unlink and the open was opened, not refused.
-    var removed: i64 = 0;
-    if (dst_fd < 0) {
-        var derrno = 0 - dst_fd;
-        if (_cp_force_retries(force, dst_existed, derrno) == 1) {
-            var ur = fs_unlinkat(dst_dirfd, dst_name, 0);
-            if (ur == 0) { removed = 1; }
-            if (ur != 0) {
-                if ((0 - ur) != 2) {
-                    fs_close(src_fd);
-                    _cp_report_cannot_remove(dst_display, 0 - ur);
-                    return ur;
-                }
-            }
-            dst_fd = wk_openat(dst_dirfd, dst_name, FS_O_WRONLY | FS_O_CREAT | FS_O_EXCL | FS_O_NOFOLLOW, perms);
-        }
-        if (dst_fd < 0) {
-            fs_close(src_fd);
-            _cp_report(dst_display, 0 - dst_fd);
-            if (removed == 1) { if (verbose == 1) { _cp_verbose_removed(dst_display); } }
-            return dst_fd;
-        }
+    var rfd: i64 = 0;
+    if (master == 0) {
+        rfd = _cp_source(kind, sfd, sname, sdisp, st, follow);
+        if (rfd < 0) { return rfd; }
+    } elif (how == CP_INPLACE) {
+        how = CP_REPLACE;                                  # a link is a new name, not something to write
     }
-
-    # ⛔ THE SAME WINDOW THE DIRECTORY WITHHOLD CLOSES, ON THE FILE ITSELF, AND
-    # IT IS OPEN EXACTLY WHEN OWNERSHIP IS BEING PRESERVED. Until the `fchown`
-    # in `_cp_restore_fd` lands, the destination is owned by whoever ran `cp` —
-    # so a 0777 source copied with `-p` spends the whole write group- and
-    # other-readable under an owner it is not supposed to end up with.
-    #
-    # ⚠ MEASURED, and the condition is narrower than it looks. Polling `stat`
-    # against a 300 MB copy at umask 000, source 0777:
-    #
-    #     cp big out                       during 0777   final 0777
-    #     cp -p big out                    during 0700   final 0777
-    #     cp --preserve=mode big out       during 0777   final 0777
-    #     cp --preserve=ownership big out  during 0700   final 0777
-    #
-    # GNU withholds for OWNERSHIP and for nothing else — `--preserve=mode` alone
-    # opens no window, because no chown is coming and the file is already owned
-    # by the only person it will ever belong to.
-    #
-    # ⚠ The final mode is read back from the kernel rather than computed, for the
-    # reason the directory path gives: `open(O_CREAT)` has already applied the
-    # umask, and an existing destination under `-f` keeps its own mode. Reading
-    # it means the restore puts back what would have stood anyway, in both cases.
-    var file_restore_mode: i64 = 0;
-    if ((preserve & CP_PRES_OWNER) != 0) {
-        var fmade[144];
-        if (fs_fstatat(dst_fd, "", &fmade, 4096) == 0) {              # AT_EMPTY_PATH
-            var fmode = fs_perms(&fmade) & 0o7777;
-            var fwork = fmode & 0o700;
-            if (fwork != fmode) {
-                if (k_fchmod(dst_fd, fwork) == 0) {
-                    if ((preserve & CP_PRES_MODE) == 0) { file_restore_mode = fmode; }
-                }
-            }
-        }
+    var backed: i64 = 0;
+    var r: i64 = 0;
+    if (how == CP_BACKUP) {
+        # ⭐ RENAMED ASIDE, so what follows makes a fresh inode — which is GNU's behaviour, measured by
+        # inode, and the reason a hard link to the old destination follows the BACKUP. ⚠ A failed
+        # backup does NOT proceed to overwrite.
+        r = _cp_back_up(sfd, sname, sdisp, dfd, dname, ddisp);
+        how = CP_NEW;
+        backed = 1;
     }
-
-    var r = _cp_copy_loop(src_fd, dst_fd, src_display, dst_display);
-
-    var restore_failed: i64 = 0;
     if (r == 0) {
-        if (_cp_restore_fd(dst_fd, src_fd, src_st, preserve, dst_display, src_display) != 0) {
-            restore_failed = 1;
+        r = _cp_make(kind, how, master, rfd, sdisp, dfd, dname, ddisp, st, follow, top);
+        # ⚠ A FAILED LINK IS A FAILED COPY for `cp`, not a quiet fallback to an independent copy (ADR 0012).
+        # `mv` was asked for no links, and vfat has none: there a copy is what a move can do. ⚠ A
+        # first copy that is no longer at its path was never a failed link.
+        var again: i64 = 0;
+        if (r < 0 && master != 0) {
+            if (_cp_moving == 1 || r == (0 - 116)) { again = 1; }
         }
+        if (again == 1) {
+            store64(slot + FS_INOSET_S_DATA, 0);
+            master = 0;
+            rfd = _cp_source(kind, sfd, sname, sdisp, st, follow);
+            r = rfd;
+            if (rfd >= 0) {
+                r = _cp_make(kind, how, 0, rfd, sdisp, dfd, dname, ddisp, st, follow, top);
+            }
+        }
+        if (r < 0 && backed == 1) { _cp_put_back(ddisp); }
     }
-    # ⚠ Runs whether or not the copy succeeded, and whether or not the restore
-    # above did: a half-written file left at 0700 when the user asked for 0777 is
-    # a mode nobody chose. Unreachable under `--preserve=mode`, which owns the
-    # last word there.
-    if (file_restore_mode != 0) { k_fchmod(dst_fd, file_restore_mode); }
-
-    fs_close(src_fd);
-    fs_close(dst_fd);
-
-    if (r != 0) {
-        fs_unlinkat(dst_dirfd, dst_name, 0);
-        if (removed == 1) { if (verbose == 1) { _cp_verbose_removed(dst_display); } }
-        return r;
-    }
-
-    # `follow` is the caller's `_cp_should_follow(policy, 0)` — 1 only under -L,
-    # which is exactly where a link count of 1 stops being a sound filter.
-    if (_cp_links_track(follow, src_st) == 1) { _cp_links_record(src_st, dst_display); }
-
-    var made_st[144];
-    if (fs_fstatat(dst_dirfd, dst_name, &made_st, 0) == 0) { _cp_created_record(&made_st); }
-
-    if (verbose == 1) {
-        _cp_verbose(src_display, dst_display);
-        if (removed == 1) { _cp_verbose_removed(dst_display); }
-    }
-    if (restore_failed == 1) { return 0 - 5; }
-    return 0;
+    if (kind == CP_K_DATA && master == 0 && rfd >= 0) { fs_close(rfd); }
+    if (r >= 0 && master != 0 && _cp_moving == 1) { _cp_name_met(slot, st); }
+    return r;
 }
 
-# ⭐ THE COPY IS A LOOP SINCE 1.8.9, not a recursion: a stack guard stopped `cp -R` at 5,798
+# What to do about `dname`, which is there and is `dst` (its lstat): a CpHow.
+fn _cp_decide(kind, sfd, sname, sdisp, dfd, dname, ddisp, st, dst, follow, top): i64 {
+    var backs: i64 = 0;
+    if (backup_control() != BACKUP_NONE) { backs = 1; }
+    # An operand's destination that is a symlink is written through (ADR 0003); a backup moves the
+    # link itself.
+    var tgt[144];
+    var eff = dst;
+    if (top == 1 && kind == CP_K_DATA && backs == 0 && fs_is_lnk(dst) == 1) {
+        var tr = fs_fstatat(dfd, dname, &tgt, 0);
+        if (fs_absent(tr) == 1) {
+            # ⛔ WRITING THROUGH A DANGLING SYMLINK CREATES A FILE THE CALLER DID NOT NAME. GNU refuses,
+            # `-n` or not; `-b` rescues it, by moving the link aside.
+            _cp_say("not writing through dangling symlink ", ddisp, "", 0, "", 0);
+            return CP_REFUSED;
+        }
+        if (tr == 0) {
+            eff = &tgt;
+        } elif (_cp_force == 0 || tr != (0 - 40)) {        # ⚠ -f replaces a link that leads to itself (ELOOP)
+            _cp_report(ddisp, 0 - tr);
+            return CP_REFUSED;
+        }
+    }
+    if (_cp_noclobber == 1) { return CP_SKIP; }
+
+    # ⛔ Its own name, a symlink read through: `cp -b l l` made a file of `l` and left the link at `l~`.
+    if (backs == 1 && follow == 1 && fs_is_lnk(dst) == 1) {
+        if (fs_same_entry(sfd, sname, dfd, dname) == 1) {
+            _cp_say("", sdisp, " and ", ddisp, " are the same file", 0);
+            return CP_REFUSED;
+        }
+    }
+    # ⛔ THE SAME FILE, BY ANY NAME (1.9.5). The walk never asked: `cp -Rf s/. d` over a hard link of the
+    # source opened it with O_TRUNC, and both names were empty.
+    if (_cp_same(sdisp, st, ddisp, eff) == 1) {
+        var may: i64 = 0;
+        if (fs_same_entry(sfd, sname, dfd, dname) == 0) {
+            # Two names of one symlink: there is nothing to do, as GNU finds.
+            if (kind == CP_K_LINK && backs == 0) { return CP_SKIP; }
+            # A backup moves the other name aside, and the source stays. ⚠ Not when the source is a
+            # symlink that leads there: that is the destination's own name again.
+            may = backs;
+            if (follow == 1 && fs_is_lnk(dst) == 0) {
+                var own[144];
+                if (fs_lstat_at(sfd, sname, &own) != 0) { may = 0; }
+                elif (fs_is_lnk(&own) == 1) { may = 0; }
+            }
+        }
+        if (may == 0) {
+            _cp_say("", sdisp, " and ", ddisp, " are the same file", 0);
+            return CP_REFUSED;
+        }
+    } elif (kind == CP_K_LINK && backs == 0 && fs_is_lnk(dst) == 0) {
+        # ⛔ A LINK OVER THE FILE IT LEADS TO is that file gone and a link to itself (1.9.5).
+        var to[144];
+        if (fs_fstatat(sfd, sname, &to, 0) == 0) {
+            if (_cp_same(sdisp, &to, ddisp, dst) == 1) {
+                _cp_say("", sdisp, " and ", ddisp, " are the same file", 0);
+                return CP_REFUSED;
+            }
+        }
+    }
+
+    # ⛔ A FILE NEVER REPLACES A DIRECTORY, `-b` or not (1.9.5): a whole tree was moved to `f~`.
+    if (fs_is_dir(eff) == 1) {
+        _cp_report(ddisp, 21);
+        return CP_REFUSED;
+    }
+
+    # ⚠ BEFORE the -f / -i decision, exactly as GNU orders it: a just-created
+    # destination is refused outright and never prompted for.
+    # ⛔ Nor through a link it has just made: `cp -Pf a/k b/k d`, `a/k` a link to `../z`, wrote `b/k` into `z`.
+    if (eff != dst) {
+        if (_cp_ours(dfd, dname, dst) == 1) {
+            _cp_say("will not copy ", sdisp, " through just-created symlink ", ddisp, "", 0);
+            return CP_REFUSED;
+        }
+    }
+    if (_cp_just_made(dfd, dname, eff, sdisp, ddisp) == 1) { return CP_REFUSED; }
+
+    # `-i` asks, `-f` or no `-f`; only then does `-f` (or a backup) decide (ADR 0024).
+    var may_replace = _cp_force;
+    if (_cp_interactive == 1) {
+        if (ask(_cp_util, "overwrite", ddisp) == 0) {
+            _cp_declined = 1;
+            return CP_SKIP;
+        }
+        may_replace = 1;
+    }
+    # ⭐ `-b` IS ITSELF AN ANSWER TO "may I replace this?". kriya
+    # refuses a silent overwrite without `-f`, and a backup is not a
+    # silent overwrite — the old contents survive under a new name.
+    # ⚠ GNU needs no `-f` either.
+    if (backs == 1) { return CP_BACKUP; }
+    if (may_replace == 0) {
+        _cp_report(ddisp, 17);                             # EEXIST
+        return CP_REFUSED;
+    }
+    if (kind != CP_K_DATA) { return CP_REPLACE; }
+    # ⛔ A symlink met inside a -R walk is replaced, never written through (ADR 0003 rule 5).
+    if (top == 0 && fs_is_lnk(dst) == 1) { return CP_REPLACE; }
+    # ⛔ A FILE WITH OTHER NAMES IS NOT WRITTEN INTO when links are preserved (1.9.5): `cp -af new/. current/`
+    # rewrote every older snapshot that shared the file. GNU makes a new one too. ⚠ A plain `cp -f` does
+    # write in place, there as here.
+    if (_cp_ours(dfd, dname, eff) == 2) { return CP_REPLACE; }
+    if ((_cp_pres & CP_PRES_LINKS) != 0 && fs_nlink(eff) > 1 && fs_is_reg(eff) == 1) { return CP_REPLACE; }
+    return CP_INPLACE;
+}
+
+# Copy one source that is not a directory. `st` is what the caller examined it by, its stat when
+# `follow` is 1 and its lstat when that is 0. `top` is 1 for a command-line operand, and `fresh` 1 in a
+# directory `cp` has just made, where there is nothing to look for. 0, or negative once reported.
+fn _cp_entry(sfd, sname, sdisp, dfd, dname, ddisp, st, follow, top, fresh): i64 {
+    backup_begin();
+    var kind = _cp_kind(st);
+    var how = CP_NEW;
+    if (fresh == 0) {
+        var dst[144];
+        var dr = fs_lstat_at(dfd, dname, &dst);
+        if (dr == 0) {
+            how = _cp_decide(kind, sfd, sname, sdisp, dfd, dname, ddisp, st, &dst, follow, top);
+        } elif (fs_absent(dr) == 0) {
+            _cp_report(ddisp, 0 - dr);
+            return dr;
+        }
+    }
+    if (how == CP_SKIP) { return 0; }
+    if (how == CP_REFUSED) { return 0 - 17; }
+    var r = _cp_copy_as(kind, how, sfd, sname, sdisp, dfd, dname, ddisp, st, follow, top);
+    # ⚠ The bytes are on disk and the destination is correct; only an ATTRIBUTE
+    # could not be carried across. GNU reports and exits 1 without unwinding the
+    # copy, and so does this.
+    if (r == 1) { return 0 - 5; }
+    return r;
+}
+
+# ── A directory and everything under it ──
+#
+# ⭐ A LOOP SINCE 1.8.9, not a recursion: a stack guard stopped `cp -R` at 5,798
 # levels under 8 MiB, and the stack is no limit now. Each directory is a level of BOTH walks
 # (src/lib/walk.cyr), the source in `_cp_swk` and the destination in `_cp_dwk`, and they move in
-# step. Its state lives in the two walks' level slots, and its source stat in `_cp_lst`:
-#   source U0  the source path's length in `_cp_swk`'s path buffer
-#   source U1  1 once anything inside failed
-#   source U2  1 when it was pushed on the `-L` ancestor stack
-#   dest U0    the destination path's length in `_cp_dwk`'s path buffer
-#   dest U1    the mode to restore when cp widened a directory it made, else 0
-#   dest U2    1 when cp widened it
+# step. Its state lives in the two walks' level slots, and its source stat in `_cp_lst`.
 # The display paths are the walks' one path buffer each, where every entry's two paths used to be
-# joined and kept (164 MB at 8,000 levels). `_cp_enter` is the old function's top half and
-# `_cp_leave` its bottom half; the loop in `_cp_tree` is the recursion between them.
-#
-# `allow_follow` is 1 when we got here via a stat (policy said follow)
-# and 0 when we got here via lstat (real directory). Under follow, the
-# source open omits O_NOFOLLOW so a symlink-to-directory is honored.
-# Under no-follow, the source open uses O_NOFOLLOW so a swapped-in
-# symlink fails ELOOP per ADR 0003.
-enum CpSlot { CP_S_PLEN = 0, CP_S_FAILED = 1, CP_S_PUSHED = 2, CP_D_PLEN = 0, CP_D_RESTORE = 1, CP_D_WIDENED = 2, }
+# joined and kept (164 MB at 8,000 levels). `_cp_dir_enter` and `_cp_leave` are the two ends of a
+# directory, and `_cp_tree` is what happens between them.
+var _cp_swk = 0;
+var _cp_dwk = 0;
+enum CpSlot {
+    CP_S_PLEN = 0;          # source: the path's length in the walk's path buffer
+    CP_S_FAILED = 1;        # 1 once anything inside failed
+    CP_S_PUSHED = 2;        # 1 when it is on the `-L` ancestor stack
+    CP_D_PLEN = 0;          # destination: the path's length
+    CP_D_FINAL = 1;         # the mode to give a directory made here at the end, -1 for none
+    CP_D_MADE = 2;          # 1 when it was made here, so that nothing is in it yet
+}
 
-# The source directory's stat at each depth, kept for the restore at the level's end: one
+# The source directory's stat at each depth, kept for the metadata at the level's end: one
 # 144-byte buffer per depth, reused by every directory at that depth.
 var _cp_lst = 0;
 var _cp_lst_cap = 0;
@@ -1385,157 +1436,224 @@ fn _cp_level_st(depth): i64 {
     return b;
 }
 
-# Make, open and enter the destination and source directories as level `depth` of both walks.
-# 1 when entered; otherwise the failure, already reported, and nothing is left open. The paths
+# 1 when a symlink is followed: under -L everywhere, under -H only `top`, on the command line.
+#
+# Under it the source open omits O_NOFOLLOW so a symlink-to-directory is honored; otherwise a
+# swapped-in symlink fails ELOOP per ADR 0003.
+fn _cp_should_follow(top): i64 {
+    if (_cp_policy == CP_POLICY_L) { return 1; }
+    if (_cp_policy == CP_POLICY_H) { return top; }
+    return 0;
+}
+
+# 1 when the directory `src` (`st`) is, or is above, the directory `dst` is to be made in.
+#
+# ⛔ REFUSE TO COPY A DIRECTORY INTO ITSELF — THIS RECURSES FOREVER, AND IT IS A TYPO, NOT AN
+# EXOTIC INPUT. `cp -r dir dir/backup` used to descend into the copy it had just made, make
+# another, and descend again: measured at 12,188 directories created before the process
+# DUMPED CORE, with the half-built tree left on disk.
+# ⛔ BY INODE, WITH `..`, NOT BY COMPARING TEXT (1.9.5): `cp -R a link` with `link -> a/sub` shares no
+# prefix with `a`, and went all the way down.
+fn _cp_dir_holds(src, st, dst): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    # No device numbers there, and no descriptor to climb from: the two real paths.
+    var from = _cp_real(src, st, 0);
+    var to: i64 = 0 - 1;
+    var at[144];
+    if (k_stat(fs_parent_path(dst), &at) == 0) { to = _cp_real(fs_parent_path(dst), &at, 1); }
+    if (from < 0 || to < 0) { return path_is_under(fs_path_absolute(src), fs_path_absolute(dst)); }
+    return path_is_under(from, to);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var flags = FS_O_PATH | FS_O_DIRECTORY | FS_O_CLOEXEC;
+    var fd = fs_openat(0 - 100, fs_parent_path(dst), flags, 0);
+    var dev: i64 = 0 - 1;
+    var ino: i64 = 0 - 1;
+    var held: i64 = 0;
+    while (fd >= 0) {
+        var now[144];
+        var up: i64 = 0 - 1;
+        if (fs_fstatat(fd, "", &now, 4096) == 0) {
+            if (fs_same_file(&now, st) == 1) { held = 1; }
+            elif (fs_dev(&now) != dev || fs_ino(&now) != ino) { up = fs_openat(fd, "..", flags, 0); }
+            dev = fs_dev(&now);
+            ino = fs_ino(&now);
+        }
+        fs_close(fd);
+        fd = up;                                           # `/` is its own `..`
+    }
+    return held;
+    #endif
+}
+
+# Give the open destination directory its metadata, `src_fd` -1 without a source to read xattrs from.
+# 0, or -1 when that failed.
+fn _cp_dir_meta(depth, dst_fd, src_fd, st, ddisp): i64 {
+    var r = _cp_restore_fd(dst_fd, src_fd, st, ddisp);
+    var final = wk_u(_cp_dwk, depth, CP_D_FINAL);
+    if (final >= 0 && K_HAVE_CHMOD == 1) {
+        var cr = fs_fd_chmod(dst_fd, final);
+        if (cr != 0) {
+            _cp_report(ddisp, 0 - cr);
+            r = 0 - 1;
+        }
+    }
+    return r;
+}
+
+# The mode of a directory made here, before the umask.
+fn _cp_dir_perms(st): i64 {
+    # `--no-preserve=mode`: GNU's default for a new directory, 0777 — and the source's sticky bit.
+    if ((_cp_pres & CP_PRES_NOMODE) != 0) { return (fs_perms(st) & 0o1000) | 0o777; }
+    return fs_perms(st);
+}
+
+# The bits of `perms` that are WITHHELD until the directory is finished: group and other write, so that
+# nobody else can drop a file into it — and, when the owner is still to be set, their other bits too.
+# ⛔ From the mkdir on (1.9.5): they were taken off by a chmod after it.
+fn _cp_dir_held(perms): i64 {
+    if (K_HAVE_CHMOD == 0) { return 0; }                   # agnos: they could not be put back
+    if ((_cp_pres & CP_PRES_OWNER) != 0) { return perms & 0o077; }
+    return perms & 0o022;
+}
+
+# Have the directory `dname` in `dfd`: found or made. 1 made, 0 found, or negative once reported.
+fn _cp_dir_have(sfd, sname, sdisp, dfd, dname, ddisp, st, fresh): i64 {
+    backup_begin();
+    var there: i64 = 0;
+    if (fresh == 0) {
+        var dst[144];
+        var dr = fs_lstat_at(dfd, dname, &dst);
+        if (dr == 0) {
+            there = 1;
+        } elif (fs_absent(dr) == 0) {
+            _cp_report(ddisp, 0 - dr);
+            return dr;
+        }
+        if (there == 1 && _cp_moving == 1) {
+            # ⛔ `mv` never merges, and has made its backup: what is there appeared since.
+            _cp_report(ddisp, 17);
+            return 0 - 17;
+        }
+        if (there == 1 && fs_is_dir(&dst) == 0) {
+            # ⚠ A backup moves a file out of a directory's way, as GNU 9.12's does.
+            if (backup_control() == BACKUP_NONE) {
+                _cp_report(ddisp, 20);                     # ENOTDIR
+                return 0 - 20;
+            }
+            # ⛔ `cp -RL -b link .` moved the link aside and had no source left (1.9.5).
+            if (fs_same_entry(sfd, sname, dfd, dname) == 1) {
+                _cp_say("", sdisp, " and ", ddisp, " are the same file", 0);
+                return 0 - 17;
+            }
+            if (_cp_just_made(dfd, dname, &dst, sdisp, ddisp) == 1) { return 0 - 17; }
+            if (_cp_interactive == 1) {
+                if (ask(_cp_util, "overwrite", ddisp) == 0) {
+                    _cp_declined = 1;
+                    return 0 - 17;
+                }
+            }
+            var br = _cp_back_up(sfd, sname, sdisp, dfd, dname, ddisp);
+            if (br != 0) { return br; }
+            there = 0;
+        } elif (there == 1 && _cp_same(sdisp, st, ddisp, &dst) == 1) {
+            _cp_say("", sdisp, " and ", ddisp, " are the same file", 0);
+            return 0 - 17;
+        }
+        if (there == 1) { return 0; }
+    }
+
+    var perms = _cp_dir_perms(st);
+    var mr = fs_mkdirat(dfd, dname, perms - _cp_dir_held(perms));
+    if (mr != 0) {
+        _cp_report(ddisp, 0 - mr);
+        _cp_put_back(ddisp);
+        return mr;
+    }
+    if (_cp_moving == 0) { _cp_verbose(sdisp, ddisp); }
+    elif (_cp_loud == 1) {
+        k_write( 1, "created directory ", 18);
+        quote_put(1, ddisp);
+        k_write( 1, "\n", 1);
+    }
+    return 1;
+}
+
+# Make or find, open and enter the destination and source directories as level `depth` of both walks.
+# 0 when entered; otherwise the failure, already reported, and nothing is left open. The paths
 # are in the walks' path buffers.
 # ⚠ `splen` / `dplen` are the paths' lengths, from the caller: `strlen` on a path per directory is
 # the square of the depth in a deep chain.
-fn _cp_enter(src_dirfd, src_name, dst_dirfd, dst_name, policy, allow_follow, preserve, src_st,
-  depth, splen, dplen): i64 {
-    var src_display = wk_path(_cp_swk);
-    var dst_display = wk_path(_cp_dwk);
+fn _cp_dir_enter(sfd, sname, dfd, dname, follow, st, depth, splen, dplen, fresh): i64 {
+    var sdisp = wk_path(_cp_swk);
+    var ddisp = wk_path(_cp_dwk);
     # ⛔ THE DESTINATION IS CREATED BEFORE THE SOURCE IS OPENED, and the order is
     # GNU's rather than the obvious one. Measured on a source directory with no
     # owner READ — 0300, 0333, 0111 — GNU leaves `dst/sub` behind at
-    # `src & ~umask` (0300, 0311, 0111) and reports the error; kriya opened the
-    # source first, returned early, and left NOTHING. Both exit 1, so nothing is
-    # silently wrong either way, but a caller inspecting the tree after a partial
-    # copy sees a different shape, and the shape GNU leaves is the more useful
-    # one: the directory that could not be read is still visibly there.
-    #
-    # Ensure destination exists as a directory.
-    var perms = fs_perms(src_st);
-    # `--no-preserve=mode`: GNU's default for a new directory, 0777 under the umask.
-    if ((preserve & CP_PRES_NOMODE) != 0) { perms = 0o777; }
-    var mr = fs_mkdirat(dst_dirfd, dst_name, perms);
-    # ⭐ 1 only when THIS call created it. A destination directory that already
-    # existed is NOT ours to widen or to restore — measured, GNU leaves an
-    # existing `dst/sub` at 0777 and at 0700 alike, and fails on an existing
-    # 0500 exactly as kriya does. The withhold below applies to directories cp
-    # makes, and to nothing else.
-    var we_made_it: i64 = 0;
-    if (mr == 0) { we_made_it = 1; }
-    if (mr != 0) {
-        var derrno = 0 - mr;
-        if (derrno == 17) {
-            # Already exists — must be a directory.
-            var dst_check[144];
-            var dchk = fs_lstat_at(dst_dirfd, dst_name, &dst_check);
-            if (dchk != 0) {
-                _cp_report(dst_display, 0 - dchk);
-                return dchk;
-            }
-            if (fs_is_dir(&dst_check) == 0) {
-                _cp_report(dst_display, 20);  # ENOTDIR
-                return 0 - 20;
-            }
-        } else {
-            _cp_report(dst_display, derrno);
-            return mr;
-        }
-    }
+    # `src & ~umask` (0300, 0311, 0111) and reports the error. A caller inspecting the tree after a
+    # partial copy still sees the directory that could not be read.
+    var made = _cp_dir_have(sfd, sname, sdisp, dfd, dname, ddisp, st, fresh);
+    if (made < 0) { return made; }
 
     # ⛔ A DESTINATION DIRECTORY cp CAN WRITE INTO BUT NOT READ (1.6.13). Merging
     # into an existing 0300, 0311 or 0333 directory is exit 0 under GNU with every
-    # file copied, and was exit 1 here with none: this was `fs_opendir_nofollow`,
-    # which is O_RDONLY and needs the read bit that creating entries does not.
-    # `fs_opendir_dest` falls back to O_PATH on EACCES alone, so the common path
-    # still makes exactly the open it always made. ⭐ The same fallback fixes a
-    # directory cp MADE under a umask that strips owner read — `umask 0477` gives
-    # 0300 — which GNU copies in full (to 300/300/200) and kriya stopped at.
-    var dst_fd = wk_open(_cp_dwk, depth, dst_dirfd, dst_name, FS_O_DIRECTORY | FS_O_NOFOLLOW);
+    # file copied, and was exit 1 here with none: O_RDONLY needs the read bit
+    # that creating entries does not. `wk_open` falls back to O_PATH on EACCES alone.
+    var dst_fd = wk_open(_cp_dwk, depth, dfd, dname, FS_O_DIRECTORY | FS_O_NOFOLLOW);
     if (dst_fd < 0) {
-        _cp_report(dst_display, 0 - dst_fd);
+        _cp_report(ddisp, 0 - dst_fd);
         return dst_fd;
     }
-
-    # ⛔ A SOURCE DIRECTORY WITHOUT OWNER-WRITE LOST EVERYTHING INSIDE IT.
-    # `cp -R` created `dst/sub` at the source's 0500 and then could not write a
-    # single entry into the directory it had just made: measured, GNU copies the
-    # whole subtree and ends at 0500, kriya produced an EMPTY 0500 directory and
-    # exited 1. A four-deep chain of 0500 directories is a complete copy under
-    # GNU and one empty directory here. This is the roadmap's 1.6.9 entry, and
-    # the defect is larger than the entry said — it called the modes unrepaired,
-    # and the contents were missing.
-    #
-    # ⭐ GNU'S DANCE, OBSERVED RATHER THAN INFERRED. There is no strace on this
-    # box, so the transient mode was caught by polling `stat` from a second
-    # process against a 4,000-file copy:
-    #
-    #     src 0500, umask 022 → during: 0700, final: 0500
-    #     src 0777, umask 000 → during: 0755, final: 0777
-    #
-    # Two rules in one: **owner rwx is forced on** so cp can populate what it
-    # made, and **group/other WRITE is withheld** so nobody else can drop a file
-    # into a directory that is not finished yet. The restore puts both back.
-    #
-    # ⚠ THE WORKING MODE IS NEVER MORE PERMISSIVE THAN THE FINAL ONE — it only
-    # ever adds OWNER bits and only ever removes group/other ones. So there is no
-    # instant at which the directory is more exposed than it will be when cp is
-    # done, which is the property that makes the withhold worth having.
-    #
-    # ⚠ The final mode is READ BACK FROM THE KERNEL rather than computed. The
-    # mkdir above already applied the umask and the kernel's own set-id rules —
-    # `cp -R` of a 2755 directory ends at 0755 and of a 1777 one at 1755, both
-    # matching GNU — and re-deriving that by hand would be a second
-    # implementation of a rule that is already right, wrong in a way nothing
-    # would notice.
-    # ⚠ THE WIDENING IS UNCONDITIONAL AND THE RESTORE IS NOT. `-p` needs the
-    # working mode just as badly — a `cp -pR` of a 0500 tree failed here for the
-    # identical reason — but under `--preserve=mode` it is `_cp_restore_fd` above
-    # that owns the last word, so `dir_restore_mode` stays 0 and the block at the
-    # end of this function does nothing rather than overwriting it.
-    var dir_restore_mode: i64 = 0;
-    var dir_widened: i64 = 0;
-    if (we_made_it == 1) {
-        var dmade[144];
-        if (fs_fstatat(dst_fd, "", &dmade, 4096) == 0) {              # AT_EMPTY_PATH
-            var made_mode = fs_perms(&dmade) & 0o7777;
-            # 0o700 forced on, 0o022 withheld.
-            var working = (made_mode + 0 - (made_mode & 0o022)) | 0o700;
-            if (working != made_mode) {
-                if (fs_fd_chmod(dst_fd, working) == 0) {
-                    dir_widened = 1;
-                    if ((preserve & CP_PRES_MODE) == 0) { dir_restore_mode = made_mode; }
-                }
+    var now[144];
+    var final: i64 = 0 - 1;
+    if (fs_fstatat(dst_fd, "", &now, 4096) == 0) {                    # AT_EMPTY_PATH
+        if (depth == 0) {
+            _cp_dst_root = dname;
+            memcpy(&_cp_dst_root_st, &now, 144);
+        }
+        if (made == 1) {
+            # ⛔ A SOURCE DIRECTORY WITHOUT OWNER-WRITE LOST EVERYTHING INSIDE IT.
+            # `cp -R` created `dst/sub` at the source's 0500 and then could not write a
+            # single entry into the directory it had just made. So the owner has all three bits while
+            # it is filled, as under GNU: 0500 is 0700 during the copy and 0500 after it.
+            #
+            # ⚠ The mode is READ BACK FROM THE KERNEL rather than computed. The
+            # mkdir applied the umask and the kernel's own set-id rules —
+            # `cp -R` of a 2755 directory ends at 0755 and of a 1777 one at 1755, both
+            # matching GNU — and only the bits it was not told of are added at the end.
+            # ⚠ Under `--preserve=mode` it is `_cp_restore_fd` that has the last word.
+            var has = fs_perms(&now);
+            if ((has & 0o700) != 0o700) { fs_fd_chmod(dst_fd, has | 0o700); }
+            if ((_cp_pres & CP_PRES_MODE) == 0) {
+                var held = _cp_dir_held(_cp_dir_perms(st));
+                final = has | (held - (held & _cp_umask()));
+                if (final == (has | 0o700)) { final = 0 - 1; }
             }
         }
     }
+    if (depth == 0) { _cp_root_made = made; }
+    wk_set_u(_cp_dwk, depth, CP_D_PLEN, dplen);
+    wk_set_u(_cp_dwk, depth, CP_D_FINAL, final);
+    wk_set_u(_cp_dwk, depth, CP_D_MADE, made);
 
-    var src_fd: i64 = 0;
-    if (allow_follow == 1) {
-        # O_RDONLY | O_DIRECTORY. No NOFOLLOW: policy-driven follow.
-        src_fd = wk_open(_cp_swk, depth, src_dirfd, src_name, FS_O_DIRECTORY);
-    } else {
-        src_fd = wk_open(_cp_swk, depth, src_dirfd, src_name, FS_O_DIRECTORY | FS_O_NOFOLLOW);
-    }
+    var flags = FS_O_DIRECTORY;
+    if (follow == 0) { flags = flags | FS_O_NOFOLLOW; }
+    var src_fd = wk_open(_cp_swk, depth, sfd, sname, flags);
     if (src_fd < 0) {
-        _cp_report(src_display, 0 - src_fd);
-        # ⚠ THE WIDEN HAS TO COME BACK OFF ON THIS PATH TOO. We may have just
-        # chmod'd the directory to the working mode; returning here without
-        # undoing it would leave a mode nobody asked for on a copy that visibly
-        # failed. `_cp_restore_fd` cannot help — it needs the source descriptor
-        # that is precisely what we could not get — so the two cases are undone
-        # by hand: the recorded final mode, or the source's own under
-        # `--preserve=mode`.
-        if (dir_restore_mode != 0) {
-            fs_fd_chmod(dst_fd, dir_restore_mode);
-        } else {
-            if (dir_widened == 1) { fs_fd_chmod(dst_fd, fs_perms(src_st) & 0o7777); }
-        }
-        wk_close(_cp_dwk, depth, dst_display);
+        _cp_report(sdisp, 0 - src_fd);
+        # ⚠ The working mode comes off on this path too, and what can be kept without a source to read is.
+        wk_parent(_cp_dwk, depth, ddisp);
+        if (made == 1) { _cp_dir_meta(depth, dst_fd, 0 - 1, st, ddisp); }
+        wk_close(_cp_dwk, depth, ddisp);
         return src_fd;
     }
-
-    # ⚠ `_cp_dir_top` zeroes this before each operand, and `_cp_enter`
-    # is only ever entered through it — so the FIRST destination directory
-    # opened is the operand's destination root, and no separate stat of it is
-    # needed anywhere else.
-    if (_cp_dst_root_ino == 0) {
-        var droot[144];
-        if (fs_fstatat(dst_dirfd, dst_name, &droot, 0) == 0) {
-            _cp_dst_root_dev = fs_dev(&droot);
-            _cp_dst_root_ino = fs_ino(&droot);
+    if (K_HAVE_ATFAMILY == 1) {
+        if (fs_fstatat(src_fd, "", &now, 4096) == 0) {
+            if (fs_same_file(&now, st) == 0) {
+                wk_close(_cp_swk, depth, sdisp);
+                wk_close(_cp_dwk, depth, ddisp);
+                return _cp_replaced(sdisp);
+            }
         }
     }
 
@@ -1544,124 +1662,124 @@ fn _cp_enter(src_dirfd, src_name, dst_dirfd, dst_name, policy, allow_follow, pre
     # ⛔ A push that FAILS leaves the ancestor unrecorded, which is precisely the
     # state the runaway recursion needs — so stop rather than descend blind.
     var pushed: i64 = 0;
-    if (policy == CP_POLICY_L) {
-        if (fs_dirstack_push(_cp_path, fs_dev(src_st), fs_ino(src_st)) != 0) {
-            _cp_prefix(); k_write( 2, "cannot track directory depth: out of memory\n", 44);
-            wk_close(_cp_swk, depth, src_display);
-            wk_close(_cp_dwk, depth, dst_display);
+    if (_cp_policy == CP_POLICY_L) {
+        if (fs_dirstack_push(_cp_path, fs_dev(st), fs_ino(st)) != 0) {
+            _cp_say("cannot track the directory ", sdisp, "", 0, "", 12);
+            wk_close(_cp_swk, depth, sdisp);
+            wk_close(_cp_dwk, depth, ddisp);
             return 0 - 12;                 # ENOMEM
         }
         pushed = 1;
     }
-    memcpy(_cp_level_st(depth), src_st, 144);
+    memcpy(_cp_level_st(depth), st, 144);
     wk_set_u(_cp_swk, depth, CP_S_PLEN, splen);
     wk_set_u(_cp_swk, depth, CP_S_FAILED, 0);
     wk_set_u(_cp_swk, depth, CP_S_PUSHED, pushed);
-    wk_set_u(_cp_dwk, depth, CP_D_PLEN, dplen);
-    wk_set_u(_cp_dwk, depth, CP_D_RESTORE, dir_restore_mode);
-    wk_set_u(_cp_dwk, depth, CP_D_WIDENED, dir_widened);
-    return 1;
-}
-
-# Leave level `depth` of both walks, read to its end: the metadata restore, then the closes.
-# 0, or -EIO when anything inside, or the restore, failed.
-fn _cp_leave(depth, preserve): i64 {
-    wk_path_cut(_cp_swk, wk_u(_cp_swk, depth, CP_S_PLEN));
-    wk_path_cut(_cp_dwk, wk_u(_cp_dwk, depth, CP_D_PLEN));
-    var src_display = wk_path(_cp_swk);
-    var dst_display = wk_path(_cp_dwk);
-    var pushed = wk_u(_cp_swk, depth, CP_S_PUSHED);
-    var src_st = _cp_level_st(depth);
-    # ⛔ A broken walk has no descriptors to restore through, and the directory it stopped in is
-    # not finished: leave it, and say the copy failed.
-    var walk_broken: i64 = 0;
-    if (wk_broken(_cp_swk) == 1) { walk_broken = 1; }
-    if (wk_broken(_cp_dwk) == 1) { walk_broken = 1; }
-    if (walk_broken == 1) {
-        wk_close(_cp_swk, depth, src_display);
-        wk_close(_cp_dwk, depth, dst_display);
-        if (pushed == 1) { fs_dirstack_pop(_cp_path); }
-        return 0 - 5;
-    }
-    var src_fd = wk_fd(_cp_swk, depth);
-    var dst_fd = wk_fd(_cp_dwk, depth);
-
-    # ⚠ THE RESTORE STILL RUNS LAST — after every child is written, so the
-    # directory's own mtime is not bumped by the writes inside it — but now it
-    # runs BEFORE the descriptors close rather than after, so it acts on the
-    # directory cp opened rather than on a path it resolves again.
-    # ⭐ Verified that all four calls work on an `O_RDONLY|O_DIRECTORY`
-    # descriptor: the kernel checks these against the INODE's permissions, not
-    # against the descriptor's open mode.
-    var dir_restore_failed: i64 = 0;
-    if (_cp_restore_fd(dst_fd, src_fd, src_st, preserve, dst_display, src_display) != 0) {
-        dir_restore_failed = 1;
-    }
-
-    # ⛔ UNCONDITIONAL, AND THAT INCLUDES AFTER A FAILURE. Measured: a `cp -R`
-    # that cannot read one source file exits 1 and still leaves the destination
-    # directory at the source's 0500 with the readable entries in it. A restore
-    # skipped on the error path would leave the tree at the WORKING mode — owner
-    # rwx, group/other write stripped — which is a mode the user never asked for
-    # on a copy they can see failed.
-    #
-    # ⚠ Only when `--preserve=mode` is off: with it, `_cp_restore_fd` above has
-    # already set the exact source mode, and the two must not both claim the last
-    # word. `dir_widened` is 0 in that case, so this is unreachable there rather
-    # than merely inert.
-    var dir_restore_mode = wk_u(_cp_dwk, depth, CP_D_RESTORE);
-    if (dir_restore_mode != 0) {
-        if (fs_fd_chmod(dst_fd, dir_restore_mode) != 0) {
-            _cp_report(dst_display, 1);                # EPERM
-            dir_restore_failed = 1;
-        }
-    }
-
-    var any_failed = wk_u(_cp_swk, depth, CP_S_FAILED);
-    wk_close(_cp_swk, depth, src_display);
-    wk_close(_cp_dwk, depth, dst_display);
-    if (pushed == 1) { fs_dirstack_pop(_cp_path); }
-
-    if (any_failed == 1) { return 0 - 5; }
-    if (dir_restore_failed == 1) { return 0 - 5; }
     return 0;
 }
 
-# The tree under the operand `src_path` (whose stat is `src_st`), copied to `dst_path`.
-fn _cp_tree(src_path, dst_path, policy, allow_follow, force, interactive, preserve, verbose, src_st): i64 {
-    var sl0 = wk_path_set(_cp_swk, src_path);
-    var dl0 = wk_path_set(_cp_dwk, dst_path);
-    var r0 = _cp_enter(0 - 100, src_path, 0 - 100, dst_path, policy, allow_follow, preserve, src_st, 0,
-      sl0, dl0);
-    if (r0 != 1) { return r0; }
+# Leave level `depth` of both walks, read to its end: the metadata, then the closes.
+# 0, or -EIO when anything inside, or the metadata, failed.
+fn _cp_leave(depth): i64 {
+    wk_path_cut(_cp_swk, wk_u(_cp_swk, depth, CP_S_PLEN));
+    wk_path_cut(_cp_dwk, wk_u(_cp_dwk, depth, CP_D_PLEN));
+    var sdisp = wk_path(_cp_swk);
+    var ddisp = wk_path(_cp_dwk);
+    var r: i64 = 0;
+    if (wk_u(_cp_swk, depth, CP_S_FAILED) == 1) { r = 0 - 5; }
+    # ⛔ THE WAY BACK UP FIRST (1.9.5): a directory whose final mode has no search permission for its
+    # owner cannot be left by `..`, and a `cp -R` under `umask 0177` stopped 32 levels up.
+    if (wk_parent(_cp_dwk, depth, ddisp) != 0) { r = 0 - 5; }
+    # ⛔ A broken walk has no descriptors to work through, and the directory it stopped in is
+    # not finished: leave it, and say the copy failed.
+    if (wk_broken(_cp_swk) == 1 || wk_broken(_cp_dwk) == 1) {
+        r = 0 - 5;
+    } else {
+        # ⚠ The metadata goes on LAST — after every child is written, so the
+        # directory's own mtime is not bumped by the writes inside it — and through the descriptor.
+        # ⛔ UNCONDITIONAL, AND THAT INCLUDES AFTER A FAILURE. Measured: a `cp -R`
+        # that cannot read one source file exits 1 and still leaves the destination
+        # directory at the source's 0500 with the readable entries in it.
+        if (_cp_dir_meta(depth, wk_fd(_cp_dwk, depth), wk_fd(_cp_swk, depth), _cp_level_st(depth), ddisp) != 0) {
+            r = 0 - 5;
+        }
+    }
+    wk_close(_cp_swk, depth, sdisp);
+    wk_close(_cp_dwk, depth, ddisp);
+    if (wk_u(_cp_swk, depth, CP_S_PUSHED) == 1) { fs_dirstack_pop(_cp_path); }
+    return r;
+}
+
+# 1 when the walk must not go into the source directory `st`, which is said.
+fn _cp_dir_barred(st, follow, sdisp): i64 {
+    # ⛔ `/` CAN BE MOUNTED BELOW WHAT `mv` MOVES (1.9.5): it copied all of it, and only then would not
+    # remove it.
+    if (_cp_moving == 1) {
+        if (protected_is(st) == 1) {
+            _cp_say("refusing to operate on ", sdisp, "", 0, "", 0);
+            return 1;
+        }
+    }
+    if (_cp_dst_root != 0) {
+        if (_cp_same(sdisp, st, _cp_dst_root, &_cp_dst_root_st) == 1) {
+            _cp_say("not descending into the destination ", sdisp, "", 0, "", 0);
+            return 1;
+        }
+    }
+    # ⛔ A DIRECTORY WE ARE ALREADY INSIDE IS A CYCLE, and only a followed symlink can
+    # produce one. GNU names the LINK, not the directory it resolves to, because the link
+    # is the thing the user can delete.
+    if (follow == 1) {
+        if (fs_dirstack_has(_cp_path, fs_dev(st), fs_ino(st)) == 1) {
+            #ifdef CYRIUS_TARGET_AGNOS
+            # A dataset mounted inside another one has its number. ⚠ A cycle comes back to its link.
+            var own[144];
+            if (k_lstat(sdisp, &own) == 0) {
+                if (fs_is_lnk(&own) == 0) { return 0; }
+            }
+            #endif
+            _cp_say("cannot copy cyclic symbolic link ", sdisp, "", 0, "", 0);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+# The directory `src` (`st`), and everything under it, copied to `dst`. 0, or negative once reported.
+fn _cp_tree(src, dst, follow_top, st): i64 {
+    if (_cp_swk == 0) {
+        _cp_swk = wk_new(WK_READ, _cp_util);
+        _cp_dwk = wk_new(WK_DEST, _cp_util);
+    }
+    wk_reset(_cp_swk);
+    wk_reset(_cp_dwk);
+    # Per operand: each has its own destination root.
+    _cp_dst_root = 0;
+    _cp_root_made = 0;
+    var sl0 = wk_path_set(_cp_swk, src);
+    var dl0 = wk_path_set(_cp_dwk, dst);
+    var result = _cp_dir_enter(0 - 100, src, 0 - 100, dst, follow_top, st, 0, sl0, dl0, 0);
+    if (result != 0) { return result; }
+    var follow = _cp_should_follow(0);
     var depth: i64 = 0;
-    var result: i64 = 0;
-    var running: i64 = 1;
-    while (running == 1) {
+    while (depth >= 0) {
         var splen = wk_u(_cp_swk, depth, CP_S_PLEN);
         var dplen = wk_u(_cp_dwk, depth, CP_D_PLEN);
         var ent = wk_next(_cp_swk, depth);
-        var done: i64 = 0;
         if (ent < 0) {
             wk_path_cut(_cp_swk, splen);
             _cp_report(wk_path(_cp_swk), 0 - ent);
             wk_set_u(_cp_swk, depth, CP_S_FAILED, 1);
-            done = 1;
-        } elif (ent == 0) {
-            done = 1;
-        } elif (wk_broken(_cp_dwk) == 1) {
+        } elif (ent > 0 && wk_broken(_cp_dwk) == 1) {
             # ⛔ The destination's way back up was not its way down: write nothing more.
             wk_set_u(_cp_swk, depth, CP_S_FAILED, 1);
-            done = 1;
+            ent = 0;
         }
-        if (done == 1) {
-            var lr = _cp_leave(depth, preserve);
-            if (depth == 0) {
-                result = lr;
-                running = 0;
-            } else {
-                depth = depth - 1;
-                if (lr != 0) { wk_set_u(_cp_swk, depth, CP_S_FAILED, 1); }
+        if (ent <= 0) {
+            result = _cp_leave(depth);
+            depth = depth - 1;
+            if (depth >= 0) {
+                if (result != 0) { wk_set_u(_cp_swk, depth, CP_S_FAILED, 1); }
                 wk_path_cut(_cp_swk, wk_u(_cp_swk, depth, CP_S_PLEN));
                 wk_path_cut(_cp_dwk, wk_u(_cp_dwk, depth, CP_D_PLEN));
             }
@@ -1671,205 +1789,34 @@ fn _cp_tree(src_path, dst_path, policy, allow_follow, force, interactive, preser
         # budget closes this level and reopens it under other descriptor numbers.
         var src_fd = wk_fd(_cp_swk, depth);
         var dst_fd = wk_fd(_cp_dwk, depth);
+        var fresh = wk_u(_cp_dwk, depth, CP_D_MADE);
         var name = fs_dent_name(ent);
         var sclen = wk_path_push(_cp_swk, splen, name);
         var dclen = wk_path_push(_cp_dwk, dplen, name);
-        var child_src_disp = wk_path(_cp_swk);
-        var child_dst_disp = wk_path(_cp_dwk);
-        # Classify the child. policy + top_level=0 →
-        # follow only under POLICY_L.
-        var child_st[144];
-        var follow = _cp_should_follow(policy, 0);
-        var csr: i64 = 0;
-        if (follow == 1) {
-            csr = fs_fstatat(src_fd, name, &child_st, 0);
-        } else {
-            csr = fs_lstat_at(src_fd, name, &child_st);
-        }
+        var sdisp = wk_path(_cp_swk);
+        var cst[144];
+        var flag: i64 = 256;                               # AT_SYMLINK_NOFOLLOW
+        if (follow == 1) { flag = 0; }
+        var csr = fs_fstatat(src_fd, name, &cst, flag);
         var entered: i64 = 0;
-        var rr: i64 = 0;
+        var rr: i64 = 0 - 1;
         if (csr != 0) {
-            _cp_report(child_src_disp, 0 - csr);
-            rr = 0 - 5;
-        } elif (fs_is_lnk(&child_st) == 1) {
-            rr = _cp_symlink_at(src_fd, name, child_src_disp,
-              dst_fd, name, child_dst_disp,
-              force, verbose, &child_st, preserve);
-        } elif (fs_is_dir(&child_st) == 1) {
-            # ⛔ A DIRECTORY WE ARE ALREADY INSIDE IS A
-            # CYCLE, and only a followed symlink can
-            # produce one. GNU names the LINK, not the
-            # directory it resolves to, because the link
-            # is the thing the user can delete.
-            var cyclic: i64 = 0;
-            var is_dest: i64 = 0;
-            if (follow == 1) {
-                if (fs_dirstack_has(_cp_path, fs_dev(&child_st),
-                    fs_ino(&child_st)) == 1) { cyclic = 1; }
-                if (_cp_dst_root_ino != 0) {
-                    if (fs_dev(&child_st) == _cp_dst_root_dev) {
-                        if (fs_ino(&child_st) == _cp_dst_root_ino) { is_dest = 1; }
-                    }
-                }
-            }
-            if (is_dest == 1) {
-                _cp_prefix(); k_write( 2, "not descending into the destination '", 37);
-                k_write( 2, child_src_disp, strlen(child_src_disp));
-                k_write( 2, "'\n", 2);
-                rr = 0 - 22;              # EINVAL
-            } elif (cyclic == 1) {
-                _cp_prefix(); k_write( 2, "cannot copy cyclic symbolic link '", 34);
-                k_write( 2, child_src_disp, strlen(child_src_disp));
-                k_write( 2, "'\n", 2);
-                rr = 0 - 40;              # ELOOP
-            } else {
-                # `follow` carries the lstat-vs-stat decision
-                # into the descend: if we stat'd to get here,
-                # the dir open must also follow.
-                var er = _cp_enter(src_fd, name, dst_fd, name, policy, follow, preserve, &child_st,
-                  depth + 1, sclen, dclen);
-                if (er == 1) {
-                    entered = 1;
-                    depth = depth + 1;
-                } else {
-                    rr = er;
-                }
-            }
-        } elif (fs_is_reg(&child_st) == 1) {
-            rr = _cp_file_at(src_fd, name, child_src_disp,
-              dst_fd, name, child_dst_disp,
-              force, interactive, preserve, verbose, &child_st, follow);
-        } else {
-            _cp_prefix();
-            k_write( 2, child_src_disp, strlen(child_src_disp));
-            k_write( 2, ": unsupported file type (FIFO/socket/device)\n", 45);
-            rr = 0 - 22;
+            _cp_report(sdisp, 0 - csr);
+        } elif (fs_is_dir(&cst) == 0) {
+            rr = _cp_entry(src_fd, name, sdisp, dst_fd, name, wk_path(_cp_dwk), &cst, follow, 0, fresh);
+        } elif (_cp_dir_barred(&cst, follow, sdisp) == 0) {
+            rr = _cp_dir_enter(src_fd, name, dst_fd, name, follow, &cst, depth + 1, sclen, dclen, fresh);
+            if (rr == 0) { entered = 1; }
         }
         if (rr != 0) { wk_set_u(_cp_swk, depth, CP_S_FAILED, 1); }
-        if (entered == 0) {
+        if (entered == 1) {
+            depth = depth + 1;
+        } else {
             wk_path_cut(_cp_swk, splen);
             wk_path_cut(_cp_dwk, dplen);
         }
     }
     return result;
-}
-
-# Top-level recursive entry. Called when -R is set and the source's
-# resolved (or unresolved per policy) type is a directory. The
-# `allow_follow_top` flag carries the lstat-vs-stat decision that the
-# caller (`_cp_recursive_one`) already made.
-fn _cp_dir_top(src_path, dst_path, policy, allow_follow_top, force, interactive, preserve, verbose, src_st): i64 {
-    # Per operand: each has its own destination root, and the descent below
-    # records it the first time it opens a destination directory.
-    _cp_dst_root_dev = 0;
-    _cp_dst_root_ino = 0;
-    if (_cp_swk == 0) {
-        _cp_swk = wk_new(WK_READ, _cp_util);
-        _cp_dwk = wk_new(WK_DEST, _cp_util);
-    }
-    wk_set_util(_cp_swk, _cp_util);
-    wk_set_util(_cp_dwk, _cp_util);
-    wk_reset(_cp_swk);
-    wk_reset(_cp_dwk);
-    return _cp_tree(src_path, dst_path, policy, allow_follow_top, force, interactive, preserve, verbose,
-      src_st);
-}
-
-# Recursive entry from the per-operand loop. Classifies src and
-# dispatches to file/symlink/directory copy.
-fn _cp_recursive_one(src, dst, policy, force, interactive, preserve, verbose): i64 {
-    # Top-level lstat (or stat if policy follows top).
-    var st[144];
-    var sr: i64 = 0;
-    var follow = _cp_should_follow(policy, 1);
-    if (follow == 1) {
-        sr = k_stat(src, &st);
-    } else {
-        sr = fs_lstat_at(0 - 100, src, &st);  # fstatat AT_SYMLINK_NOFOLLOW
-    }
-    if (sr != 0) {
-        _cp_report(src, 0 - sr);
-        return sr;
-    }
-
-    if (fs_is_lnk(&st) == 1) {
-        # Reachable only when not following — copy the symlink itself.
-        # k_readlink does readlink(2) on Linux and returns -38 (ENOSYS)
-        # on agnos (no symlinks) — so n < 0 there and the error path below
-        # reports it gracefully rather than misbehaving.
-        var link_buf = alloc(4096);
-        var n = k_readlink(src, link_buf, 4095);
-        if (n < 0) {
-            _cp_report(src, 0 - n);
-            return n;
-        }
-        store8(link_buf + n, 0);
-        # ⚠ The same hard-linked-symlink case `_cp_symlink_at` handles, one level
-        # up: `cp -R --preserve=links s1 s2 dir/` where s1 and s2 are two names
-        # for one symlink inode. This arm is the operand form and was a separate
-        # inlined copy of the symlink logic before the map existed.
-        if (_cp_links != 0) {
-            var tslot = fs_inoset_find(_cp_links, fs_dev(&st), fs_ino(&st));
-            if (tslot != 0) {
-                var tlr = _cp_link_master(fs_inoset_data(tslot), dst, force);
-                if (tlr != 0) { return tlr; }
-                if (verbose == 1) { _cp_verbose(src, dst); }
-                return 0;
-            }
-        }
-        var tdst_probe[144];
-        if (fs_lstat_at(0 - 100, dst, &tdst_probe) == 0) {
-            if (_cp_guard_created(&tdst_probe, dst, src) == 1) { return 0 - 17; }
-        }
-        if (force == 1) { k_unlink(dst); }
-        var lr = k_symlink(link_buf, dst);
-        if (lr != 0) {
-            _cp_report(dst, 0 - lr);
-            return lr;
-        }
-        _cp_symlink_meta(0 - 100, dst, &st, preserve);
-        if (_cp_links_track(0, &st) == 1) { _cp_links_record(&st, dst); }
-        var tmade[144];
-        if (fs_lstat_at(0 - 100, dst, &tmade) == 0) { _cp_created_record(&tmade); }
-        if (verbose == 1) { _cp_verbose(src, dst); }
-        return 0;
-    }
-    if (fs_is_dir(&st) == 1) {
-        # ⛔ REFUSE TO COPY A DIRECTORY INTO ITSELF — THIS RECURSES FOREVER, AND IT IS A TYPO, NOT AN
-        # EXOTIC INPUT. `cp -r dir dir/backup` used to descend into the copy it had just made, make
-        # another, and descend again: measured at 12,188 directories created before the process
-        # DUMPED CORE, with the half-built tree left on disk. On a real filesystem that is a disk-fill
-        # plus a crash from one mistyped operand. GNU refuses immediately, and so do we now.
-        #
-        # ⭐ `dst` IS ALREADY THE EFFECTIVE DESTINATION, which is what makes this check a two-liner:
-        # `cmd_cp` resolved `cp -r a b/` to `b/a` via `path_join` before calling here, so the
-        # comparison is against the directory that would actually be created, exactly as GNU reports
-        # it ("cannot copy a directory, 'a', into itself, 'a/sub/a'").
-        #
-        # Both sides go through `fs_path_absolute` first: the operands only share a textual prefix once
-        # they are in the same frame, so `cp -r /tmp/x/a a/sub` from /tmp/x is caught too.
-        # ⚠ Equal paths land here as well (`cp -r a/sub a` resolves `dst` back to `a/sub`), where GNU
-        # prefers its "are the same file" wording. Same refusal, same exit code, different sentence.
-        var abs_src = fs_path_absolute(src);
-        var abs_dst = fs_path_absolute(dst);
-        if (path_is_under(abs_src, abs_dst) == 1) {
-            _cp_prefix(); k_write( 2, "cannot copy a directory, '", 26);
-            k_write( 2, src, strlen(src));
-            k_write( 2, "', into itself, '", 17);
-            k_write( 2, dst, strlen(dst));
-            k_write( 2, "'\n", 2);
-            return 0 - 22;                      # EINVAL
-        }
-        # follow already reflects whether we stat'd (1) or lstat'd (0).
-        return _cp_dir_top(src, dst, policy, follow, force, interactive, preserve, verbose, &st);
-    }
-    if (fs_is_reg(&st) == 1) {
-        return _cp_one(src, dst, force, interactive, preserve, verbose);
-    }
-    _cp_prefix();
-    k_write( 2, src, strlen(src));
-    k_write( 2, ": unsupported file type (FIFO/socket/device)\n", 45);
-    return 0 - 22;
 }
 
 # One `--preserve=` / `--no-preserve=` attribute LIST.
@@ -1908,20 +1855,20 @@ fn _cp_attr_list(attrs, on, optname): i64 {
             var slen = i - seg_start;
             var ok: i64 = 0;
             if (slen == 4) {
-                if (_cp_seg_eq(seg, "mode", 4) == 1) {
+                if (memeq(seg, "mode", 4) == 1) {
                     _cp_l_bits = _cp_l_bits | CP_PRES_MODE;
                     _cp_l_mode = 1;
                     ok = 1;
                 }
             }
             if (slen == 10) {
-                if (_cp_seg_eq(seg, "timestamps", 10) == 1) {
+                if (memeq(seg, "timestamps", 10) == 1) {
                     _cp_l_bits = _cp_l_bits | CP_PRES_TIMES;
                     ok = 1;
                 }
             }
             if (slen == 5) {
-                if (_cp_seg_eq(seg, "links", 5) == 1) {
+                if (memeq(seg, "links", 5) == 1) {
                     _cp_l_bits = _cp_l_bits | CP_PRES_LINKS;
                     ok = 1;
                 }
@@ -1929,19 +1876,19 @@ fn _cp_attr_list(attrs, on, optname): i64 {
                 # arguments; the accepted spelling is `xattr`.
                 # ⚠ Naming it asks for the failures to be REPORTED (XREQ); `mv`
                 # and `all` carry the same attributes without that bit.
-                if (_cp_seg_eq(seg, "xattr", 5) == 1) {
+                if (memeq(seg, "xattr", 5) == 1) {
                     _cp_l_bits = _cp_l_bits | CP_PRES_XATTR | CP_PRES_XREQ;
                     ok = 1;
                 }
             }
             if (slen == 9) {
-                if (_cp_seg_eq(seg, "ownership", 9) == 1) {
+                if (memeq(seg, "ownership", 9) == 1) {
                     _cp_l_bits = _cp_l_bits | CP_PRES_OWNER;
                     ok = 1;
                 }
             }
             if (slen == 3) {
-                if (_cp_seg_eq(seg, "all", 3) == 1) {
+                if (memeq(seg, "all", 3) == 1) {
                     # ⚠ Not XREQ: GNU's `all` reports an xattr failure (other than
                     # ENOTSUP) and does not fail the copy over it. `--no-preserve=all`
                     # clears XREQ with the rest.
@@ -1953,12 +1900,13 @@ fn _cp_attr_list(attrs, on, optname): i64 {
                 }
             }
             if (slen == 7) {
-                if (_cp_seg_eq(seg, "context", 7) == 1) {
+                if (memeq(seg, "context", 7) == 1) {
                     _cp_l_ctx = 1;
                     if (on == 0) { ok = 1; }
                     if (on == 1) {
                         if (bad == 0) {
-                            _cp_prefix(); k_write( 2, "--preserve: 'context' is not preserved by kriya ", 48);
+                            _report_prefix("cp");
+                            k_write( 2, "--preserve: 'context' is not preserved by kriya ", 48);
                             k_write( 2, "(it has no SELinux support)\n", 28);
                             bad = 1;
                         }
@@ -1968,11 +1916,14 @@ fn _cp_attr_list(attrs, on, optname): i64 {
             }
             if (ok == 0) {
                 if (bad == 0) {
-                    _cp_prefix();
+                    var name = alloc(slen + 1);
+                    memcpy(name, seg, slen);
+                    store8(name + slen, 0);
+                    _report_prefix("cp");
                     k_write( 2, optname, strlen(optname));
-                    k_write( 2, ": '", 3);
-                    k_write( 2, seg, slen);
-                    k_write( 2, "' is not an attribute ", 22);
+                    k_write( 2, ": ", 2);
+                    quote_put(2, name);
+                    k_write( 2, " is not an attribute ", 21);
                     k_write( 2, "(mode, ownership, timestamps, links, xattr, context, all)\n", 58);
                     bad = 1;
                 }
@@ -1983,21 +1934,6 @@ fn _cp_attr_list(attrs, on, optname): i64 {
     }
     if (bad == 1) { return 0 - 1; }
     return 0;
-}
-
-fn _cp_seg_eq(p, lit, n): i64 {
-    var i: i64 = 0;
-    while (i < n) {
-        if (load8(p + i) != load8(lit + i)) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-# Does `tok + 2` for `nlen` bytes spell `name`?
-fn _cp_long_is(tok, nlen, name): i64 {
-    if (nlen != strlen(name)) { return 0; }
-    return _cp_seg_eq(tok + 2, name, nlen);
 }
 
 # ── The order-dependent options, resolved in ONE walk (1.6.13)
@@ -2044,101 +1980,33 @@ fn _cp_scan_order(): i64 {
     _cp_o_archive = 0;
     _cp_o_nomode  = 0;
     _cp_o_ctx     = 0;
-    var av = kriya_expanded_argv();
-    var n  = kriya_expanded_argc();
-    if (av == 0) { return 0; }
-    var no_more: i64 = 0;
-    var i: i64 = 1;
-    while (i < n) {
-        var tok  = load64(av + i * 8);
-        var tlen = strlen(tok);
-        var step: i64 = 1;
-        var list = 0;
-        var list_on: i64 = 0;
-        if (no_more == 0) {
-            if (tlen >= 2) {
-                if (load8(tok) == 45) {
-                    if (load8(tok + 1) == 45) {
-                        if (tlen == 2) { no_more = 1; }
-                        else {
-                            var eq: i64 = 0;
-                            var e: i64 = 2;
-                            while (e < tlen) {
-                                if (eq == 0) { if (load8(tok + e) == 61) { eq = e; } }
-                                e = e + 1;
-                            }
-                            var nlen = tlen - 2;
-                            if (eq > 0) { nlen = eq - 2; }
-                            # ⚠ The expander hands `--preserve=LIST` over as a bare
-                            # `--preserve` (it is a bool with an opted-in value), so
-                            # the list comes from `kriya_expanded_optval`, not `=`.
-                            if (_cp_long_is(tok, nlen, "preserve") == 1) {
-                                var pv = kriya_expanded_optval(i);
-                                if (eq > 0) { pv = tok + eq + 1; }
-                                if (pv != 0) {
-                                    list = pv;
-                                    list_on = 1;
-                                } else {
-                                    _cp_o_pres = _cp_o_pres | CP_PRES_P;
-                                }
-                            }
-                            if (_cp_long_is(tok, nlen, "no-preserve") == 1) {
-                                if (eq > 0) { list = tok + eq + 1; }
-                                else {
-                                    if (i + 1 < n) { list = load64(av + (i + 1) * 8); }
-                                }
-                            }
-                            if (_cp_long_is(tok, nlen, "archive") == 1) {
-                                _cp_o_pres = _cp_o_pres | CP_PRES_ALL | CP_PRES_QUIET | CP_PRES_REQ;
-                                _cp_o_policy = CP_POLICY_P;
-                                _cp_o_pexpl = 1;
-                                _cp_o_archive = 1;
-                                _cp_o_ctx = 1;
-                            }
-                            if (_cp_long_is(tok, nlen, "no-dereference") == 1) {
-                                _cp_o_policy = CP_POLICY_P;
-                                _cp_o_pexpl = 1;
-                            }
-                            if (_cp_long_is(tok, nlen, "dereference") == 1) { _cp_o_policy = CP_POLICY_L; }
-                            if (eq == 0) {
-                                if (kriya_long_type(_cp_spec, tok + 2, nlen) > 0) { step = 2; }
-                            }
-                        }
-                    } else {
-                        # The expansion leaves every registered short its own
-                        # two-byte token, with its value, if any, following.
-                        var c  = load8(tok + 1);
-                        var ty = kriya_short_type(_cp_spec, c);
-                        if (ty >= 0) {
-                            if (c == 112) { _cp_o_pres = _cp_o_pres | CP_PRES_P; }          # -p
-                            if (c == 97) {                                                  # -a
-                                _cp_o_pres = _cp_o_pres | CP_PRES_ALL | CP_PRES_QUIET | CP_PRES_REQ;
-                                _cp_o_policy = CP_POLICY_P;
-                                _cp_o_pexpl = 1;
-                                _cp_o_archive = 1;
-                                _cp_o_ctx = 1;
-                            }
-                            if (c == 100) {                                                 # -d
-                                _cp_o_pres = _cp_o_pres | CP_PRES_LINKS;
-                                _cp_o_policy = CP_POLICY_P;
-                                _cp_o_pexpl = 1;
-                            }
-                            if (c == 80) {                                                  # -P
-                                _cp_o_policy = CP_POLICY_P;
-                                _cp_o_pexpl = 1;
-                            }
-                            if (c == 72) { _cp_o_policy = CP_POLICY_H; }                   # -H
-                            if (c == 76) { _cp_o_policy = CP_POLICY_L; }                   # -L
-                            if (ty > 0) { step = 2; }
-                        }
-                    }
-                }
-            }
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_cp_spec);
+    while (o >= 0) {
+        if (o == _cp_p_idx) {                                         # -p, --preserve, --preserve=LIST
+            if (kriya_opt_value() == 0) { _cp_o_pres = _cp_o_pres | CP_PRES_P | CP_PRES_REQ; }
+            elif (_cp_opt_list(kriya_opt_value(), 1) != 0) { return 0 - 1; }
         }
-        if (list != 0) {
-            if (_cp_opt_list(list, list_on) != 0) { return 0 - 1; }
+        elif (o == _cp_np_idx) { if (_cp_opt_list(kriya_opt_value(), 0) != 0) { return 0 - 1; } }
+        elif (o == _cp_a_idx) {
+            _cp_o_pres = _cp_o_pres | CP_PRES_ALL | CP_PRES_QUIET | CP_PRES_REQ;
+            _cp_o_policy = CP_POLICY_P;
+            _cp_o_pexpl = 1;
+            _cp_o_archive = 1;
+            _cp_o_ctx = 1;
         }
-        i = i + step;
+        elif (o == _cp_d_idx) {
+            _cp_o_pres = _cp_o_pres | CP_PRES_LINKS;
+            _cp_o_policy = CP_POLICY_P;
+            _cp_o_pexpl = 1;
+        }
+        elif (o == _cp_BIG_P_idx) {
+            _cp_o_policy = CP_POLICY_P;
+            _cp_o_pexpl = 1;
+        }
+        elif (o == _cp_BIG_H_idx) { _cp_o_policy = CP_POLICY_H; }
+        elif (o == _cp_BIG_L_idx) { _cp_o_policy = CP_POLICY_L; }
+        o = kriya_opt_next(_cp_spec);
     }
     # ⚠ `--no-preserve=mode` only decides anything when the mode ends up NOT
     # preserved: `--no-preserve=mode -p` is the source's mode, measured.
@@ -2148,18 +2016,13 @@ fn _cp_scan_order(): i64 {
     return 0;
 }
 
+# ── The command line ──
+
 # 1 when SELinux is enabled — selinuxfs mounted where libselinux looks first.
 # ⚠ Consulted only when `-a` or `--preserve=all` asked for context implicitly.
 fn _cp_selinux_enabled(): i64 {
     if (k_access("/sys/fs/selinux/enforce", 0) == 0) { return 1; }
     return 0;
-}
-
-# 1 when `path` itself (not what it points at) is a symlink.
-fn _cp_is_symlink(path): i64 {
-    var st[144];
-    if (fs_lstat_at(0 - 100, path, &st) != 0) { return 0; }
-    return fs_is_lnk(&st);
 }
 
 # One command-line (SRC, DST) pair.
@@ -2169,43 +2032,123 @@ fn _cp_is_symlink(path): i64 {
 # because only the `-R` walk ever read the policy. ⚠ Only an EXPLICIT `-P` —
 # `-P`, `--no-dereference`, `-d`, `-a` — and only for the operand itself: a
 # plain `cp link out` still follows, which is POSIX's non-`-R` rule.
-fn _cp_operand(src, dst, recursive, policy, force, interactive, preserve, verbose): i64 {
-    if (recursive == 1) {
-        return _cp_recursive_one(src, dst, policy, force, interactive, preserve, verbose);
+fn _cp_operand(src, dst): i64 {
+    var follow: i64 = 1;
+    if (_cp_recursive == 1) { follow = _cp_should_follow(1); }
+    elif (_cp_o_pexpl == 1 && _cp_policy == CP_POLICY_P) { follow = 0; }
+    var st[144];
+    var sr: i64 = 0;
+    if (follow == 1) { sr = k_stat(src, &st); }
+    else { sr = fs_lstat_at(0 - 100, src, &st); }
+    if (sr != 0) {
+        _cp_report(src, 0 - sr);
+        return sr;
     }
-    if (_cp_o_pexpl == 1) {
-        if (policy == CP_POLICY_P) {
-            if (_cp_is_symlink(src) == 1) {
-                return _cp_recursive_one(src, dst, policy, force, interactive, preserve, verbose);
-            }
+    var dir = fs_is_dir(&st);
+    if (dir == 1 && _cp_recursive == 0) {
+        _cp_report(src, 21);                               # EISDIR
+        return 0 - 21;
+    }
+    # The same operand twice, `cp a a d`: a warning and nothing more (GNU). ⚠ With a backup a file's second
+    # copy is a request like any other, and what the first made is then refused by `_cp_decide`.
+    var once = dir;
+    if (backup_control() == BACKUP_NONE) { once = 1; }
+    if (_cp_srcs != 0 && once == 1) {
+        var key = _cp_name_key(0 - 100, src, fs_ino(&st));
+        if (fs_inoset_add(_cp_srcs, fs_dev(&st), key, 0) == 0) {
+            var kind = "warning: source file ";
+            if (dir == 1) { kind = "warning: source directory "; }
+            _cp_say(kind, src, " specified more than once", 0, "", 0);
+            return 0;
         }
     }
-    return _cp_one(src, dst, force, interactive, preserve, verbose);
+    if (dir == 0) { return _cp_entry(0 - 100, src, src, 0 - 100, dst, dst, &st, follow, 1, 0); }
+    var there[144];
+    if (fs_lstat_at(0 - 100, dst, &there) == 0) {
+        if (_cp_same(src, &st, dst, &there) == 1) {
+            if (_cp_noclobber == 1) { return 0; }          # with nothing to be replaced: it is all there
+            _cp_say("", src, " and ", dst, " are the same file", 0);
+            return 0 - 17;
+        }
+    }
+    if (_cp_dir_holds(src, &st, dst) == 1) {
+        _cp_say("cannot copy a directory, ", src, ", into itself, ", dst, "", 0);
+        return 0 - 22;                      # EINVAL
+    }
+    return _cp_tree(src, dst, follow, &st);
+}
+
+# The last operand: 1 when it is a directory, 0 when it is not, or the negated exit status when that
+# ends the command, said why. ⛔ With several sources a directory that could not be examined was
+# "not a directory" (1.9.5). `mv`'s too.
+fn _cp_target(path, npos): i64 {
+    var st[144];
+    var r = k_stat(path, &st);
+    if (r == 0) {
+        if (fs_is_dir(&st) == 1) { return 1; }
+    }
+    if (npos == 2) { return 0; }
+    if (r != 0 && r != (0 - 20) && fs_absent(r) == 0) {
+        _cp_say("target ", path, "", 0, "", 0 - r);
+        return 0 - EXIT_FAILURE;
+    }
+    report_usage(_cp_util, "with multiple sources, the last operand must be a directory", 0);
+    return 0 - EXIT_USAGE;
+}
+
+# The name `src` gets in the directory `dir`: its last component, without the slashes after it (1.9.5:
+# `cp -R d/ out` looked for `out/d/`, and a symlink of that name was followed). `..` and `/` have none,
+# and are copied into `dir` itself: `dir/.`, as GNU has it. ⛔ Not `dir`, which can be a symlink, and
+# whose parent is not the directory that is written into.
+fn _cp_dest_in(dir, src): i64 {
+    var base = path_basename_ptr(src);
+    var n = path_basename_len(src);
+    if (load8(base) == 47) { return path_join(dir, "."); }
+    if (n == 2) {
+        if (memeq(base, "..", 2) == 1) { return path_join(dir, "."); }
+    }
+    var b = alloc(n + 1);
+    memcpy(b, base, n);
+    store8(b + n, 0);
+    return path_join(dir, b);
+}
+
+# What `cp` and `mv` have to know before the first operand: the backup options, and -i and -n against
+# them and the terminal. 0, or the exit status once reported.
+fn _cp_checks(spec, b_idx, bk_idx, s_idx): i64 {
+    var bad = backup_options(_cp_util, spec, b_idx, bk_idx, s_idx);
+    if (bad != 0) { return bad; }
+    # ⚠ An effective `-n` with a backup is refused, as GNU 9.11 refuses it: a
+    # backup of a file `-n` will never replace. (9.4 took the pair, backed nothing
+    # up, and warned that `-n` was non-portable.)
+    if (_cp_noclobber == 1 && backup_control() != BACKUP_NONE) {
+        return report_usage(_cp_util, "--backup is mutually exclusive with -n", 0);
+    }
+    # ADR 0002 hard rule #4: -i on a non-tty stdin is a usage error,
+    # invocation-wide, even before any operand classification.
+    if (_cp_interactive == 1 && k_isatty(0) == 0) {
+        return report_usage(_cp_util, "-i requires stdin to be a terminal", 0);
+    }
+    return 0;
 }
 
 fn cmd_cp(start: i64): i64 {
     _cp_init_spec();
-    # GNU's `--preserve[=ATTR_LIST]`. kriya's `-p` preserves mode + atime/mtime,
-    # so `mode` and `timestamps` are honoured and the attributes kriya does not
-    # implement are REFUSED BY NAME rather than silently ignored — which is what
-    # `--preserve=links` used to do: accepted, discarded, exit 0, hard links
-    # quietly turned into independent copies.
-    if (kriya_args_parse_optval(_cp_spec, start, 0, "preserve") != 0) {
-        _cp_prefix(); k_write( 2, "error: bad option (see ADR 0002 for accepted syntax)\n", 53);
+    if (kriya_args_parse_optval2(_cp_spec, start, 0, "preserve", "backup") != 0) {
         return EXIT_USAGE;
     }
-    # ⛔ RESOLVED ONCE, BEFORE ANY OPERAND IS TOUCHED. An invalid control name is
-    # a usage error and GNU performs no copy at all — measured:
-    # `VERSION_CONTROL=bogus cp -b src dst` exits 1 with the destination
-    # unchanged. Resolving per operand would back some of them up and then fail.
-    var _bk = backup_resolve(flags_get_bool(_cp_spec, _cp_b_idx),
-      flags_get_str(_cp_spec, _cp_bk_idx),
-      flags_get_str(_cp_spec, _cp_S_idx));
-    if (_bk == BACKUP_INVALID) {
-        _cp_prefix(); k_write( 2, "error: invalid backup control ", 30);
-        k_write( 2, "(want none, off, numbered, t, existing, nil, simple or never)\n", 62);
-        return EXIT_USAGE;
-    }
+    # ⛔ `-f`, `-i` AND `-n` AS GNU's `cp` RESOLVES THEM (ADR 0024, 1.6.16).
+    # `-f` used to cancel `-i` in either order, so `cp -fi src dst` overwrote
+    # without asking — a prompt the caller asked for, skipped. GNU's `cp` keeps
+    # `-i` whatever `-f` says, and lets `-i` and `-n` override each other by
+    # position. ⚠ `mv` differs: there all three are last-wins.
+    _cp_force = flags_get_bool(_cp_spec, _cp_f_idx);
+    var i_at = kriya_opt_seq(_cp_spec, _cp_i_idx);
+    var n_at = kriya_opt_seq(_cp_spec, _cp_n_idx);
+    if (i_at > n_at) { _cp_interactive = 1; }
+    if (n_at > i_at) { _cp_noclobber = 1; }
+    var bad = _cp_checks(_cp_spec, _cp_b_idx, _cp_bk_idx, _cp_S_idx);
+    if (bad != 0) { return bad; }
 
     # ⛔ The preserve set and the dereference policy, in command-line order —
     # see `_cp_scan_order`. A bad attribute name is a usage error before any
@@ -2219,105 +2162,69 @@ fn cmd_cp(start: i64): i64 {
     # so kriya refuses instead; `--no-preserve=context` is the explicit way on.
     if (_cp_o_ctx == 1) {
         if (_cp_selinux_enabled() == 1) {
-            _cp_prefix();
+            _report_prefix("cp");
             k_write( 2, "-a / --preserve=all would preserve SELinux contexts here, and kriya cannot ", 75);
             k_write( 2, "(add --no-preserve=context to copy without them)\n", 49);
             return EXIT_USAGE;
         }
     }
+    _cp_pres = _cp_o_pres;
+    _cp_policy = _cp_o_policy;
+    _cp_recursive = flags_get_bool(_cp_spec, _cp_R_idx) | flags_get_bool(_cp_spec, _cp_r_idx) | _cp_o_archive;
+    _cp_loud = flags_get_bool(_cp_spec, _cp_v_idx);
 
     var npos = flags_positional_count(_cp_spec);
     if (npos < 2) {
-        _cp_prefix(); k_write( 2, "error: missing operand (need SRC and DST)\n", 42);
-        return EXIT_USAGE;
+        if (npos == 1) { return report_usage("cp", "missing operand (DST)", 0); }
+        return report_usage("cp", "missing operand (SRC and DST)", 0);
+    }
+    if ((_cp_pres & CP_PRES_LINKS) != 0) { _cp_links = fs_inoset_new(); }
+    if (_cp_policy == CP_POLICY_L) { _cp_path = fs_dirstack_new(); }
+    # ⚠ One tree as well under a simple backup: `s/x~` can be copied before `s/x`, whose backup it then is.
+    if (_cp_recursive == 1 && backup_control() != BACKUP_NONE && npos == 2) { _cp_made = fs_inobits_new(); }
+    backup_ours = &_cp_ours;
+    if (npos > 2) {
+        _cp_made = fs_inobits_new();
+        # ⚠ Not on agnos: an operand whose number and name another one had would be left out, as the same.
+        if (K_HAVE_ATFAMILY == 1) { _cp_srcs = fs_inoset_new(); }
     }
 
-    # ⛔ `-f`, `-i` AND `-n` AS GNU's `cp` RESOLVES THEM (ADR 0024, 1.6.16).
-    # `-f` used to cancel `-i` in either order, so `cp -fi src dst` overwrote
-    # without asking — a prompt the caller asked for, skipped. GNU's `cp` keeps
-    # `-i` whatever `-f` says, and lets `-i` and `-n` override each other by
-    # position. ⚠ `mv` differs: there all three are last-wins.
-    var force: i64 = 0;
-    if (flags_get_bool(_cp_spec, _cp_f_idx) == 1) { force = 1; }
-    var interactive: i64 = 0;
-    var i_at = kriya_opt_seq(_cp_spec, 105, "interactive");
-    var n_at = kriya_opt_seq(_cp_spec, 110, "no-clobber");
-    _cp_noclobber = 0;
-    if (i_at > n_at) { interactive = 1; }
-    if (n_at > i_at) { _cp_noclobber = 1; }
-    _cp_interactive = interactive;
-    # ⚠ An effective `-n` with a backup is refused, as GNU 9.11 refuses it: a
-    # backup of a file `-n` will never replace. (9.4 took the pair, backed nothing
-    # up, and warned that `-n` was non-portable.)
-    if (_cp_noclobber == 1) {
-        if (backup_control() != BACKUP_NONE) {
-            _cp_prefix(); k_write( 2, "error: --backup is mutually exclusive with -n\n", 46);
-            return EXIT_USAGE;
+    var target = flags_positional(_cp_spec, npos - 1);
+    var into = _cp_target(target, npos);
+    if (into < 0) { return 0 - into; }
+    var any_failed = _cp_no_call();
+    var i: i64 = 0;
+    while (i < npos - 1) {
+        var src = flags_positional(_cp_spec, i);
+        var dst = target;
+        if (into == 1) { dst = _cp_dest_in(target, src); }
+        elif (_cp_force == 1 && backup_control() != BACKUP_NONE && streq(src, dst) == 1) {
+            # `cp -fb f f` copies `f` to its backup's name and leaves `f` alone (GNU).
+            var st[144];
+            if (k_stat(src, &st) == 0) {
+                if (fs_is_reg(&st) == 1) {
+                    var name = backup_name(0 - 100, src);
+                    # Not through a symlink of that name, nor into a file with other names.
+                    if (name != 0) {
+                        if (fs_lstat_at(0 - 100, name, &st) == 0) {
+                            if (fs_is_reg(&st) == 0 || fs_nlink(&st) > 1) { name = 0; }
+                        }
+                    }
+                    if (name != 0) {
+                        dst = name;
+                        backup_off();
+                    }
+                }
+            }
         }
-    }
-    # `-p`, `--preserve[=LIST]`, `--no-preserve=LIST`, `-a` and `-d`, resolved in
-    # order by `_cp_scan_order` above. ⚠ GNU's forms are CUMULATIVE — `-p
-    # --preserve=links` preserves all four — and the walk ORs each onto the last.
-    var preserve = _cp_o_pres;
-    # One map for the whole invocation, so a hard link is preserved ACROSS
-    # operands and not merely within one tree.
-    _cp_links = 0;
-    _cp_link_track_failed = 0;
-    # ⚠ Unconditional, unlike the link map: the just-created guard is not part of
-    # `--preserve=links`, it is what `cp` should always have done.
-    _cp_created = fs_inoset_new();
-    _cp_path    = fs_dirstack_new();
-    if ((preserve & CP_PRES_LINKS) != 0) {
-        _cp_links = fs_inoset_new();
-        if (_cp_links == 0) {
-            _cp_prefix(); k_write( 2, "--preserve=links: out of memory\n", 32);
-            return EXIT_FAILURE;
-        }
-    }
-    var verbose: i64 = 0;
-    if (flags_get_bool(_cp_spec, _cp_v_idx) == 1) { verbose = 1; }
-    var recursive: i64 = 0;
-    if (flags_get_bool(_cp_spec, _cp_R_idx) == 1) { recursive = 1; }
-    if (flags_get_bool(_cp_spec, _cp_r_idx) == 1) { recursive = 1; }
-    if (_cp_o_archive == 1) { recursive = 1; }
-
-    # ADR 0002 hard rule #4: -i on a non-tty stdin is a usage error,
-    # invocation-wide, even before any operand classification.
-    if (interactive == 1) {
-        if (_cp_isatty(0) == 0) {
-            _cp_prefix(); k_write( 2, "error: -i requires stdin to be a terminal\n", 42);
-            return EXIT_USAGE;
-        }
-    }
-
-    # -P / -H / -L (and -a, -d): LAST ONE WINS, in command-line order — see
-    # `_cp_scan_order`, which replaced a precedence that only claimed to be.
-    var policy = _cp_o_policy;
-
-    var dst_arg = flags_positional(_cp_spec, npos - 1);
-    var dst_is_dir = _cp_is_dir_path(dst_arg);
-
-    var any_failed: i64 = 0;
-    if (dst_is_dir == 0) {
-        if (npos != 2) {
-            _cp_prefix(); k_write( 2, "error: with multiple sources, the last operand must be a directory\n", 67);
-            return EXIT_USAGE;
-        }
-        var src = flags_positional(_cp_spec, 0);
-        var r = _cp_operand(src, dst_arg, recursive, policy, force, interactive, preserve, verbose);
-        if (r != 0) { any_failed = 1; }
-        if (r == (0 - 9999)) { return EXIT_USAGE; }
-    } else {
-        var i: i64 = 0;
-        while (i < npos - 1) {
-            var src = flags_positional(_cp_spec, i);
-            var base = path_basename_ptr(src);
-            var dst = path_join(dst_arg, base);
-            var r = _cp_operand(src, dst, recursive, policy, force, interactive, preserve, verbose);
-            if (r != 0) { any_failed = 1; }
-            if (r == (0 - 9999)) { return EXIT_USAGE; }
-            i = i + 1;
-        }
+        # The directory's own name, a symlink that leads back to where it is: moved aside, there is no way in.
+        var self: i64 = 0;
+        if (into == 1 && backup_control() != BACKUP_NONE) { self = fs_same_entry(0 - 100, target, 0 - 100, dst); }
+        if (self == 1) {
+            _cp_say("", target, " and ", dst, " are the same file", 0);
+            any_failed = 1;
+        } elif (_cp_operand(src, dst) != 0) { any_failed = 1; }
+        i = i + 1;
     }
 
     if (any_failed == 1) { return EXIT_FAILURE; }

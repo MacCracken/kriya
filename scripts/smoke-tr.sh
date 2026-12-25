@@ -4,7 +4,8 @@
 # Compares output cell-by-cell against GNU `tr` for every shipped
 # mode + set-grammar feature: literal chars, ranges, backslash
 # escapes (named + octal), POSIX character classes, complement,
-# delete, squeeze, and the combined `-d -s` mode.
+# delete, squeeze, and the combined `-d -s` mode. `difffuzz-tr.py` draws
+# the SETs this does not think of.
 
 set -e
 
@@ -156,6 +157,143 @@ grc=0; printf 'aaa' | tr -s '[a*]' >/dev/null 2>&1 || grc=$?
 if [ "$grc" -ne 0 ]; then PASS=$((PASS + 1)); else
     FAIL=$((FAIL + 1)); echo "FAIL set-syntax: GNU should also refuse [c*] in SET1" >&2
 fi
+
+# --- how a SET is read, and what is refused (1.9.5) ---------------------------
+#
+# Output and refusal against GNU, over every byte value. ⚠ kriya refuses with 2 where GNU has 1
+# (ADR 0008), and a refusal writes nothing.
+ALL=$(mktemp)
+trap 'rm -f "$ALL"' EXIT
+awk 'BEGIN { for (i = 0; i < 256; i++) printf "%c", i }' </dev/null >"$ALL"
+printf 'aabbccxxyyzz  AABB0011--[[]]\n\n::==**\\\\' >>"$ALL"
+gnu_same() {
+    label=$1; shift
+    grc=0; g=$(LC_ALL=C timeout 20 tr "$@" <"$ALL" 2>/dev/null | od -An -c; exit 0)
+    LC_ALL=C timeout 20 tr "$@" <"$ALL" >/dev/null 2>&1 || grc=$?
+    krc=0; k=$(timeout 20 "$BIN" tr "$@" <"$ALL" 2>/dev/null | od -An -c; exit 0)
+    timeout 20 "$BIN" tr "$@" <"$ALL" >/dev/null 2>&1 || krc=$?
+    if [ "$grc" -ne 0 ]; then grc=2; fi
+    eq_bytes "tr $label" "$grc $g" "$krc $k"
+}
+
+# ⛔ A SET WAS WRITTEN OUT INTO 1,024 BYTES WITH NO BOUND, and one longer than that wrote past the
+# end of it: a crash, or a wrong table.
+AZ100=$(awk 'BEGIN { for (i = 0; i < 100; i++) printf "a-z" }' </dev/null)
+A3000=$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "a" }' </dev/null)
+gnu_same "a hundred ranges"             "$AZ100" "$AZ100"
+gnu_same "a hundred ranges, one byte"   "$AZ100" X
+gnu_same "3,000 bytes"                  "$A3000" "${A3000}b"
+gnu_same "3,000 bytes, then one"        "${A3000}b" "${A3000}X"
+gnu_same "[a*1100]b"                    '[a*1100]b' '[x*1100]y'
+gnu_same "[a*300]b under -d"            -d '[a*300]b'
+gnu_same "counts pair by position"      '[a*300]b' '[x*300]y'
+gnu_same "counts, one short"            '[a*300]b' '[x*299]yz'
+gnu_same "x*2000 after a byte"          ab 'y[x*2000]'
+gnu_same "a control byte repeated"      ab '[\001*1300]'
+gnu_same "a*1500 after two"             -s abc 'xy[a*1500]'
+# GNU counts a repeat out one by one where kriya does not, so these two are checked by value.
+eq_bytes "tr [x*500000000]" "xxxx" "$(printf 'abcd' | timeout 5 "$BIN" tr abcd '[x*500000000]')"
+eq_bytes "tr a huge count in both SETs" "zxy" \
+    "$(printf 'abc' | timeout 5 "$BIN" tr 'a[b*9000000000000000000]c' 'z[x*9000000000000000000]y')"
+eq_bytes "tr a count past 2^63" "xxx" "$(printf 'abc' | timeout 5 "$BIN" tr abc '[x*9223372036854775808]')"
+
+# ⛔ ESCAPES ARE READ BEFORE THE CONSTRUCTS. `[\n*]`, POSIX's own example, was four bytes.
+gnu_same "POSIX's word list"            -cs '[:alpha:]' '[\n*]'
+gnu_same "[\\n*2]x"                     abc '[\n*2]x'
+gnu_same "[\\012*]"                     abc '[\012*]'
+gnu_same "[=\\n=]"                      '[=\n=]' X
+gnu_same "[\\]*2]"                      abc '[\]*2]y'
+gnu_same "[=]=]"                        '[=]=]' X
+gnu_same "a range between escapes"      '\101-\103' x
+gnu_same "\\0-\\10"                     '\0-\10' x
+gnu_same "\\400 is two bytes"           '\400' xy
+gnu_same "a backslash at the end"       'ab\' xyz
+# An escaped byte is only itself.
+gnu_same "a\\-c is three bytes"         'a\-c' xyz
+gnu_same "\\[a*]"                       '\[a*]' vwxyz
+gnu_same "[a\\*3]"                      '[a\*3]' vwxyz
+gnu_same "[\\:alpha:]"                  '[\:alpha:]' X
+gnu_same "[:alpha\\:]"                  '[:alpha\:]' X
+
+# ⛔ WHAT NAMES NOTHING IS REFUSED: `[:foo:]` was the bytes it is written with.
+gnu_same "[:foo:]"                      -d '[:foo:]'
+gnu_same "[::]"                         -d '[::]'
+gnu_same "[==]"                         -d '[==]'
+gnu_same "[=ab=]"                       -d '[=ab=]'
+gnu_same "[:*3] is a repeat"            -d '[:*3]'
+gnu_same "[=*2] is a repeat"            -d '[=*2]'
+gnu_same "[:*] in SET2"                 abc '[:*]'
+gnu_same "[:*3][:digit:]"               -d '[:*3][:digit:]'
+gnu_same "[:alpha, not closed"          -d '[:alpha'
+gnu_same "[:"                           -d '[:'
+gnu_same "[*]"                          -d '[*]'
+gnu_same "[x-"                          -d '[x-'
+gnu_same "[a-c]"                        '[a-c]' vwxyz
+gnu_same "z-a runs backwards"           z-a x
+gnu_same "\\102-\\101 runs backwards"   '\102-\101' x
+gnu_same "z\\-a does not"               'z\-a' xyz
+gnu_same "a-a"                          a-a x
+gnu_same "a-"                           a- xy
+gnu_same "[x*089]"                      abc '[x*089]'
+gnu_same "[x*b]"                        abc '[x*b]'
+gnu_same "[x*-1]"                       abc '[x*-1]'
+gnu_same "[x* 2]y"                      abc '[x* 2]y'
+gnu_same "[x*18446744073709551617]"     abc '[x*18446744073709551617]'
+gnu_same "[x*0] is [x*]"                abc '[x*0]y'
+gnu_same "[x*3, not closed"             abcdef '[x*3'
+gnu_same "[x*, not closed"              abcdef '[x*'
+
+# `[c*]` takes what SET1 has left over once the rest of SET2 is counted.
+gnu_same "[x*]y"                        abc '[x*]y'
+gnu_same "y[x*]z"                       a-j 'y[x*]z'
+gnu_same "[x*]yz, SET1 shorter"         a '[x*]yz'
+gnu_same "-c and [x*]y"                 -c abc '[x*]y'
+gnu_same "two of them"                  abc '[x*][y*]'
+gnu_same "in SET1"                      '[x*]' abc
+gnu_same "under -d -s"                  -ds abc '[x*]'
+gnu_same "[z*] of nothing left, -s"     -s ab 'xy[z*]'
+
+# The pairs GNU refuses, and only when it translates.
+gnu_same "an empty SET2"                abc ''
+gnu_same "an empty SET2 under -t"       -t abc ''
+gnu_same "both empty"                   '' ''
+gnu_same "[=x=] in SET2"                abc '[=x=]'
+gnu_same "[=x=] in SET2 under -d -s"    -ds abc '[=x=]'
+gnu_same "[:digit:] in SET2"            abc '[:digit:]'
+gnu_same "[:digit:] under -d -s"        -ds abc '[:digit:]'
+gnu_same "a class opposite no class"    a-z '[:upper:]'
+gnu_same "a class one byte out"         'a[:lower:]' '[:upper:]b'
+gnu_same "SET2 ends in a class"         '[:lower:]0-9' '[:upper:]'
+gnu_same "the same under -t"            -t '[:lower:]0-9' '[:upper:]'
+gnu_same "two classes and a tail"       '[:lower:][:upper:]0-9' '[:upper:][:lower:]x'
+gnu_same "a class opposite itself"      'c[:lower:]' '~[:lower:]'
+gnu_same "...and its own first byte"    'a[:lower:]' '~[:lower:]'
+gnu_same "upper opposite itself"        '[:upper:]A' '[:upper:]x'
+gnu_same "-c of a class to two bytes"   -c '[:alpha:]' xy
+gnu_same "-c of a class to one"         -c '[:alpha:]' 'x[x*]'
+gnu_same "-c of a class to too many"    -c '[:alpha:]' '[x*300]'
+gnu_same "-ct of a class"               -ct '[:alpha:]' x
+gnu_same "-c to a class"                -c a-c '[:upper:]x'
+
+# -C is POSIX's other letter for the complement.
+gnu_same "-Cd"                          -Cd a-z
+gnu_same "-C SET1 SET2"                 -C a-z X
+gnu_same "-Cs"                          -Cs a-z
+gnu_same "-c -C"                        -c -C -d a-z
+
+# Options end at SET1.
+gnu_same "'_ ' '--'"                    '_ ' '--'
+gnu_same "a -d is two SETs"             ab -d
+gnu_same "a b -d is three"              a b -d
+gnu_same "-- before a SET"              -- -a xy
+
+# ⛔ A FAILED WRITE ENDS THE RUN: it was called a failure of "(stdin)".
+if [ -w /dev/full ]; then
+    rc=0; err=$(timeout 10 sh -c 'yes | "$1" tr y n >/dev/full' sh "$BIN" 2>&1) || rc=$?
+    eq_bytes "tr to a full disk" "1 kriya tr: write error: no space left on device" "$rc $err"
+fi
+rc=0; err=$("$BIN" tr a b <"$ROOT" 2>&1) || rc=$?
+eq_bytes "tr reading a directory" "1 kriya tr: '(stdin)': is a directory" "$rc $err"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

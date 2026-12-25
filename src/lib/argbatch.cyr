@@ -28,6 +28,7 @@ enum ArgBatchLimit {
     AB_POSIX_MIN     = 4096;      # _POSIX_ARG_MAX, the smallest any system has
     AB_ARG_MAX_FLOOR = 131072;    # glibc's legacy ARG_MAX
     AB_ARG_MAX_CAP   = 6291456;   # the kernel's 3/4 of an 8 MiB _STK_LIM
+    AB_AGNOS_MAX     = 768;       # agnos's 1,024 bytes, less room for the command's path
 }
 
 # The soft RLIMIT_STACK in bytes; 0 when it cannot be read, and on agnos, which
@@ -48,8 +49,6 @@ fn ab_stack_limit(): i64 {
 
 # ARG_MAX as glibc's `sysconf (_SC_ARG_MAX)` computes it: RLIMIT_STACK / 4,
 # clamped to [131,072, 6,291,456].
-# ⚠ agnos has no rlimits and its exec passes no arguments at all
-# (`lib/process_agnos.cyr`); it gets the floor.
 fn ab_sys_arg_max(): i64 {
     var sl = ab_stack_limit();
     if (sl == 0) { return AB_ARG_MAX_FLOOR; }
@@ -65,45 +64,35 @@ var _ab_env_vec  = 0;   # vec of cstr
 var _ab_envp     = 0;   # NULL-terminated pointer array for execve
 var _ab_env_size = 0;   # sum of strlen + 1: GNU's `bc_size_of_environment`
 
-# ⭐ One reader where `find` and `xargs` each carried a copy of this loop.
+# The environment this process was started with, a vector of strings. ⛔ From the entry stack, through
+# the stdlib's `env_block`, not from /proc/self/environ (1.9.5): in a chroot without /proc, or with
+# no free descriptor, that open failed, and `env`, `xargs` and `find -exec` ran their commands with
+# an EMPTY environment and said nothing.
 fn ab_env(): i64 {
     if (_ab_env_vec != 0) { return _ab_env_vec; }
     var v = vec_new();
-    var fd = k_open("/proc/self/environ", 0, 0);
-    if (fd < 0) { _ab_env_vec = v; return v; }
-    var cap: i64 = 4096;
-    var buf = alloc(cap);
+    #ifdef CYRIUS_TARGET_AGNOS
+    # `env_block` has no agnos arm: argc, the argv pointers and their NULL, then envp.
+    var base = _agnos_argv_base();
+    if (base != 0) {
+        var ep = base + 8 + (load64(base) + 1) * 8;
+        while (load64(ep) != 0) {
+            vec_push(v, load64(ep));
+            _ab_env_size = _ab_env_size + strlen(load64(ep)) + 1;
+            ep = ep + 8;
+        }
+    }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var used: i64 = 0;
-    var loop: i64 = 1;
-    while (loop == 1) {
-        if (used + 4096 > cap) {
-            var newcap = cap * 2;
-            var newbuf = alloc(newcap);
-            memcpy(newbuf, buf, used);
-            buf = newbuf;
-            cap = newcap;
-        }
-        var n = k_read( fd, buf + used, 4096);
-        if (n < 0) {
-            if ((0 - n) == 4) { } else { loop = 0; }
-        } else {
-            if (n == 0) { loop = 0; }
-            else { used = used + n; }
-        }
+    var buf = env_block(&used);
+    var at: i64 = 0;
+    while (at < used) {
+        vec_push(v, buf + at);
+        at = at + strlen(buf + at) + 1;
     }
-    k_close( fd);
-    var start: i64 = 0;
-    var i: i64 = 0;
-    while (i < used) {
-        if (load8(buf + i) == 0) {
-            if (i > start) {
-                vec_push(v, buf + start);
-                _ab_env_size = _ab_env_size + (i - start) + 1;
-            }
-            start = i + 1;
-        }
-        i = i + 1;
-    }
+    _ab_env_size = used;
+    #endif
     _ab_env_vec = v;
     return v;
 }
@@ -134,6 +123,11 @@ fn ab_envp(): i64 {
 # environment leaves no room, which GNU reports as *environment is too large
 # for exec*.
 fn ab_posix_max(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    # The whole argv is 1,024 bytes there, and the environment has its own; the command's path takes
+    # the place of its name, so some is kept for that.
+    return AB_AGNOS_MAX;
+    #endif
     var am = ab_sys_arg_max();
     var env = ab_env_bytes();
     if (env > am) { return 0 - 1; }
@@ -149,7 +143,14 @@ fn ab_default_buf(posix_max): i64 {
 }
 
 # The most arguments one command line may have: a pointer each.
-fn ab_max_arg_count(posix_max): i64 { return posix_max / 8 - 2; }
+fn ab_max_arg_count(posix_max): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 16;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return posix_max / 8 - 2;
+    #endif
+}
 
 # --- the builder ----------------------------------------------------------
 
@@ -191,7 +192,6 @@ fn ab_new(arg_max, max_count): i64 {
 fn ab_argc(b): i64 { return load64(b + AB_ARGC); }
 fn ab_chars(b): i64 { return load64(b + AB_CHARS); }
 fn ab_init_argc(b): i64 { return load64(b + AB_INIT_ARGC); }
-fn ab_arg_max(b): i64 { return load64(b + AB_ARG_MAX); }
 fn ab_max_count(b): i64 { return load64(b + AB_MAX_COUNT); }
 fn ab_arg(b, i): i64 { return load64(load64(b + AB_ARGV) + i * 8); }
 

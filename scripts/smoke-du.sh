@@ -51,7 +51,10 @@ gen_payload big5m 5120
 # file can report 0 blocks — kriya and GNU can sample the same file on opposite
 # sides of the flush and disagree about a file neither of them touched.
 # Cheap insurance; the fixtures are built once.
-sync 2>/dev/null || true
+# Only this suite's files, one fsync each: a bare `sync` waits for every file system on the machine, and
+# one that was being unmounted held four suites for five minutes.
+settle() { find "$WORK" \( -type f -o -type d \) -exec sync {} + 2>/dev/null || true; }
+settle
 
 PASS=0
 FAIL=0
@@ -186,7 +189,7 @@ done
 expect_exit "du -d -1 refused (GNU clamps to 0)" 2 "$BIN" du -d -1 d16
 expect_exit "du -d 0x2 refused (GNU reads hex)"  2 "$BIN" du -d 0x2 d16
 err=$("$BIN" du -d 18446744073709551617 d16 2>&1 >/dev/null || true)
-expect_eq "du -d diagnostic" "kriya du: 18446744073709551617: invalid maximum depth" "$err"
+expect_eq "du -d diagnostic" "kriya du: error: invalid maximum depth '18446744073709551617'" "$err"
 
 # --- --exclude, -X, --inodes, -0, -x (1.8.3) ---------------------------
 # Measured against coreutils 9.4 and 9.7: identical on every case here.
@@ -263,6 +266,214 @@ if [ "$(id -u)" != 0 ]; then
         "$("$BIN" du dnr 2>&1 >/dev/null | grep -c "cannot read directory 'dnr/u'" || true)"
     chmod 755 dnr/u
 fi
+
+# --- 1.9.5: units ---------------------------------------------------------
+# ⛔ `-h` WAS WRONG AT EVERY CARRY: a file one byte short of 1 MiB was `1024K` (GNU `1.0M`), 10,433,331
+# bytes were `10.0M` for `10M`, a petabyte was `1024T`. And `-k` did not take `-h` back, nor leave
+# `-b`'s lengths alone: the last of `-h`, `-k` and `-b` sets the unit, and `-b` counts lengths
+# whatever follows it.
+mkdir units
+_i=0
+for _s in 1 1023 1024 1025 10137 10240 10241 1047552 1048575 1048576 1048577 10433331 10485760 \
+          1072693248 1073741823 1099511627775; do
+    _i=$((_i + 1)); truncate -s "$_s" "units/s$_i"
+done
+sorted_check "du -bh at every rounding boundary" -abh units
+for _u in -h -k -b -hk -kh -bk -kb -bh -hb -bhk -bkh; do
+    sorted_check "du $_u" "$_u" -a units ex/t
+    sorted_check "du $_u -c -S" "$_u" -c -S ex/t
+done
+# Past ext4's 16 TiB: a tmpfs takes a length up to 2^63 - 1.
+if [ -w /dev/shm ]; then
+    _far=$(mktemp /dev/shm/kriya-du.XXXXXX)
+    for _s in 1125899906842624 1152921504606846976 9223372036854775807; do
+        truncate -s "$_s" "$_far"
+        sorted_check "du -bh of $_s bytes" -bh "$_far"
+        sorted_check "du -bk of $_s bytes" -bk "$_far"
+    done
+    rm "$_far"
+    # ⛔ Lengths were added as signed numbers: two of 2^63 - 1 were `0` in the default unit, two of
+    # 5 EiB twenty digits under -h. Three of them pass 2^64 too, and are GNU's `Infinity`.
+    _far=$(mktemp -d /dev/shm/kriya-du.XXXXXX)
+    mkdir "$_far/d"
+    for _s in 5764607523034234880 9223372036854775807; do
+        rm -f "$_far/x" "$_far/d/y"
+        truncate -s "$_s" "$_far/x" "$_far/d/y"
+        for _u in -b -bh -bk "--apparent-size -h" "-bh -S" "-bk -s"; do
+            sorted_check "du $_u of two files of $_s bytes" $_u -c "$_far/x" "$_far/d/y"
+            sorted_check "du $_u of a directory with them" $_u "$_far"
+        done
+    done
+    truncate -s 9223372036854775807 "$_far/z"
+    for _u in -b -bh -bk "-b -S"; do sorted_check "du $_u past 2^64 bytes" $_u -c "$_far"; done
+    expect_eq "...is Infinity" "Infinity	$_far" "$("$BIN" du -sb "$_far")"
+    rm -r "$_far"
+fi
+expect_eq "-- ends the options" "4	./-h" "$(cd units && echo x > ./-h && "$BIN" du -- ./-h)"
+expect_exit "du -- -h names a file" 1 "$BIN" du -- -h
+# `--apparent-size` is `-b` without its unit.
+for _u in "" -k -h -b -hk -bh; do
+    sorted_check "du --apparent-size $_u" --apparent-size $_u -a units ex/t
+    sorted_check "du $_u --apparent-size -S" $_u --apparent-size -S ex/t
+done
+rm -r units
+
+# --- 1.9.5: -s against -d ---
+# ⛔ `du -s -d 2` was taken at exit 0, and the depth ignored. A depth of 0 is what -s means, so GNU
+# only warns.
+sorted_check "du -s -d 0" -s -d 0 ex/t
+expect_eq "...with GNU's warning" "kriya du: warning: summarizing is the same as using --max-depth=0" \
+    "$("$BIN" du -s -d 0 ex/t 2>&1 >/dev/null)"
+expect_exit "du -s -d 2 refused (GNU too)" 2 "$BIN" du -s -d 2 ex/t
+expect_eq "...and says so" "kriya du: error: summarizing conflicts with --max-depth '2'" \
+    "$("$BIN" du -d 2 -s ex/t 2>&1 || true)"
+_grc=0; du -s -d 2 ex/t >/dev/null 2>&1 || _grc=$?
+expect_eq "...as GNU does" "1" "$_grc"
+sorted_check "the last -d is the one that counts" -s -d 2 -d 0 ex/t
+
+# --- 1.9.5: -H and -D follow an operand and nothing below it ---
+mkdir -p dref/d/sub dref/far; gen_payload dref/d/sub/f 8; gen_payload dref/far/g 24
+ln -s d dref/ln; ln -s ../far dref/d/in; ln -s nowhere dref/dang
+for _o in "-H" "-D" "--dereference-args" "-HP" "-PH" "-LH" "-HL" "-LD" "-H -c" "-H -d 0" "-H -b" "-H -l" "-H -x"; do
+    sorted_check "du $_o" $_o -a dref/ln dref/d/in dref/far
+    sorted_check "du $_o, one operand" $_o -a dref/ln
+done
+sorted_check "du -H of a file, of a directory" -H -a dref/far/g dref/d
+expect_eq "du -H of a dangling link" "1 kriya du: cannot access 'dref/dang': no such file or directory" \
+    "$(_r=0; _e=$("$BIN" du -H dref/dang 2>&1) || _r=$?; echo "$_r $_e")"
+rm -r dref
+
+# --- 1.9.5: a -X FILE that cannot be read ---
+# ⛔ Every read error was the end of the file, so `-X` of a directory excluded nothing, at exit 0.
+expect_eq "du -X DIRECTORY" "1 kriya du: ex: is a directory" \
+    "$(_r=0; _e=$("$BIN" du -X ex ex/t 2>&1) || _r=$?; echo "$_r $_e")"
+expect_eq "du -X - reads standard input" "$(printf '*.o\nsub  ' | du -a -X - ex/t | sort)" \
+    "$(printf '*.o\nsub  ' | "$BIN" du -a -X - ex/t | sort)"
+# A pattern with no wildcard is compared and not matched: a lone backslash at its end is a backslash.
+mkdir -p bs/b bs/c; for _f in 'bs/\' 'bs/a\' bs/a bs/b/f; do head -c 9000 /dev/zero > "$_f"; done
+sorted_check "--exclude='\\'"      -a '--exclude=\' bs
+sorted_check "--exclude='a\\'"     -a '--exclude=a\' bs
+sorted_check "--exclude='*\\'"     -a '--exclude=*\' bs
+sorted_check "--exclude='a\\\\'"  -a '--exclude=a\\' bs
+# ...with what follows every slash, where a wildcard is not tried between two.
+sorted_check "--exclude= bs/"         -a --exclude= bs/
+sorted_check "--exclude= bs"          -a --exclude= bs
+sorted_check "--exclude=/b bs//b"     -a --exclude=/b bs//b
+sorted_check "--exclude=/[b] bs//b"   -a '--exclude=/[b]' bs//b
+sorted_check "--exclude='\\b'"        -a '--exclude=\b' bs
+# Several slashes after an operand count as one, and the names below it are `bs/b`.
+for _o in bs/ bs// bs///; do
+    sorted_check "$_o"                 -a "$_o"
+    sorted_check "--exclude=bs/b $_o"  --exclude=bs/b "$_o"
+done
+expect_eq "...and it did exclude" "0" "$(printf '*.o\nsub  ' | "$BIN" du -a -X - ex/t | grep -c '\.o$' || true)"
+{ printf '%070000d' 0; printf '\n*.o\n'; } > ex/long
+sorted_check "du -X FILE with a line of 70,000 bytes" -a -X ex/long ex/t
+
+# --- 1.9.5: a value on an option that takes none ---
+# ⛔ `du --all=0` was `du --all`.
+for _o in all summarize total human-readable bytes apparent-size dereference no-dereference \
+          dereference-args separate-dirs count-links one-file-system inodes null; do
+    expect_exit "du --$_o=0 refused" 2 "$BIN" du "--$_o=0" ex/t
+done
+
+# --- 1.9.5: a directory read that fails ---
+# ⛔ It ended the directory in silence: a total that was too small, at exit 0. ⚠ ENOENT stays silent:
+# it is what Linux answers for a directory removed while open (smoke-vanish.sh).
+_SE="python3 -I $ROOT/scripts/fault-run.py"
+if python3 -I "$ROOT/scripts/fault-run.py" getdents64=5 -- ls . > /dev/null 2>&1 || [ $? != 125 ]; then
+    for _a in "-a" "-s" "-b -a" "-c" "-d 0" "-h"; do
+        _rc=0; _k=$($_SE getdents64=5 -- "$BIN" du $_a ex/t 2>"$WORK/ke") || _rc=$?
+        _grc=0; _g=$($_SE getdents64=5 -- du $_a ex/t 2>/dev/null) || _grc=$?
+        expect_eq "a directory that cannot be read: du $_a" "$_g rc=$_grc" "$_k rc=$_rc"
+        expect_eq "...with the reason" "kriya du: cannot read directory 'ex/t': input/output error" "$(cat "$WORK/ke")"
+    done
+    expect_eq "...but ENOENT is the end of a removed one" "0 0" \
+        "$(_r=0; _e=$($_SE getdents64=2 -- "$BIN" du ex/t 2>&1 >/dev/null) || _r=$?; echo "$_r ${#_e}")"
+else
+    echo "skip: nothing can be traced here -- a failing directory read is not exercised"
+fi
+
+# --- 1.9.5: names in a message ---
+# ⛔ Written raw, a name with a newline in it made a second line, and one with an escape sequence
+# reached the terminal.
+expect_eq "a newline in the name of a missing operand" "kriya du: cannot access 'x'\$'\\n''y': no such file or directory" \
+    "$("$BIN" du "$(printf 'x\ny')" 2>&1 || true)"
+
+# --- 1.9.5: what needs a mount ---
+# Bind mounts, and a file system made to order (scripts/fusefs.py), in a mount namespace of its own.
+cat > ns.sh <<'NSEOF'
+set -e
+BIN=$1; FUSEFS=$2; cd "$3"
+same() {   # same LABEL ARG... — the lines and the status, against GNU
+    _l=$1; shift
+    _gr=0; du "$@" > g.out 2>/dev/null || _gr=$?
+    _kr=0; "$BIN" du "$@" > k.out 2>k.err || _kr=$?
+    if [ "$(sort g.out)" = "$(sort k.out)" ] && [ $_gr = $_kr ]; then echo "same $_l"
+    else echo "differ $_l"; diff g.out k.out || true; fi
+}
+mount -t tmpfs none . && cd "$3" || exit 3
+# A tree mounted inside itself, and one whose repeated directory lies below the mount point.
+mkdir -p top/sub/again top/x P/anc/a/b
+head -c 100000 /dev/zero > top/x/f; head -c 40000 /dev/zero > P/anc/f
+mount --bind top top/sub/again
+mount --bind P P/anc/a/b
+for _a in -k -a -s -b -l -al -c -S -x --inodes; do
+    same "$_a, a tree mounted in itself" $_a top
+    same "$_a, an ancestor's parent mounted below" $_a P/anc
+done
+same "two operands" top P/anc
+echo "once: $([ "$("$BIN" du -s top | cut -f1)" = "$("$BIN" du -s top/x | cut -f1)" ] && echo yes)"
+umount top/sub/again P/anc/a/b
+# -x: a mounted FILE is on another file system too.
+mkdir x; mount -t tmpfs none x; head -c 50000 /dev/zero > x/other
+: > top/hole; mount --bind x/other top/hole
+same "-x, a file mounted over a file" -x -a top
+same "-xs, a file mounted over a file" -x -s top
+same "the same without -x" -a top
+echo "-x lists it: $("$BIN" du -x -a top | grep -c hole || true)"
+umount top/hole
+mkdir m
+if python3 -I "$FUSEFS" m odd 2>/dev/null; then
+    # ⛔ Rounding each file up to 1 KiB made ten files of one 512-byte block 10 KiB.
+    for _a in -k -a -s -h -c -S; do same "$_a, odd block counts" $_a m; done
+    echo "ten half-KiB files: $("$BIN" du -s m)"
+    umount m
+    python3 -I "$FUSEFS" m rderr
+    same "-a, a read that fails half way" -a m
+    # ⚠ Without -a GNU loses the line, and with two operands the message and the status too.
+    _r=0; "$BIN" du m/d1 m > k.out 2>k.err || _r=$?
+    echo "half way: $_r $(cat k.err k.out | tr '\n\t' '; ')"
+    umount m
+fi
+NSEOF
+mkdir ns
+_ns=
+if unshare -m -r true 2>/dev/null; then
+    unshare -m -r sh ns.sh "$BIN" "$ROOT/scripts/fusefs.py" "$WORK/ns" > ns.out 2>ns.err || true
+    _ns=$(cat ns.out)
+fi
+if [ -z "$_ns" ]; then
+    echo "skip: no unprivileged mount namespace -- mounts are not exercised"
+else
+    expect_eq "every line and status under mounts is GNU's" "" "$(grep -v '^same ' ns.out | grep -v '^once: ' |
+        grep -v '^-x lists' | grep -v '^ten half' | grep -v '^half way' || true)"
+    expect_eq "...and they ran" "22" "$(grep -c '^same .*mount' ns.out || true)"
+    expect_eq "a tree mounted in itself is counted once" "once: yes" "$(grep '^once' ns.out)"
+    expect_eq "-x leaves a mounted file out" "-x lists it: 0" "$(grep '^-x lists' ns.out)"
+    if grep -q '^ten half' ns.out; then
+        expect_eq "ten files of 512 bytes" "ten half-KiB files: 6	m" "$(grep '^ten half' ns.out)"
+        expect_eq "a read that fails half way: the lines and the total stand" \
+            "half way: 1 kriya du: cannot read directory 'm/d1': input/output error;2 m/d1;1 m;" "$(grep '^half way' ns.out)"
+    else
+        echo "skip: no FUSE here -- odd block counts are not exercised"
+    fi
+fi
+
+# --- 1.9.5: --help and --version anywhere among the options ---
+# ⛔ They counted only as the first word: `du -s --help` was an unknown option.
+expect_eq "du -s --help" "$("$BIN" du --help)" "$("$BIN" du -s --help 2>&1)"
+expect_eq "du -s --version" "$("$BIN" du --version)" "$("$BIN" du -s --version 2>&1)"
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

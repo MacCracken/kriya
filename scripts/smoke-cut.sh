@@ -242,6 +242,144 @@ expect_eq "cut -b 2-1 diagnostic" "kriya cut: 2-1: invalid decreasing range" "$e
 # ⚠ GNU goes to 2^64 - 2; kriya holds 2^63 - 1 and refuses the band between.
 expect_exit "cut -f 9223372036854775808 refused (GNU takes it)" 2 "$BIN" cut -f 9223372036854775808 d16_tabs
 
+# --- 1.9.5: lines of any length, every option used, an end to it -----------------
+# c_is LABEL EXPECTED INPUT ARGS...: both texts are printf formats, compared byte for byte. The
+# expected ones are GNU 9.12's; an older `cut` answers some of them differently.
+c_is() {
+    _l=$1; _e=$(printf "$2" | od -An -c); _i=$3; shift 3
+    expect_eq "$_l" "$_e" "$(printf "$_i" | "$BIN" cut "$@" 2>&1 | od -An -c)"
+}
+
+# ⛔ A LINE WAS CUT SHORT AT 65,535 BYTES, with a warning and exit 0: field 2 of a long record was
+# half of itself, and every field after it was missing.
+head -c 200000 /dev/zero | tr '\0' x > long
+printf ',end,%s\nshort,2\n' "$(cat long)" >> long
+expect_eq "a 200 KB field, and what follows it" "end short:2" \
+    "$("$BIN" cut -d, -f2 long | head -1) $("$BIN" cut -d, -f1- --output-delimiter=: long | tail -1)"
+for _a in "-d, -f1" "-d, -f3" "-d, -f2-" "-b65530-65540,199999-" "-c200001-200005" "-b1-" "--complement -b2-400000"; do
+    expect_eq "a long line, cut $_a" "$(cut $_a long | cksum)" "$("$BIN" cut $_a long 2>&1 | cksum)"
+done
+
+# ⛔ AND NO MODE HOLDS THE LINE: 1.9.5 did at first, and a line of 60 MB did not fit in 40.
+x60() { head -c 60000000 /dev/zero | tr '\0' x; printf '%s\nab,cd\n' "$1"; }
+c_60() {
+    expect_eq "60 MB in one line, cut $1" "$2" "$(x60 "$3" | (ulimit -v 40000; "$BIN" cut $1 2>&1) | tr '\n' ' ')"
+}
+c_60 "-b1-3"        "xxx ab, "
+c_60 "-b2,60000002-" "xz b "        ,z
+c_60 "-c1-3"        "xxx ab, "
+c_60 "-c2,60000002-" "xz b "        ',z'
+c_60 "-n -b1,3"     "xx a, "
+c_60 "-d, -s -f2"   "z cd "           ,z
+c_60 "-d, -s -f3"   "zz  "            ,z,zz
+expect_eq "60 MB in one line, cut -f1" "$(x60 '' | cksum)" "$(x60 '' | (ulimit -v 40000; "$BIN" cut -f1 2>&1) | cksum)"
+# ⚠ But for a first field that is printed only when no other follows it, or only when one does. ⛔ To say
+# there is no memory for that took memory: `kriya cut: ` and SIGSEGV.
+_n=$(printf '%5000s' '' | tr ' ' n)
+for _v in 36000 40000 44000 48000; do
+    for _a in "-f2" "-s -f1"; do
+        rc=0; err=$(x60 '' | (ulimit -v $_v; "$BIN" cut $_a - 2>&1 >/dev/null) || echo "rc $?")
+        expect_eq "cut $_a in $_v kB" "kriya cut: '(stdin)': cannot allocate memory
+rc 1" "$err"
+    done
+    # ⚠ And of a name longer than any path, whose quoting has to ask for memory.
+    err=$(x60 '' | (ulimit -v $_v; "$BIN" cut -f2 - "$_n" 2>&1 >/dev/null) || echo "rc $?")
+    expect_eq "...and a name of 5,000 bytes" "kriya cut: '(stdin)': cannot allocate memory
+kriya cut: memory exhausted
+rc 1" "$err"
+done
+
+# What a failed read cut short is cut all the same, as in GNU: a terminal that hangs up in the line.
+if command -v python3 >/dev/null 2>&1; then
+    cat > hangup.py <<'PY'
+import os, pty, subprocess, sys, tty
+m, s = pty.openpty()
+tty.setraw(s)
+os.write(s, b"abc:def\nxyz:uvw")
+os.close(s)
+p = subprocess.run(sys.argv[1:], stdin=m, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+print(p.returncode, p.stdout.decode().replace("\n", "|"))
+PY
+    for _a in "-b2-" "-c2-4" "-d: -f1" "-d: -f2" "-d, -f2" "-n -b1-2"; do
+        expect_eq "a line cut short, cut $_a" "$(cut_hup=$(printf 'abc:def\nxyz:uvw' | cut $_a | tr '\n' '|'); \
+            echo "1 ${cut_hup}kriya cut: '(stdin)': input/output error|")" \
+            "$(timeout 10 python3 -I hangup.py "$BIN" cut $_a)"
+    done
+fi
+
+# ⛔ `--output-delimiter` WAS DROPPED UNDER -b AND -c, at exit 0. ⚠ It goes between two ranges, and
+# ranges that only touch are two, which is what the date idiom is made of; overlapping ones are one.
+c_is "-c with an output delimiter"        '2026-12-24\n'  '20261224\n' -c1-4,5-6,7-8 --output-delimiter=-
+c_is "-b with one"                        'a:b:c\n'       'abcdef\n'   -b1,2,3 --output-delimiter=:
+c_is "overlapping ranges are one"         'abcd:f\n'      'abcdef\n'   -b1-3,2-4,6 --output-delimiter=:
+c_is "between the ranges --complement makes" 'a:d\n'      'abcd\n'     --complement -b2-3 --output-delimiter=:
+c_is "only between two that are there"    'a\n'           'a\n'        -b1,2,3 --output-delimiter=:
+c_is "a long output delimiter"            'a<-->c\n'      'abc\n'      -c1,3 '--output-delimiter=<-->'
+c_is "without one, nothing goes between"  'abc\n'         'abcdef\n'   -b1,2,3
+
+# ⛔ AN EMPTY VALUE WAS TAKEN FOR NO OPTION. To GNU each of these is a NUL.
+c_is "an empty --output-delimiter is a NUL" 'a\0c\n'      'a:b:c\n'    -d: -f1,3 --output-delimiter=
+c_is "an empty -d is a NUL"               'b\n'           'a\0b\0c\n'  -d '' -f2
+c_is "...and goes out as one"             'a\0c\n'        'a\0b\0c\n'  -d '' -f1,3
+expect_exit "an empty LIST is refused"    2 "$BIN" cut -f '' d16_tabs
+expect_exit "...with another list as well" 2 "$BIN" cut -b '' -f1 d16_tabs
+
+# One list, and `-d` belongs to fields.
+expect_exit "-f1 -f2 is two lists"        2 "$BIN" cut -f1 -f2 d16_tabs
+expect_exit "-b1 -b3 is two lists"        2 "$BIN" cut -b1 -b3 d16_bytes
+expect_exit "-d with -b"                  2 "$BIN" cut -d: -b1 d16_bytes
+expect_exit "-d with -c"                  2 "$BIN" cut -d: -c1 d16_bytes
+c_is "-d twice: the last"                 'b,c\n'         'a:b,c\n'    -d, -d: -f2 -s
+c_is "a two-byte -d is refused"           "kriya cut: error: --delimiter must be a single byte, not 'ab'\n" '' -d ab -f1
+
+# `-b -n`: whole characters, each when its LAST byte is selected (POSIX).
+c_is "-n -b2: not half of a character"    '\n'            'a\303\251b\n' -n -b2
+c_is "-n -b3: the whole of it"            '\303\251\n'    'a\303\251b\n' -n -b3
+c_is "-n -b1,3 with a delimiter"          'a:\303\251\n'  'a\303\251b\n' -n -b1,3 --output-delimiter=:
+c_is "-n: nothing inside a character"     'a\303\251b\n'  'a\303\251b\n' -n -b1-2,3-4 --output-delimiter=:
+c_is "-n --complement"                    'ab\n'          'a\303\251b\n' -n --complement -b3
+c_is "-n over a gap in a character"       '\342\202\254\n' '\342\202\254\n' -n -b1,3
+c_is "-n: a broken character is bytes"    '\303\n'        'a\303b\n'   -n -b2
+c_is "-n has nothing to do under -c"      '\303\251\n'    'a\303\251b\n' -n -c2
+
+# `-d` naming the line end: the lines are the fields.
+NL='
+'
+c_is "-d newline: line two"               '1:2\n'         'a:b\n1:2\nzz\n' -d "$NL" -f2
+c_is "...lines one and three"             'a:b\nzz\n'     'a:b\n1:2\nzz\n' -d "$NL" -f1,3
+c_is "...joined"                          'a:b+zz\n'      'a:b\n1:2\nzz\n' -d "$NL" -f1,3 --output-delimiter=+
+c_is "...a line there is not"             '\n'            'a\nb\n'     -d "$NL" -f9
+c_is "...one line, under -s"              ''              'a\n'        -d "$NL" -s -f2
+c_is "...no line end at all"              'a\n'           'a'          -d "$NL" -f2
+c_is "...which -s drops"                  ''              'a'          -d "$NL" -s -f1
+c_is "...by NULs"                         'b\0'           'a\0b\0c\0'  -z -d '' -f2
+c_is "...none of several, under -s"       '\n'            'a\nb\n'     -d "$NL" -s -f9
+c_is "...the --complement of them all"    '\n'            'a\nb\n'     -d "$NL" --complement -f1-
+c_is "...and under -s"                    ''              'a\nb\n'     -d "$NL" -s --complement -f1-
+
+# ⚠ With no field left to print, a line without a delimiter is still one that `-f` passes on, as POSIX has it and
+# GNU did until 9.12, whose `cut` prints an empty line for it, and nothing at all under -s.
+c_is "the --complement of every field"    '\nnone\n\n'   'a:b\nnone\nx:y\n' -d: --complement -f1-
+c_is "...under -s"                        '\n\n'          'a:b\nnone\nx:y\n' -d: -s --complement -f1-
+# ⚠ And GNU loses a character of three bytes with a gap in its selection, though its last byte is selected.
+c_is "-n: the last byte decides"          '\342\202\254\n' '\342\202\254x\n' -n -b1,3
+
+# A delimiter that a later one overrides must be one all the same.
+expect_exit "-d ab -d : is refused" 2 "$BIN" cut -d ab -d : -f1 d16_bytes
+
+# ⛔ AN INPUT WITH NO END WAS READ FOR EVER once standard output had failed.
+if [ -e /dev/full ]; then
+    rc=0; err=$(yes a:b | timeout 10 "$BIN" cut -d: -f1 2>&1 >/dev/full) || rc=$?
+    expect_eq "yes | cut >/dev/full ends" "1 kriya cut: write error: no space left on device" "$rc $err"
+    # ⚠ And only standard output: with standard error closed, the next operand is still read.
+    expect_eq "a missing operand and no stderr" "abcdef" "$("$BIN" cut -b1- nope d16_bytes 2>&- || true)"
+fi
+# The memory of one buffer, however many operands (it was another 64 KiB for each).
+set --
+_i=0
+while [ "$_i" -lt 2000 ]; do set -- "$@" d16_bytes; _i=$((_i + 1)); done
+expect_eq "2,000 operands in 40 MB" "2000" "$( (ulimit -v 40000; "$BIN" cut -b1 "$@") 2>/dev/null | wc -l | tr -d ' ')"
+
 # --- summary ---
 TOTAL=$((PASS + FAIL))
 printf "%d passed, %d failed (%d total)\n" "$PASS" "$FAIL" "$TOTAL"

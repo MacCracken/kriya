@@ -1,6 +1,6 @@
 # 0022 — `grep -E` refuses a repetition operator that repeats nothing
 
-**Status**: Accepted
+**Status**: Accepted; one case of a BRE added at 1.9.5
 **Date**: 2026-09-22
 
 ## Context
@@ -45,8 +45,15 @@ It also exits 2 on one operator repeating another:
 
     kriya grep: error: a repetition operator repeats a repetition (undefined in POSIX) in: a**
 
-The check (`_gr_ere_repeat_fault`) runs only after niyama has refused the pattern, to choose the
-message. It never decides what compiles.
+The check is part of reading the pattern (`src/lib/regex.cyr`, since 1.9.5), before niyama sees it, and
+covers `{n}{m}`, `^*`, `\<*` and a leading `{n}` as well. Until then `_gr_ere_repeat_fault` only chose the
+message for a pattern niyama had already refused.
+
+> **2026-12-24 (1.9.5): and in a BRE, a repetition right after an anchor that is not at the start**
+> (`x\>*`, `x\b\{0,1\}`). GNU 3.12 has two answers there: of the lines `x`, `x*` and `xy`, `grep 'x\>*'` selects
+> all three, as if the assertion were repeated, and `grep -o` prints `x*` alone, as if the `*` were a literal.
+> `find -regex` is not touched: glibc and niyama both read the literal. `nl -b pBRE` reads its pattern with `grep`'s
+> function since 1.9.5, and refuses the same.
 
 ## Consequences
 
@@ -58,8 +65,7 @@ message. It never decides what compiles.
   answer that is not wrong for one of the two readers.
 - **Negative** — a divergence from GNU: a script that relied on GNU dropping the operator now fails
   loudly. Such a script was already printing a warning on every run.
-- **Neutral** — if niyama ever compiles these constructs, the refusal stops happening by accident.
-  The day that is proposed, this ADR is what has to change first.
+- **Neutral** — the refusal is kriya's own since 1.9.5, so what niyama compiles does not move it.
 
 ## Alternatives considered
 

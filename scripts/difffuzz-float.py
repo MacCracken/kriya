@@ -6,8 +6,11 @@ Usage:  python3 scripts/difffuzz-float.py build/kriya [cases] [seed]
 Each case is one directive (`%e %E %f %F %g %G %a %A` with random flags, width
 and precision) over one value, run through `printf` on both sides under
 `LC_ALL=C`; stdout and the exit status are compared. Then a tenth as many
-`seq FIRST INCREMENT LAST` runs, with -w, -f and -s among them, compare GNU's
-`long double` stepping. The values are weighted
+`seq` runs compare GNU's `long double` stepping and its reading of the operands:
+one to three of them, spelled every way there is (`-.5`, `+1`, `0x1p-2`, a blank
+in front, `1.`, an exponent), some of them malformed, with -w, -f, with text
+around the directive, and -s, alone and together. ⚠ A refusal is compared as one:
+kriya exits 2 where GNU exits 1 (ADR 0008). The values are weighted
 toward what decides a rounding: short decimals whose halfway point the extended
 format resolves differently from binary64, long digit strings, hex significands
 with bits past the 64th, the subnormal edge, the overflow edge, and the
@@ -49,10 +52,10 @@ def value():
         s = rnd.choice(["0x1p%d", "0x1.fffffffffffffffep%d", "0x1.0000000000000001p%d",
                         "1e%d", "5e%d", "9.999999999999999999e%d"]) % rnd.randint(-70, 70)
     elif r < 0.82:
-        s = rnd.choice(["0", "-0", "inf", "-inf", "nan", "-nan", "0x0p0", "1", "-1", "0.5", "2.5"])
+        s = rnd.choice(["0", "-0", "inf", "-inf", "nan", "-nan", "0x0p0", "1", "-1", "0.5", "2.5", "'A", '"z', "'5x"])
     else:            # anything of a moderate size
         s = repr(rnd.uniform(-1e6, 1e6))
-    if rnd.random() < 0.15 and s[0] not in "-+":
+    if rnd.random() < 0.15 and s[0] not in "-+'\"":
         s = "-" + s
     return s
 
@@ -86,6 +89,13 @@ for b in range(0, N, BATCH):
             if diff <= 15:
                 print("DIFF %-14s %-40r gnu %r rc=%d" % (d, v, g1[0][:120], g1[1]))
                 print("     %-14s %-40s kri %r rc=%d" % ("", "", k1[0][:120], k1[1]))
+# Each spelling of a value once by itself: what the first conversion of a process sets up, the
+# batches above cannot miss.
+for v in ["1", "0", "-0", "inf", "nan", "'A", "0x1p-16445", "1e4932", ""]:
+    for d in ["%f", "%e", "%g", "%a", "%.0f"]:
+        if run(["/usr/bin/printf", d, v]) != run([KRIYA, "printf", d, v]):
+            diff += 1
+            print("DIFF %s %r alone" % (d, v))
 print("printf: %d cases, %d differ" % (N, diff))
 
 # --- seq: the same arithmetic, through `first + i * step` --------------------------------
@@ -97,36 +107,75 @@ def dec(lo, hi, maxfd):
         s = "%.*e" % (rnd.randint(0, 3), v)
     return s
 
+def spelled(s):
+    """The number `s`, a plain decimal, written another way."""
+    r = rnd.random()
+    if "e" in s or r < 0.55:
+        return s
+    neg = s.startswith("-")
+    b = s.lstrip("-")
+    if r < 0.8 and b.startswith("0."):
+        b = b[1:]
+    elif r < 0.75 and "." not in b:
+        b += "."
+    elif r < 0.83:
+        b = b + "e" + rnd.choice(["0", "+0", "-1", "1", "-2", "00"])
+    elif r < 0.88 and float(b) == int(float(b)):
+        b = "0x%x" % int(float(b))
+    elif r < 0.92 and not neg:
+        return "+" + b
+    elif r < 0.96:
+        return " " + s
+    else:
+        b = "00" + b
+    return "-" + b if neg else b
+
+MALFORMED = ["", "-", "x", "1x", "--5", "1e", "0x", ".", "-.", "1..2", "nan", "1 ", "+-1", "1e5000", "-e5"]
+
 def seq_case():
-    first = dec(-50, 50, 4)
-    step = dec(0.001, 7, 4)
+    span = 1 if rnd.random() < 0.3 else 50     # under 1, a number can start with its point
+    first = dec(-span, span, 4)
+    step = dec(0.001, 7 if span > 1 else 0.9, 4)
     if rnd.random() < 0.3:
         step = "-" + step
     if float(step) == 0:
         step = "1"
+    if rnd.random() < 0.25:     # integers, for kriya's i64 loop and GNU's string one
+        first, step = str(rnd.randint(-300, 300)), str(rnd.choice([1, 1, 2, 3, 7, 250, -1, -2, -9]))
     n = rnd.randint(0, 40)
     last_v = float(first) + float(step) * n + rnd.uniform(-0.5, 0.5) * abs(float(step))
     last = "%.*f" % (rnd.randint(0, 5), last_v)
     if rnd.random() < 0.25:     # land exactly on the boundary the fix-up is for
         last = repr(float(first) + float(step) * n)
-    args = [first, step, last]
+    args = [spelled(a) for a in (first, step, last)]
     r = rnd.random()
-    if r < 0.15:
-        args = ["-w"] + args
-    elif r < 0.35:
-        fl = "".join(sorted(set(rnd.choice("-+ #0") for _ in range(rnd.randint(0, 2)))))
-        args = ["-f", "%" + fl + rnd.choice(["", "8"]) + rnd.choice(["", ".0", ".2", ".7"]) +
-                rnd.choice("efgEFGa")] + args
+    if r < 0.10:
+        args = [spelled(first), spelled("%.*f" % (rnd.randint(0, 2), float(first) + rnd.randint(-2, 30)))]
+    elif r < 0.15:
+        args = [spelled(dec(-3, 40, 2))]
+    if rnd.random() < 0.04:
+        args[rnd.randrange(len(args))] = rnd.choice(MALFORMED)
+    opts = []
+    r = rnd.random()
+    if r < 0.2:
+        opts += ["-w"]
     elif r < 0.45:
-        args = ["-s", rnd.choice([",", "", " | "])] + args
-    return args
+        fl = "".join(sorted(set(rnd.choice("-+ #0") for _ in range(rnd.randint(0, 2)))))
+        opts += ["-f", rnd.choice(["", "", "", "x", "%%", "a%%b "]) + "%" + fl + rnd.choice(["", "8"]) +
+                 rnd.choice(["", ".0", ".2", ".7"]) + rnd.choice("efgEFGa") + rnd.choice(["", "", "", "y", " %%", "0"])]
+    if rnd.random() < 0.25:
+        opts += ["-s", rnd.choice([",", "", " | ", "0", "\\n"])]
+    # GNU takes `-5` for a number wherever it stands; a `--` is right for both, too.
+    return opts + (["--"] if rnd.random() < 0.2 else []) + args
 
 NS = max(1, N // 10)
 sdiff = 0
 for _ in range(NS):
     a = seq_case()
-    g = run(["/usr/bin/seq", "--"] + a) if a[0] not in ("-w", "-f", "-s") else run(["/usr/bin/seq"] + a)
+    g = run(["/usr/bin/seq"] + a)
     k = run([KRIYA, "seq"] + a)
+    if g[1] != 0 and k[1] != 0:
+        k = (k[0], g[1])
     if g != k:
         sdiff += 1
         if sdiff <= 10:

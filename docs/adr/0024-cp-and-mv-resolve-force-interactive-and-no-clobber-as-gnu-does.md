@@ -42,12 +42,14 @@ its own rule.
 
 - **`cp`**: `-i` and `-n` are last-wins against each other, and `-f` cancels neither. `-n` /
   `--no-clobber` is added: an existing destination is skipped, silently, with exit 0. The order
-  of the checks is `-n`, then `-i`, then `-f` or a backup, in all three copy paths (a file
-  operand, a file in a `-R` walk, and a symlink in one). The symlink arm had never looked at
-  `-i`; it now asks too.
-- **`mv`**: `-f`, `-i` and `-n` are last-wins. A declined prompt exits 1.
+  of the checks is `-n`, then `-i`, then `-f` or a backup. ⚠ Three copy paths each asked them in their own
+  order, and a symlink still ignored `-n` and `-i` as an operand; one function asks them since 1.9.5 (`_cp_decide`).
+- **`mv`**: `-f`, `-i` and `-n` are last-wins. A declined prompt exits 1. On a terminal, without `-f`, it asks before
+  it replaces a file the caller may not write, as POSIX says (1.9.5).
 - **Both**: an effective `-n` with a backup is a usage error, as in GNU 9.11: nothing `-n`
   protects would ever be backed up.
+
+- **`rm`** (1.9.5): the last of `-f` and `-i` wins, as in POSIX. `rm -f -i` removed without a question.
 
 **Unchanged:**
 - kriya's defaults. `cp` still refuses to replace an existing destination unless `-f`, `-i`, `-n`

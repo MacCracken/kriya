@@ -19,7 +19,7 @@ Each has real trade-offs at scale.
 
 **Option 2: one dispatcher binary + symlinks per utility.** The user-facing commands (`cp`, `mv`, `rm`, …) are POSIX-shaped: a name in `$PATH`, no subcommand prefix. The symlinks make them feel like normal independent binaries; the single underlying binary keeps code, data, and audit surface unified.
 
-Internally, `src/main.cyr` is the dispatcher: it reads `argv[0]`, basename-strips, looks up in the utility table, calls `cmd_{util}(argc, argv)`. Utilities live in `src/cmd/{util}.cyr`.
+Internally, `src/main.cyr` is the dispatcher: it reads `argv[0]`, basename-strips, looks up in the utility table, calls `cmd_{util}(start)`. Utilities live in `src/cmd/{util}.cyr`.
 
 For convenience and testing, the dispatcher also supports `option 3` invocation: `kriya cp foo bar` works the same as `cp foo bar`. This is the form used in tests + benchmarks where symlinks would add fixture complexity.
 

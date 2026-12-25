@@ -24,6 +24,8 @@
 #   -T DIR           temporary files in DIR; repeat for several, used in turn.
 #   --sort=WORD      general-numeric, human-numeric, month, numeric, random or version.
 #   --random-source=FILE   salt `-R` with FILE's first 16 bytes instead of getrandom.
+#   --batch-size=N   merge at most N files at once, 16 by default.
+#   --parallel=N     accepted; one thread sorts.
 #
 # Exit status, as POSIX and GNU: 0 sorted (or checked and in order), 1 `-c`/`-C` found the input
 # out of order, 2 for every error. ⛔ Read errors exited 1 until 1.9.1, which under `-c` is the
@@ -37,14 +39,15 @@
 # (src/lib/md5.cyr), so `--random-source=FILE` gives GNU's shuffle byte for byte. Everything is
 # the C locale, which is the only one kriya has.
 #
-# **Stable merge sort** over records that point into one input buffer: no key is copied unless a
+# **Stable merge sort** over records that point at the lines in memory: no key is copied unless a
 # comparator needs a transformed or NUL-terminated copy (`-d`/`-i`/`-f` under `-V`/`-R`, and `-g`).
-# The first key's bounds are found once per line, as GNU's `fillbuf` finds them, and so are its
-# MD5 digest under `-R` and its value under `-g`.
+# The first key's bounds are found once per line, as GNU's `fillbuf` finds them, and with them a
+# number that decides most comparisons, its MD5 digest under `-R` or its value under `-g`.
 #
-# Memory: a budget of 512 MiB (`-S SIZE`) for the input and its line records together. Past it,
-# since 1.9.2, sorted runs go to temporary files in `-T DIR` (or $TMPDIR, or /tmp) and are merged,
-# `-m` merges its inputs from runs, and `-c` checks a buffer at a time: see "beyond memory".
+# Memory is taken a mebibyte at a time, up to `-S SIZE` for lines and records together, or an eighth of
+# the machine's memory and at most 512 MiB. Past that, sorted runs go to temporary files in `-T DIR` (or
+# $TMPDIR, or /tmp) and are merged. `-m` reads its inputs as it merges them and `-c` keeps one line:
+# neither holds a file in memory.
 #
 # ⛔ HISTORY THAT SHAPED THIS (each pinned in scripts/smoke-sort.sh):
 #   - A repeated `-k` kept only the LAST key until 1.9.1: `sort -k2,2 -k1,1` sorted by field 1,
@@ -81,8 +84,8 @@ var _so_sort_idx = 0;
 var _so_rs_idx = 0;
 var _so_ss_idx = 0;
 var _so_tt_idx = 0;
-
-var _SORT_READ_BUFSZ: i64 = 65536;
+var _so_bs_idx = 0;
+var _so_p_idx = 0;
 
 # Every error is 2, as POSIX's ">1" and GNU's SORT_FAILURE; 1 is only ever "out of order".
 enum SoExit {
@@ -116,6 +119,8 @@ fn _so_init_spec(): i64 {
     _so_o_idx = flags_add_str(s,  111, "output",               0, "write output to FILE");
     _so_z_idx = flags_add_bool(s, 122, "zero-terminated",      0, "NUL-separated lines");
     _so_s_idx = flags_add_bool(s, 115, "stable",               0, "keep lines with equal keys in input order");
+    _so_bs_idx = flags_add_str(s, 0,   "batch-size",           0, "merge at most N files at once (16)");
+    _so_p_idx = flags_add_str(s, 0,    "parallel",             0, "accepted; one thread sorts");
     _so_spec = s;
     sort_help_declare();
     return 0;
@@ -129,7 +134,8 @@ fn sort_help_declare(): i64 {
       "sort [OPTIONS] [FILE...]");
     help_positional(0, HELP_POS_UNBOUNDED, "FILE");
     help_destructive(1);
-    help_operands("Sorts in memory up to -S (512 MiB), then through temporary files in -T DIR, $TMPDIR or /tmp.");
+    help_operands("Sorts in memory up to -S (an eighth of the machine's, 512 MiB at most), then through temporary "
+      + "files in -T DIR, $TMPDIR or /tmp. - is standard input.");
     help_exit(1, "-c or -C found the input out of order");
     help_exit(2, "a usage error, or a file could not be read or written");
     help_example("sort names.txt");
@@ -138,17 +144,27 @@ fn sort_help_declare(): i64 {
     return 0;
 }
 
-# ⭐ ONE LINE NOW. The 24-line body this replaces was byte-identical in every
-# utility apart from the name; `errmsg_report` in `src/lib/report.cyr` is the
-# single implementation of architecture 001's framing, and it shell-quotes the
-# operand so a name containing a newline cannot split the diagnostic in two.
 fn _so_report(operand, errno): i64 { return errmsg_report("sort", operand, errno); }
 
-fn _so_say(msg): i64 {
-    k_write( 2, "kriya sort: ", 12);
-    k_write( 2, msg, strlen(msg));
-    k_write( 2, "\n", 1);
-    return 0;
+# ⭐ AN ERROR ENDS `sort` WHERE IT IS FOUND, with status 2: there is no part of a sort worth going on
+# with, and a temporary file has no name to clean up.
+fn _so_die(): i64 { return k_exit(SO_EXIT_TROUBLE); }
+fn _so_die_on(operand, errno): i64 {
+    _so_report(operand, errno);
+    return _so_die();
+}
+
+# ⛔ EVERY ALLOCATION IS CHECKED (1.9.5). `alloc` answers 0 when memory runs out, and `sort` wrote
+# through it: a segmentation fault under `ulimit -v`, or on a machine with little memory.
+fn _so_alloc(n): i64 {
+    var p = alloc(n);
+    if (p == 0) { _so_no_memory(); }
+    return p;
+}
+
+fn _so_no_memory(): i64 {
+    k_write(2, "kriya sort: memory exhausted\n", 29);
+    return _so_die();
 }
 
 # --- byte classes: GNU's `inittables` in the C locale -----------------------------------------
@@ -190,8 +206,6 @@ fn _so_tables(): i64 {
     }
     return 0;
 }
-
-fn _so_blank(c): i64 { return load8(_so_t_blank + c); }
 
 # --- keys ----------------------------------------------------------------------------------------
 #
@@ -491,16 +505,24 @@ fn _so_key_bounds(text, len, k, beg_p, lim_p): i64 {
 
 # --- records ------------------------------------------------------------------------------------
 #
-# One per line, in a flat array: the line's address and length, the first key's bounds, and AUX,
-# the first key's cached digest (`-R`) or value (`-g`), or 0.
+# One per line: its address and length, the first key's bounds, and what of the first key is kept to
+# compare it by (`_so_auxsz` bytes, at SO_R_AUX): its first bytes, its digest under `-R` or its value
+# under `-g`.
 enum SoRec {
     SO_R_TEXT = 0;
     SO_R_LEN  = 8;
     SO_R_KBEG = 16;
     SO_R_KLIM = 24;
     SO_R_AUX  = 32;
-    SO_R_SZ   = 40;
+    SO_R_SZ   = 32;      # without AUX, which is at most 40
 }
+
+# ⭐ MOST COMPARISONS NEVER LOOK AT THE LINES (1.9.5), which are all over memory: the record holds a
+# number that orders as the first key does, or as the line when there is no key. ⚠ Two equal numbers
+# decide nothing, so it may be as coarse as it likes: the key itself is compared then.
+var _so_auxsz: i64 = 8;                    # bytes of AUX: that number, but 16 of digest under `-R`,
+var _so_recsz: i64 = 40;                   # 40 of value under `-g`, and none under `-V`
+var _so_headlt: i64 = 0 - 1;               # what the smaller one means: 1 when the order is reversed
 
 # --- comparators ----------------------------------------------------------------------------------
 
@@ -725,26 +747,14 @@ fn _so_random_init(src): i64 {
     var got: i64 = 0;
     if (src != 0) {
         var fd = k_open(src, 0, 0);
-        if (fd < 0) {
-            _so_report(src, 0 - fd);
-            return SO_EXIT_TROUBLE;
+        if (fd < 0) { _so_die_on(src, 0 - fd); }
+        var n: i64 = 1;
+        while (got < 16 && n > 0) {
+            n = k_read(fd, &salt + got, 16 - got);
+            if (n < 0) { _so_die_on(src, 0 - n); }
+            got = got + n;
         }
-        var more: i64 = 1;
-        while (more == 1) {
-            var n = k_read( fd, &salt + got, 16 - got);
-            if (n < 0) {
-                if ((0 - n) != 4) {
-                    k_close( fd);
-                    _so_report(src, 0 - n);
-                    return SO_EXIT_TROUBLE;
-                }
-            } elif (n == 0) { more = 0; }
-            else {
-                got = got + n;
-                if (got >= 16) { more = 0; }
-            }
-        }
-        k_close( fd);
+        k_close(fd);
         if (got < 16) {
             report_note("sort", src, "end of file");
             return SO_EXIT_TROUBLE;
@@ -761,8 +771,8 @@ fn _so_random_init(src): i64 {
             return SO_EXIT_TROUBLE;
         }
     }
-    _so_rand_ctx = alloc(MD5_CTXSZ);
-    _so_rand_tmp = alloc(MD5_CTXSZ);
+    _so_rand_ctx = _so_alloc(MD5_CTXSZ);
+    _so_rand_tmp = _so_alloc(MD5_CTXSZ);
     md5_init(_so_rand_ctx);
     md5_update(_so_rand_ctx, &salt, 16);
     return 0;
@@ -772,30 +782,23 @@ fn _so_random_init(src): i64 {
 #
 # `-V` and `-R` compare the key with `-d`/`-i` bytes dropped and `-f` applied, so they need a copy;
 # `-g` needs one that ends in NUL. Two scratch buffers, one per side, grown on demand.
-var _so_xa = 0;
-var _so_xa_cap = 0;
-var _so_xb = 0;
-var _so_xb_cap = 0;
+var _so_x = 0;                             # the address and the size of each
 
 fn _so_scratch(side, need): i64 {
-    if (side == 0) {
-        if (need + 1 > _so_xa_cap) {
-            var c = need + 1;
-            if (c < 4096) { c = 4096; }
-            if (c < _so_xa_cap * 2) { c = _so_xa_cap * 2; }
-            _so_xa = alloc(c);
-            _so_xa_cap = c;
-        }
-        return _so_xa;
+    if (_so_x == 0) {
+        _so_x = _so_alloc(32);
+        memset(_so_x, 0, 32);
     }
-    if (need + 1 > _so_xb_cap) {
-        var c2 = need + 1;
-        if (c2 < 4096) { c2 = 4096; }
-        if (c2 < _so_xb_cap * 2) { c2 = _so_xb_cap * 2; }
-        _so_xb = alloc(c2);
-        _so_xb_cap = c2;
+    var x = _so_x + side * 16;
+    var cap = load64(x + 8);
+    if (need >= cap) {
+        cap = cap * 2;
+        if (cap < need + 1) { cap = need + 1; }
+        if (cap < 4096) { cap = 4096; }
+        store64(x, _so_alloc(cap));
+        store64(x + 8, cap);
     }
-    return _so_xb;
+    return load64(x);
 }
 
 # The key at `p` with `ign`'s bytes dropped and `trans` applied, NUL-terminated, in scratch
@@ -823,7 +826,7 @@ fn _so_xform(side, p, len, ign, trans, len_p): i64 {
 # --- keycompare and compare --------------------------------------------------------------------
 
 # Key `k` of lines `ra` and `rb`, whose bounds are [a, a + alen) and [b, b + blen). `first` is 1
-# for the first key, whose AUX cache the records hold. The caller applies `-r`.
+# for the first key, of which the records keep something in AUX. The caller applies `-r`.
 fn _so_key_diff(k, first, ra, rb, a, alen, b, blen): i64 {
     var ign = load64(k + SO_K_IGNORE);
     var trans = load64(k + SO_K_TRANS);
@@ -843,8 +846,8 @@ fn _so_key_diff(k, first, ra, rb, a, alen, b, blen): i64 {
     if (load64(k + SO_K_MON) == 1) { return _so_month(a, alen) - _so_month(b, blen); }
     if (load64(k + SO_K_GEN) == 1) {
         if (first == 1) {
-            var xa = load64(ra + SO_R_AUX);
-            var xb = load64(rb + SO_R_AUX);
+            var xa = ra + SO_R_AUX;
+            var xb = rb + SO_R_AUX;
             return _so_cmp_general(load64(xa), xa + 8, load64(xb), xb + 8);
         }
         var la: i64 = 0;
@@ -857,7 +860,7 @@ fn _so_key_diff(k, first, ra, rb, a, alen, b, blen): i64 {
     }
     if (load64(k + SO_K_RAND) == 1) {
         if (first == 1) {
-            var d = _so_memcmp(load64(ra + SO_R_AUX), load64(rb + SO_R_AUX), 16);
+            var d = _so_memcmp(ra + SO_R_AUX, rb + SO_R_AUX, 16);
             if (d != 0) { return d; }
         }
         var pa = a;
@@ -922,9 +925,9 @@ fn _so_key_diff(k, first, ra, rb, a, alen, b, blen): i64 {
         if (blen < m) { m = blen; }
         var i: i64 = 0;
         while (i < m) {
-            var fa = load8(trans + load8(a + i));
-            var fb = load8(trans + load8(b + i));
-            if (fa != fb) { return fa - fb; }
+            var ta2 = load8(trans + load8(a + i));
+            var tb2 = load8(trans + load8(b + i));
+            if (ta2 != tb2) { return ta2 - tb2; }
             i = i + 1;
         }
         if (alen < blen) { return 0 - 1; }
@@ -965,6 +968,12 @@ fn _so_keycompare(ra, rb): i64 {
 # never folded — unless `-u` (equal keys ARE the duplicates) or `-s` (equal keys keep input
 # order); the global `-r` reverses it. With no key at all only the last resort runs.
 fn _so_compare(ra, rb): i64 {
+    if (_so_auxsz == 8) {
+        var ha = load64(ra + SO_R_AUX);
+        var hb = load64(rb + SO_R_AUX);
+        if (ha < hb) { return _so_headlt; }
+        if (ha > hb) { return 0 - _so_headlt; }
+    }
     if (_so_nkeys > 0) {
         var d = _so_keycompare(ra, rb);
         if (d != 0) { return d; }
@@ -981,7 +990,7 @@ fn _so_compare(ra, rb): i64 {
 fn _so_merge_sort(src, tmp, n): i64 {
     var from = src;
     var to = tmp;
-    var width: i64 = 1;
+    var width: i64 = 4;
     while (width < n) {
         var start: i64 = 0;
         while (start < n) {
@@ -989,24 +998,38 @@ fn _so_merge_sort(src, tmp, n): i64 {
             if (mid > n) { mid = n; }
             var end = start + 2 * width;
             if (end > n) { end = n; }
-            var l = start;
-            var r = mid;
-            var k = start;
-            while (k < end) {
-                var take_left: i64 = 0;
-                if (l < mid) {
-                    if (r >= end) { take_left = 1; }
-                    elif (_so_compare(load64(from + l * 8), load64(from + r * 8)) <= 0) { take_left = 1; }
+            var l = from + start * 8;
+            var le = from + mid * 8;
+            var r = le;
+            var re = from + end * 8;
+            var k = to + start * 8;
+            # Halves already in order, or in the opposite one, are copied: input that comes sorted, either
+            # way round, costs a comparison or two for all of them.
+            if (r < re) {
+                if (_so_compare(load64(le - 8), load64(r)) <= 0) {
+                    memcpy(k, l, re - l);
+                    l = le;
+                    r = re;
+                } elif (_so_compare(load64(l), load64(re - 8)) > 0) {
+                    memcpy(k, r, re - r);
+                    k = k + (re - r);
+                    r = re;
                 }
-                if (take_left == 1) {
-                    store64(to + k * 8, load64(from + l * 8));
-                    l = l + 1;
-                } else {
-                    store64(to + k * 8, load64(from + r * 8));
-                    r = r + 1;
-                }
-                k = k + 1;
             }
+            while (l < le && r < re) {
+                var a = load64(l);
+                var b = load64(r);
+                if (_so_compare(a, b) <= 0) {
+                    store64(k, a);
+                    l = l + 8;
+                } else {
+                    store64(k, b);
+                    r = r + 8;
+                }
+                k = k + 8;
+            }
+            if (l < le) { memcpy(k, l, le - l); }
+            elif (r < re) { memcpy(k, r, re - r); }
             start = end;
         }
         var t = from;
@@ -1017,743 +1040,923 @@ fn _so_merge_sort(src, tmp, n): i64 {
     return from;
 }
 
-# --- input ----------------------------------------------------------------------------------------
+# --- what a record keeps of its first key ---------------------------------------------------------
 
-# The lines of [p, e) with terminator `term`; a last line without one still counts.
-fn _so_count_lines(p, e, term): i64 {
+fn _so_aux_init(): i64 {
+    _so_auxsz = 8;
+    var rev = _so_reverse;
+    if (_so_nkeys > 0) {
+        var k = load64(_so_keys);
+        rev = load64(k + SO_K_REV);
+        if (load64(k + SO_K_GEN) == 1) { _so_auxsz = 40; }
+        elif (load64(k + SO_K_RAND) == 1) { _so_auxsz = 16; }        # before `-V`: both can be given
+        elif (load64(k + SO_K_VER) == 1) { _so_auxsz = 0; }
+    }
+    _so_headlt = rev * 2 - 1;
+    _so_recsz = SO_R_SZ + _so_auxsz;
+    return 0;
+}
+
+# The first eight bytes of [p, e), without `ign`'s and through `trans`, as one number: the first byte
+# highest, 0 for each that is missing, and the top bit turned over, since the comparison is signed.
+fn _so_head_text(p, e, ign, trans): i64 {
+    var v: i64 = 0;
     var n: i64 = 0;
-    var q = p;
-    var last = p;
-    while (q < e) {
-        if (load8(q) == term) {
-            n = n + 1;
-            last = q + 1;
-        }
-        q = q + 1;
+    while (n < 8 && p < e) {
+        var c = load8(p);
+        p = p + 1;
+        if (ign != 0) { if (load8(ign + c) == 1) { continue; } }
+        if (trans != 0) { c = load8(trans + c); }
+        v = (v << 8) | c;
+        n = n + 1;
     }
-    if (last < e) { n = n + 1; }
-    return n;
-}
-
-# Records for the lines of [p, e) from index `ri` on, each with its pointer in `ptrs`. Returns
-# the next index.
-fn _so_fill_records(p, e, term, recs, ptrs, ri): i64 {
-    var i = ri;
-    var start = p;
-    var q = p;
-    while (q <= e) {
-        var at_end: i64 = 0;
-        if (q == e) {
-            if (start < e) { at_end = 1; }
-        } elif (load8(q) == term) { at_end = 1; }
-        if (at_end == 1) {
-            var r = recs + i * SO_R_SZ;
-            store64(r + SO_R_TEXT, start);
-            store64(r + SO_R_LEN, q - start);
-            store64(r + SO_R_KBEG, start);
-            store64(r + SO_R_KLIM, q);
-            store64(r + SO_R_AUX, 0);
-            store64(ptrs + i * 8, r);
-            i = i + 1;
-            start = q + 1;
-        }
-        q = q + 1;
+    while (n < 8) {
+        v = v << 8;
+        n = n + 1;
     }
-    return i;
+    return v ^ (1 << 63);
 }
 
-# The first key's bounds, and its digest or value, for every record — as GNU's `fillbuf` finds
-# the first key once per line.
-# The bytes each line's first-key cache takes: a digest under `-R`, a value under `-g`, else 0.
-fn _so_auxsz(): i64 {
-    if (_so_nkeys == 0) { return 0; }
-    var k = load64(_so_keys);
-    if (load64(k + SO_K_RAND) == 1) { return 16; }
-    if (load64(k + SO_K_GEN) == 1) { return 40; }
-    return 0;
-}
-
-# One record's first-key bounds, and its digest or value in `slot` when `_so_auxsz` says so.
-fn _so_rec_keys(r, slot): i64 {
-    if (_so_nkeys == 0) { return 0; }
-    var k = load64(_so_keys);
-    _so_key_bounds(load64(r + SO_R_TEXT), load64(r + SO_R_LEN), k, r + SO_R_KBEG, r + SO_R_KLIM);
-    if (slot == 0) { return 0; }
-    var kb = load64(r + SO_R_KBEG);
-    var kl = load64(r + SO_R_KLIM) - kb;
-    var tl: i64 = 0;
-    if (load64(k + SO_K_RAND) == 1) {
-        var t = kb;
-        tl = kl;
-        var xf: i64 = 0;
-        if (load64(k + SO_K_IGNORE) != 0) { xf = 1; }
-        if (load64(k + SO_K_TRANS) != 0) { xf = 1; }
-        if (xf == 1) { t = _so_xform(0, kb, kl, load64(k + SO_K_IGNORE), load64(k + SO_K_TRANS), &tl); }
-        _so_digest(t, tl, slot);
-    } else {
-        store64(slot, _so_gen_read(_so_xform(0, kb, kl, 0, 0, &tl), slot + 8));
-    }
-    store64(r + SO_R_AUX, slot);
-    return 0;
-}
-
-# The first key's bounds, and its digest or value, for every record — as GNU's `fillbuf` finds
-# the first key once per line.
-fn _so_prepare(ptrs, n): i64 {
-    if (_so_nkeys == 0) { return 0; }
-    var auxsz = _so_auxsz();
-    var aux: i64 = 0;
-    if (auxsz > 0) { aux = alloc(n * auxsz + 8); }
+# `-n`: the number in millionths, cut off towards 0, or 10^17 of them for what has over 11 digits.
+fn _so_head_num(p, len): i64 {
+    var rec[40];
+    _so_num_read(p, len, &rec);
+    var il = load64(&rec + 16);
+    var fl = load64(&rec + 32);
+    var v: i64 = 0;
     var i: i64 = 0;
-    while (i < n) {
-        var slot: i64 = 0;
-        if (auxsz > 0) { slot = aux + i * auxsz; }
-        _so_rec_keys(load64(ptrs + i * 8), slot);
-        i = i + 1;
+    if (il > 11) { v = 100000000000000000; }
+    else {
+        while (i < il) {
+            v = v * 10 + load8(load64(&rec + 8) + i) - 48;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 6) {
+            v = v * 10;
+            if (i < fl) { v = v + load8(load64(&rec + 24) + i) - 48; }
+            i = i + 1;
+        }
     }
-    return 0;
+    return load64(&rec) * v;
 }
 
-# --- output ---------------------------------------------------------------------------------------
-var _so_ob = 0;
-var _so_obn = 0;
-var _so_ofd = 1;
-var _SO_OBSZ: i64 = 65536;
-
-fn _so_write_all(fd, buf, n): i64 {
-    var w: i64 = 0;
-    while (w < n) {
-        var wr = k_write( fd, buf + w, n - w);
-        if (wr < 0) {
-            if ((0 - wr) != 4) { return wr; }
-        } else { w = w + wr; }
-    }
-    return 0;
-}
-
-fn _so_flush(): i64 {
-    if (_so_obn == 0) { return 0; }
-    var r = _so_write_all(_so_ofd, _so_ob, _so_obn);
-    _so_obn = 0;
-    return r;
-}
-
-# One line and its terminator into the output buffer. Returns 0 or a negative errno.
-fn _so_emit(p, n, term): i64 {
-    if (_so_obn + n + 1 > _SO_OBSZ) {
-        var r = _so_flush();
-        if (r != 0) { return r; }
-    }
-    if (n + 1 > _SO_OBSZ) {
-        var r2 = _so_write_all(_so_ofd, p, n);
-        if (r2 != 0) { return r2; }
-        store8(_so_ob, term);
-        _so_obn = 1;
+# The record at `r` for the `len` bytes at `text`: the first key's bounds and its AUX.
+fn _so_rec_set(r, text, len): i64 {
+    store64(r + SO_R_TEXT, text);
+    store64(r + SO_R_LEN, len);
+    if (_so_nkeys == 0) {
+        store64(r + SO_R_AUX, _so_head_text(text, text + len, 0, 0));
         return 0;
     }
-    memcpy(_so_ob + _so_obn, p, n);
-    store8(_so_ob + _so_obn + n, term);
-    _so_obn = _so_obn + n + 1;
+    var k = load64(_so_keys);
+    _so_key_bounds(text, len, k, r + SO_R_KBEG, r + SO_R_KLIM);
+    if (_so_auxsz == 0) { return 0; }
+    var kb = load64(r + SO_R_KBEG);
+    var kl = load64(r + SO_R_KLIM) - kb;
+    var ign = load64(k + SO_K_IGNORE);
+    var trans = load64(k + SO_K_TRANS);
+    if (_so_auxsz == 16) {
+        if (ign != 0 || trans != 0) { kb = _so_xform(0, kb, kl, ign, trans, &kl); }
+        _so_digest(kb, kl, r + SO_R_AUX);
+        return 0;
+    }
+    if (_so_auxsz == 40) {
+        store64(r + SO_R_AUX, _so_gen_read(_so_xform(0, kb, kl, 0, 0, &kl), r + SO_R_AUX + 8));
+        return 0;
+    }
+    var v: i64 = 0;
+    if (load64(k + SO_K_NUM) == 1) { v = _so_head_num(kb, kl); }
+    elif (load64(k + SO_K_HUM) == 1) {
+        # The unit first: ten of them each way, and 2^58 is more than a number's 10^17.
+        if (trans != 0) { kb = _so_xform(0, kb, kl, 0, trans, &kl); }
+        var p = _so_skip_blanks(kb, kb + kl);
+        v = _so_unit_order(p, kb + kl) * (1 << 58) + _so_head_num(p, kb + kl - p);
+    } elif (load64(k + SO_K_MON) == 1) { v = _so_month(kb, kl); }
+    else { v = _so_head_text(kb, kb + kl, ign, trans); }
+    store64(r + SO_R_AUX, v);
     return 0;
 }
 
-# --- beyond memory: temporary runs and GNU's merge (1.9.2) -------------------------------------
+# --- sources: what a merge reads ------------------------------------------------------------------
 #
-# ⭐ NO MODE TRUNCATES ANY MORE. Until 1.9.2 an input past the 256 MiB buffer was cut there, with a
-# warning, in sort, `-m` and `-c` alike. Now the budget (`-S`, default 512 MiB) covers the input's
-# bytes and its line records together, as GNU's buffer does, and past it:
+# ⭐ EVERYTHING ENDS IN ONE MERGE (1.9.5): of the sorted chunks in memory, of the runs on disk, of
+# `-m`'s operands, or of a mixture. A source is a stream of records in order, and shows one at a time.
 #
-#   - sort: each full buffer is sorted and written to a temporary file, a RUN; runs are merged
-#     sixteen at a time as they pile up, and the last ones into the output, in GNU's `merge` order;
-#   - `-m`: each input is copied to a run of its own, and the runs merged exactly as in memory;
-#   - `-c`: the input is checked a buffer at a time, the last line of one against the first of
-#     the next.
-#
-# A run is created in the next `-T` directory (round robin, as GNU's), or `$TMPDIR`, or /tmp,
-# opened twice (to write, and to read from the start) and unlinked at once: nothing is left
-# behind however `sort` ends, an interrupt included, and agnos needs no lseek to read it back.
-#
-# ⚠ Equal lines keep their input order through every merge, a tie going to the earlier run, so
-# the output is the in-memory sort's byte for byte: `-s`, `-u` and the last-resort compare
-# included. `-u` drops duplicates inside each run and again at each merge, which keeps the first
-# of each group either way. GNU merges sixteen inputs at a time (NMERGE) and so does this, which
-# keeps the descriptors open few. ⚠ The grouping cannot show in the output, even under `-m -u`
-# over unsorted files: within a group a line from elsewhere never lands between two equal lines,
-# so merging groups first gives the one merge's order (measured against 1.9.1's one merge).
+# ⚠ Equal lines keep their input order through every merge, a tie going to the earlier source, so the
+# output does not depend on where memory ran out: `-s`, `-u` and the last-resort compare included.
+# `-u` drops duplicates at each merge, which keeps the first of each group either way. Nor can it be
+# seen how files were grouped, even under `-m -u` over unsorted ones: within a group a line from
+# elsewhere never lands between two equal lines, so merging groups first gives the one merge's order.
 
 enum SoSrc {
-    SO_S_KIND = 0;      # 0 records in memory, 1 a run on disk
-    SO_S_PTRS = 8;
+    SO_S_REC  = 0;       # its current line's record; 0 when there is none left
+    SO_S_PTRS = 8;       # in memory: its records in order, the next one, and how many; 0 for a file
     SO_S_IDX  = 16;
     SO_S_END  = 24;
-    SO_S_RD   = 32;
-    SO_S_SZ   = 40;
+    SO_S_FD   = 32;      # a file: the descriptor, or an SO_FD_ value
+    SO_S_RD   = 40;      # its reader, while it is being merged
+    SO_S_NAME = 48;      # the operand, or a run's directory
+    SO_S_RUN  = 56;      # a temporary file: how many merges deep, from 1
+    SO_S_CAP  = 64;      # a chunk: its size
+    SO_S_SZ   = 72;
 }
 
+enum SoFd {
+    SO_FD_CLOSED = 1 << 40;                # not opened yet
+    SO_FD_DONE   = 1 << 41;                # read to its end
+}
+
+# A reader: the shared line reader, and room for one record.
 enum SoRd {
-    SO_RD_FD   = 0;
-    SO_RD_BUF  = 8;
-    SO_RD_CAP  = 16;
-    SO_RD_POS  = 24;
-    SO_RD_END  = 32;
-    SO_RD_EOF  = 40;
-    SO_RD_HAS  = 48;
-    SO_RD_REC  = 56;     # the current line's record, SO_R_SZ bytes
-    SO_RD_AUX  = 96;     # its first-key cache, 40 bytes
-    SO_RD_SZ   = 136;
+    SO_RD_LINES = 0;
+    SO_RD_NEXT  = 8;     # the next one not in use
+    SO_RD_REC   = 16;
+    SO_RD_SZ    = 88;    # with the largest AUX
 }
 
-var _so_budget = 536870912;     # 512 MiB: input bytes plus 56 a line, more with a cache
+var _so_budget: i64 = 0;        # memory for the lines, and 48 bytes or more for each
+var _so_nmerge: i64 = 16;       # files open at once in a merge, `--batch-size`
 var _so_tdirs = 0;
 var _so_tdir_i = 0;
 var _so_tseq = 0;
-var _so_err = 0;                # a fatal error inside the merge machinery, already reported
-var _so_rd_free = 0;            # readers not in use
-var _so_keep_rec = 0;
-var _so_keep_buf = 0;
-var _so_keep_cap = 0;
-var _so_keep_aux = 0;
-var _so_out_fd = 1;             # the output, which a merge into a run hands `_so_ofd` back to
+var _so_rd_free = 0;            # readers not in use, of
+var _so_rds: i64 = 0;           # so many made
+var _so_out_fd = 1;
 var _so_term = 10;              # the line terminator: newline, or NUL under -z
-var _SO_NMERGE: i64 = 16;
-var _SO_RDBUF: i64 = 65536;
 
-# Per-line memory, for the budget: the record, its pointer twice (sort and merge), the cache.
-fn _so_line_cost(): i64 { return SO_R_SZ + 16 + _so_auxsz(); }
+var _so_longest: i64 = 0;       # the longest line in memory or in a run
 
-# A temporary run: written through `*wfd_p`, read from the start through `*rfd_p`, its name
-# already gone. 0, or the exit status after a diagnostic.
-fn _so_temp_new(wfd_p, rfd_p): i64 {
-    var nd = vec_len(_so_tdirs);
-    var dir = vec_get(_so_tdirs, _so_tdir_i);
-    _so_tdir_i = (_so_tdir_i + 1) % nd;
-    var dl = strlen(dir);
-    var name = alloc(dl + 64);
-    var tries: i64 = 0;
-    while (tries < 1000) {
-        memcpy(name, dir, dl);
-        var p = dl;
-        var tag = "/kriya-sort.";
-        memcpy(name + p, tag, 12);
-        p = p + 12;
-        p = p + _so_put_dec(name + p, sys_getpid());
-        store8(name + p, 46);
-        p = p + 1;
-        p = p + _so_put_dec(name + p, _so_tseq);
-        store8(name + p, 0);
-        _so_tseq = _so_tseq + 1;
-        var wfd = k_open(name, 0o301, 0o600);               # O_WRONLY | O_CREAT | O_EXCL
-        if (wfd >= 0) {
-            var rfd = k_open(name, 0, 0);
-            k_unlink(name);
-            if (rfd < 0) {
-                k_close( wfd);
-                k_write( 2, "kriya sort: cannot create temporary file in ", 44);
-                _report_operand(dir);
-                _so_errtail(0 - rfd);
-                return SO_EXIT_TROUBLE;
-            }
-            store64(wfd_p, wfd);
-            store64(rfd_p, rfd);
-            return 0;
-        }
-        if (wfd != (0 - 17)) {                              # anything but EEXIST
-            k_write( 2, "kriya sort: cannot create temporary file in ", 44);
-            _report_operand(dir);
-            _so_errtail(0 - wfd);
-            return SO_EXIT_TROUBLE;
-        }
-        tries = tries + 1;
-    }
-    k_write( 2, "kriya sort: cannot create temporary file in ", 44);
-    _report_operand(dir);
-    _so_errtail(17);
-    return SO_EXIT_TROUBLE;
-}
-
-# `: ERROR` and a newline to stderr.
-fn _so_errtail(errno): i64 {
-    k_write( 2, ": ", 2);
-    if (errmsg_is_known(errno) == 1) {
-        var m = errmsg_for(errno);
-        k_write( 2, m, strlen(m));
-    } else { k_write( 2, "error", 5); }
-    k_write( 2, "\n", 1);
+fn _so_rd_new(): i64 {
+    var rd = _so_alloc(SO_RD_SZ);
+    var r = lines_new();
+    # Its buffer now rather than at the first line: see `_so_chunk_next`.
+    if (lines_fit(r, _so_longest) != 0) { _so_no_memory(); }
+    store64(rd + SO_RD_LINES, r);
+    store64(rd + SO_RD_NEXT, _so_rd_free);
+    _so_rd_free = rd;
+    _so_rds = _so_rds + 1;
     return 0;
 }
 
-# `v` (>= 0) in decimal at `out`; returns the digits written.
-fn _so_put_dec(out, v): i64 {
-    var tmp[24];
-    var t: i64 = 0;
-    var r = v;
-    if (r == 0) { store8(&tmp, 48); t = 1; }
-    while (r > 0) {
-        store8(&tmp + t, 48 + (r % 10));
-        r = r / 10;
-        t = t + 1;
-    }
-    var i: i64 = 0;
-    while (i < t) {
-        store8(out + i, load8(&tmp + t - 1 - i));
-        i = i + 1;
-    }
-    return t;
+# The operand `name`, or a run in the directory `name`, as a source nothing is read from yet.
+fn _so_src_new(name, fd, run): i64 {
+    var s = _so_alloc(SO_S_SZ);
+    memset(s, 0, SO_S_SZ);
+    store64(s + SO_S_NAME, name);
+    store64(s + SO_S_FD, fd);
+    store64(s + SO_S_RUN, run);
+    return s;
 }
 
-# A reader, from the free list or new, reading `fd` from where it is.
-fn _so_rd_get(fd): i64 {
-    var rd = _so_rd_free;
-    if (rd != 0) { _so_rd_free = load64(rd + SO_RD_HAS); }
-    else {
-        rd = alloc(SO_RD_SZ);
-        store64(rd + SO_RD_BUF, alloc(_SO_RDBUF));
-        store64(rd + SO_RD_CAP, _SO_RDBUF);
+# On to the source's next line.
+fn _so_src_next(s): i64 {
+    var ptrs = load64(s + SO_S_PTRS);
+    if (ptrs != 0) {
+        var i = load64(s + SO_S_IDX);
+        if (i == load64(s + SO_S_END)) {
+            store64(s + SO_S_REC, 0);
+            return 0;
+        }
+        store64(s + SO_S_REC, load64(ptrs + i * 8));
+        store64(s + SO_S_IDX, i + 1);
+        return 0;
     }
-    store64(rd + SO_RD_FD, fd);
-    store64(rd + SO_RD_POS, 0);
-    store64(rd + SO_RD_END, 0);
-    store64(rd + SO_RD_EOF, 0);
-    store64(rd + SO_RD_HAS, 0);
-    return rd;
-}
-
-fn _so_rd_put(rd): i64 {
-    k_close( load64(rd + SO_RD_FD));
-    store64(rd + SO_RD_HAS, _so_rd_free);
+    var rd = load64(s + SO_S_RD);
+    var got = lines_next(load64(rd + SO_RD_LINES), _so_term);
+    if (got == 1) {
+        var rec = rd + SO_RD_REC;
+        _so_rec_set(rec, lines_ptr(load64(rd + SO_RD_LINES)), lines_len(load64(rd + SO_RD_LINES)));
+        if (load64(rec + SO_R_LEN) > _so_longest) { _so_longest = load64(rec + SO_R_LEN); }
+        store64(s + SO_S_REC, rec);
+        return 0;
+    }
+    if (got < 0) {
+        if (load64(s + SO_S_RUN) == 0) { _so_die_on(load64(s + SO_S_NAME), 0 - got); }
+        _so_temp_die("read failed: a temporary file in ", load64(s + SO_S_NAME), 0 - got);
+    }
+    if (load64(s + SO_S_FD) != 0) { k_close(load64(s + SO_S_FD)); }
+    store64(s + SO_S_FD, SO_FD_DONE);
+    store64(s + SO_S_REC, 0);
+    store64(rd + SO_RD_NEXT, _so_rd_free);
     _so_rd_free = rd;
     return 0;
 }
 
-# The next line of a run into the reader's record. 1 when there is one, 0 at the end.
-fn _so_rd_next(rd): i64 {
-    var buf = load64(rd + SO_RD_BUF);
-    while (1 == 1) {
-        var pos = load64(rd + SO_RD_POS);
-        var end = load64(rd + SO_RD_END);
-        var q = _so_memchr(buf + pos, buf + end, _so_term);
-        var take: i64 = 0 - 1;
-        if (q < buf + end) { take = q - buf; }
-        elif (load64(rd + SO_RD_EOF) == 1) {
-            if (pos >= end) {
-                store64(rd + SO_RD_HAS, 0);
-                return 0;
-            }
-            take = end;
-        }
-        if (take >= 0) {
-            var r = rd + SO_RD_REC;
-            store64(r + SO_R_TEXT, buf + pos);
-            store64(r + SO_R_LEN, take - pos);
-            store64(r + SO_R_KBEG, buf + pos);
-            store64(r + SO_R_KLIM, buf + take);
-            store64(r + SO_R_AUX, 0);
-            var slot: i64 = 0;
-            if (_so_auxsz() > 0) { slot = rd + SO_RD_AUX; }
-            _so_rec_keys(r, slot);
-            store64(rd + SO_RD_POS, take + 1);
-            store64(rd + SO_RD_HAS, 1);
-            return 1;
-        }
-        # No whole line left: keep the partial one at the front, grow if it fills the buffer.
-        if (pos > 0) {
-            memcpy(buf, buf + pos, end - pos);
-            end = end - pos;
-            store64(rd + SO_RD_POS, 0);
-            store64(rd + SO_RD_END, end);
-        }
-        var cap = load64(rd + SO_RD_CAP);
-        if (end == cap) {
-            var nb = alloc(cap * 2);
-            memcpy(nb, buf, end);
-            buf = nb;
-            store64(rd + SO_RD_BUF, nb);
-            store64(rd + SO_RD_CAP, cap * 2);
-            cap = cap * 2;
-        }
-        var n = k_read( load64(rd + SO_RD_FD), buf + end, cap - end);
-        if (n < 0) {
-            if (n != (0 - 4)) {
-                k_write( 2, "kriya sort: read failed: a temporary file", 41);
-                _so_errtail(0 - n);
-                _so_err = 1;
-                store64(rd + SO_RD_HAS, 0);
-                return 0;
-            }
-        } elif (n == 0) {
-            store64(rd + SO_RD_EOF, 1);
-        } else {
-            store64(rd + SO_RD_END, end + n);
-        }
-    }
+# 1 for the errors that say there is no descriptor left: EMFILE and ENFILE.
+fn _so_fd_full(r): i64 {
+    if (r == (0 - 24) || r == (0 - 23)) { return 1; }
     return 0;
 }
 
-fn _so_src_mem(ptrs, lo, hi): i64 {
-    var s = alloc(SO_S_SZ);
-    store64(s + SO_S_KIND, 0);
-    store64(s + SO_S_PTRS, ptrs);
-    store64(s + SO_S_IDX, lo);
-    store64(s + SO_S_END, hi);
-    store64(s + SO_S_RD, 0);
-    return s;
+# Show the source's first line, opening the file. 0, or the errno of too many open files, negative.
+fn _so_src_open(s): i64 {
+    if (load64(s + SO_S_REC) != 0) { return 0; }
+    var fd = load64(s + SO_S_FD);
+    if (load64(s + SO_S_PTRS) == 0) {
+        if (fd == SO_FD_DONE) { return 0; }
+        if (fd == SO_FD_CLOSED) {
+            fd = _so_open_in(load64(s + SO_S_NAME));
+            if (_so_fd_full(fd) == 1) { return fd; }
+            if (fd < 0) { _so_die_on(load64(s + SO_S_NAME), 0 - fd); }
+            store64(s + SO_S_FD, fd);
+        }
+        if (_so_rd_free == 0) { _so_rd_new(); }
+        var rd = _so_rd_free;
+        _so_rd_free = load64(rd + SO_RD_NEXT);
+        lines_open(load64(rd + SO_RD_LINES), fd);
+        store64(s + SO_S_RD, rd);
+    }
+    return _so_src_next(s);
 }
 
-# A run on disk read through `rfd`, its first line loaded.
-fn _so_src_file(rfd): i64 {
-    var s = alloc(SO_S_SZ);
-    store64(s + SO_S_KIND, 1);
-    var rd = _so_rd_get(rfd);
-    store64(s + SO_S_RD, rd);
-    _so_rd_next(rd);
-    return s;
+# Open input `p` ("-" is standard input). Returns the descriptor, or a negative errno.
+fn _so_open_in(p): i64 {
+    if (streq(p, "-") == 1) { return 0; }
+    return k_open(p, 0, 0);
 }
 
-fn _so_src_head(s): i64 {
-    if (load64(s + SO_S_KIND) == 0) {
-        var i = load64(s + SO_S_IDX);
-        if (i < load64(s + SO_S_END)) { return load64(load64(s + SO_S_PTRS) + i * 8); }
-        return 0;
-    }
-    var rd = load64(s + SO_S_RD);
-    if (rd == 0) { return 0; }
-    if (load64(rd + SO_RD_HAS) == 1) { return rd + SO_RD_REC; }
-    return 0;
-}
+# A copy of record `r` that outlives its reader's buffer, for `-u` and `-c`.
+var _so_keep_rec = 0;
+var _so_keep_buf = 0;
+var _so_keep_cap: i64 = 0;
 
-# Past the current line; a finished run gives its reader back.
-fn _so_src_adv(s): i64 {
-    if (load64(s + SO_S_KIND) == 0) {
-        store64(s + SO_S_IDX, load64(s + SO_S_IDX) + 1);
-        return 0;
-    }
-    var rd = load64(s + SO_S_RD);
-    if (_so_rd_next(rd) == 0) {
-        _so_rd_put(rd);
-        store64(s + SO_S_RD, 0);
-    }
-    return 0;
-}
-
-# A copy of record `r` that outlives its reader's buffer, for `-u`'s comparison.
-fn _so_keep(r): i64 {
-    var len = load64(r + SO_R_LEN);
-    if (_so_keep_rec == 0) {
-        _so_keep_rec = alloc(SO_R_SZ);
-        _so_keep_aux = alloc(40);
-    }
-    if (len + 1 > _so_keep_cap) {
+fn _so_keep_room(len): i64 {
+    if (_so_keep_rec == 0) { _so_keep_rec = _so_alloc(SO_R_SZ + 40); }
+    if (len >= _so_keep_cap) {
         var c = len + 1;
         if (c < 4096) { c = 4096; }
         if (c < _so_keep_cap * 2) { c = _so_keep_cap * 2; }
-        _so_keep_buf = alloc(c);
+        _so_keep_buf = _so_alloc(c);
         _so_keep_cap = c;
     }
-    memcpy(_so_keep_buf, load64(r + SO_R_TEXT), len);
+    return 0;
+}
+
+fn _so_keep(r): i64 {
+    var len = load64(r + SO_R_LEN);
+    _so_keep_room(len);
+    var text = load64(r + SO_R_TEXT);
+    memcpy(_so_keep_buf, text, len);
     var k = _so_keep_rec;
+    memcpy(k, r, _so_recsz);
     store64(k + SO_R_TEXT, _so_keep_buf);
-    store64(k + SO_R_LEN, len);
-    store64(k + SO_R_KBEG, _so_keep_buf);
-    store64(k + SO_R_KLIM, _so_keep_buf + len);
-    store64(k + SO_R_AUX, 0);
-    var slot: i64 = 0;
-    if (_so_auxsz() > 0) { slot = _so_keep_aux; }
-    _so_rec_keys(k, slot);
+    store64(k + SO_R_KBEG, load64(r + SO_R_KBEG) - text + _so_keep_buf);
+    store64(k + SO_R_KLIM, load64(r + SO_R_KLIM) - text + _so_keep_buf);
     return k;
 }
 
-# GNU's `mergefps` over `k` sources from `srcs[at]`: the smallest current line each time, a tie
-# to the earlier source, and under `-u` the first of each run of equal lines. To memory when
-# `dptrs` is not 0 (every source then in memory too), returning how many; else written through
-# `_so_ofd`, returning 0 or a negative errno.
-fn _so_merge_srcs(srcs, at, k, dptrs): i64 {
-    var ord = alloc(k * 8 + 8);
-    var na: i64 = 0;
-    var f: i64 = 0;
-    while (f < k) {
-        var sf = vec_get(srcs, at + f);
-        var hf = _so_src_head(sf);
-        if (hf != 0) {
-            var pos = na;
-            var placing: i64 = 1;
-            while (placing == 1) {
-                if (pos == 0) { placing = 0; }
-                else {
-                    var g = load64(ord + (pos - 1) * 8);
-                    if (_so_compare(_so_src_head(vec_get(srcs, at + g)), hf) > 0) {
-                        store64(ord + pos * 8, g);
-                        pos = pos - 1;
-                    } else { placing = 0; }
-                }
-            }
-            store64(ord + pos * 8, f);
-            na = na + 1;
-        }
-        f = f + 1;
+# The source's line and its terminator to the output. A negative errno once a write has failed.
+fn _so_put(s): i64 {
+    var rec = load64(s + SO_S_REC);
+    var n = load64(rec + SO_R_LEN);
+    var whole: i64 = 1;                    # the terminator follows the line where it is
+    if (load64(s + SO_S_PTRS) == 0) { whole = lines_term(load64(load64(s + SO_S_RD) + SO_RD_LINES)); }
+    var w = k_write(1, load64(rec + SO_R_TEXT), n + whole);
+    if (whole == 0) {
+        var t[8];
+        store8(&t, _so_term);
+        w = k_write(1, &t, 1);
     }
-    var out: i64 = 0;
-    var prev: i64 = 0;
-    while (na > 0) {
-        var f0 = load64(ord);
-        var s0 = vec_get(srcs, at + f0);
-        var rec = _so_src_head(s0);
-        var emit: i64 = 1;
-        if (_so_unique == 1) {
-            if (prev != 0) {
-                if (_so_compare(prev, rec) == 0) { emit = 0; }
-            }
-        }
-        if (emit == 1) {
-            if (dptrs != 0) {
-                store64(dptrs + out * 8, rec);
-                out = out + 1;
-                prev = rec;
-            } else {
-                var w = _so_emit(load64(rec + SO_R_TEXT), load64(rec + SO_R_LEN), _so_term);
-                if (w != 0) { return w; }
-                if (_so_unique == 1) { prev = _so_keep(rec); }
-            }
-        }
-        _so_src_adv(s0);
-        if (_so_err != 0) { return 0 - 5; }
-        var nh = _so_src_head(s0);
-        if (nh == 0) {
-            var j: i64 = 1;
-            while (j < na) {
-                store64(ord + (j - 1) * 8, load64(ord + j * 8));
-                j = j + 1;
-            }
-            na = na - 1;
-        } else {
-            var lo: i64 = 1;
-            var hi = na;
-            while (lo < hi) {
-                var probe = (lo + hi) / 2;
-                var g2 = load64(ord + probe * 8);
-                var c2 = _so_compare(nh, _so_src_head(vec_get(srcs, at + g2)));
-                var before: i64 = 0;
-                if (c2 < 0) { before = 1; }
-                if (c2 == 0) { if (f0 < g2) { before = 1; } }
-                if (before == 1) { hi = probe; } else { lo = probe + 1; }
-            }
-            var j2: i64 = 1;
-            while (j2 < lo) {
-                store64(ord + (j2 - 1) * 8, load64(ord + j2 * 8));
-                j2 = j2 + 1;
-            }
-            store64(ord + (lo - 1) * 8, f0);
-        }
-    }
-    if (dptrs != 0) { return out; }
+    return w;
+}
+
+# A tree of the sources being merged, `_so_k` of them at `_so_ss`: each inner node holds the loser of
+# the match played there, so the next line costs one comparison a level and moves nothing.
+var _so_ss = 0;
+var _so_tree = 0;
+var _so_treecap: i64 = 0;
+var _so_k: i64 = 0;
+
+# 1 when source `i`'s line goes before source `j`'s: a tie to the earlier, one without a line last.
+fn _so_before(i, j): i64 {
+    var a = load64(load64(_so_ss + i * 8) + SO_S_REC);
+    var b = load64(load64(_so_ss + j * 8) + SO_S_REC);
+    if (a == 0) { return 0; }
+    if (b == 0) { return 1; }
+    var c = _so_compare(a, b);
+    if (c < 0) { return 1; }
+    if (c == 0) { if (i < j) { return 1; } }
     return 0;
 }
 
-# Write lines through `_so_ofd` into a new run and return it as a source, or 0 after a reported
-# error (`_so_err` set). `wfd` is the run's write end, `rfd` its read end.
-fn _so_run_done(wfd, rfd, werr): i64 {
-    if (werr == 0) { werr = _so_flush(); }
-    k_close( wfd);
-    _so_ofd = _so_out_fd;
-    if (werr != 0) {
-        k_write( 2, "kriya sort: write failed: a temporary file", 42);
-        _so_errtail(0 - werr);
-        _so_err = 1;
-        k_close( rfd);
-        return 0;
+# Play source `w` from its leaf to the top. Returns the winner, or -1 when it stopped at a node nobody
+# has played at yet.
+fn _so_play(w): i64 {
+    var node = (w + _so_k) >> 1;
+    while (node > 0) {
+        var o = load64(_so_tree + node * 8);
+        if (o < 0) {
+            store64(_so_tree + node * 8, w);
+            return 0 - 1;
+        }
+        if (_so_before(o, w) == 1) {
+            store64(_so_tree + node * 8, w);
+            w = o;
+        }
+        node = node >> 1;
     }
-    return _so_src_file(rfd);
+    return w;
 }
 
-# Sources `srcs[at .. at + k)` merged into one new source: in memory when they all are, else a
-# run on disk. 0 after a reported error.
-fn _so_merge_new(srcs, at, k): i64 {
-    var allmem: i64 = 1;
-    var total: i64 = 0;
+# Merge the open sources `srcs[at .. at + k)` into the output, under `-u` the first of each run of
+# equal lines. 0, or the negative errno of a failed write.
+fn _so_merge(srcs, at, k): i64 {
+    if (k == 0) { return 0; }
+    if (k > _so_treecap) {
+        _so_ss = _so_alloc(k * 8);
+        _so_tree = _so_alloc(k * 8);
+        _so_treecap = k;
+    }
+    _so_k = k;
     var i: i64 = 0;
     while (i < k) {
-        var s = vec_get(srcs, at + i);
-        if (load64(s + SO_S_KIND) != 0) { allmem = 0; }
-        else { total = total + load64(s + SO_S_END) - load64(s + SO_S_IDX); }
+        store64(_so_ss + i * 8, vec_get(srcs, at + i));
+        store64(_so_tree + i * 8, 0 - 1);
         i = i + 1;
     }
-    if (allmem == 1) {
-        var d = alloc(total * 8 + 8);
-        var cnt = _so_merge_srcs(srcs, at, k, d);
-        return _so_src_mem(d, 0, cnt);
+    var w: i64 = 0;
+    i = 0;
+    while (i < k) {
+        w = _so_play(i);
+        i = i + 1;
     }
-    var fds[16];
-    if (_so_temp_new(&fds, &fds + 8) != 0) {
-        _so_err = 1;
-        return 0;
-    }
-    _so_flush();
-    _so_ofd = load64(&fds);
-    var werr = _so_merge_srcs(srcs, at, k, 0);
-    return _so_run_done(load64(&fds), load64(&fds + 8), werr);
-}
-
-# GNU's `merge` up to its last pass: while more than NMERGE sources remain, merge them NMERGE at
-# a time from the front, with GNU's one shorter merge so that the rest fit the next pass. Returns
-# how many are left for the caller's last merge into the output, or -1 after a reported error.
-fn _so_merge_reduce(srcs): i64 {
-    var n = vec_len(srcs);
-    while (_SO_NMERGE < n) {
-        var out: i64 = 0;
-        var inp: i64 = 0;
-        while (_SO_NMERGE <= n - inp) {
-            var m = _so_merge_new(srcs, inp, _SO_NMERGE);
-            if (m == 0) { return 0 - 1; }
-            vec_set(srcs, out, m);
-            out = out + 1;
-            inp = inp + _SO_NMERGE;
+    var prev: i64 = 0;
+    while (1 == 1) {
+        var s = load64(_so_ss + w * 8);
+        var rec = load64(s + SO_S_REC);
+        if (rec == 0) { return 0; }
+        var emit: i64 = 1;
+        if (_so_unique == 1) {
+            if (prev != 0) { if (_so_compare(prev, rec) == 0) { emit = 0; } }
         }
-        var remainder = n - inp;
-        var cheap = _SO_NMERGE - out % _SO_NMERGE;
-        if (cheap < remainder) {
-            var ns = remainder - cheap + 1;
-            var m2 = _so_merge_new(srcs, inp, ns);
-            if (m2 == 0) { return 0 - 1; }
-            vec_set(srcs, out, m2);
-            out = out + 1;
-            inp = inp + ns;
-        }
-        var j: i64 = 0;
-        while (inp + j < n) {
-            vec_set(srcs, out + j, vec_get(srcs, inp + j));
-            j = j + 1;
-        }
-        n = n - (inp - out);
-    }
-    return n;
-}
-
-# The external sort's pending runs, oldest first, and the level of each: sixteen of one level
-# become one of the next as soon as they are there, so open descriptors stay few.
-var _so_pend = 0;
-var _so_plev = 0;
-
-fn _so_pend_push(src): i64 {
-    vec_push(_so_pend, src);
-    vec_push(_so_plev, 0);
-    var going: i64 = 1;
-    while (going == 1) {
-        going = 0;
-        var n = vec_len(_so_pend);
-        if (n >= _SO_NMERGE) {
-            var lv = vec_get(_so_plev, n - 1);
-            var same: i64 = 1;
-            var i: i64 = n - _SO_NMERGE;
-            while (i < n) {
-                if (vec_get(_so_plev, i) != lv) { same = 0; }
-                i = i + 1;
-            }
-            if (same == 1) {
-                var m = _so_merge_new(_so_pend, n - _SO_NMERGE, _SO_NMERGE);
-                if (m == 0) { return 1; }
-                var keep = vec_new();
-                var keepl = vec_new();
-                var j: i64 = 0;
-                while (j < n - _SO_NMERGE) {
-                    vec_push(keep, vec_get(_so_pend, j));
-                    vec_push(keepl, vec_get(_so_plev, j));
-                    j = j + 1;
-                }
-                vec_push(keep, m);
-                vec_push(keepl, lv + 1);
-                _so_pend = keep;
-                _so_plev = keepl;
-                going = 1;
+        if (emit == 1) {
+            var r = _so_put(s);
+            if (r < 0) { return r; }
+            if (_so_unique == 1) {
+                prev = rec;
+                if (load64(s + SO_S_PTRS) == 0) { prev = _so_keep(rec); }
             }
         }
+        _so_src_next(s);
+        w = _so_play(w);
     }
     return 0;
 }
 
-# Reusable arrays for one buffer's records.
-var _so_c_recs = 0;
-var _so_c_ptrs = 0;
-var _so_c_tmp = 0;
-var _so_c_aux = 0;
-var _so_c_cap = 0;
+# --- temporary runs ------------------------------------------------------------------------------
+#
+# A run is created in the next `-T` directory (round robin, as GNU's), or `$TMPDIR`, or /tmp, and
+# unlinked at once: nothing is left behind however `sort` ends, an interrupt included.
 
-# Records for the lines of buf[0..len), every one terminated; the pointers go to `_so_c_ptrs`.
-# Returns how many.
-fn _so_chunk_records(buf, len): i64 {
-    var n = _so_count_lines(buf, buf + len, _so_term);
-    if (n > _so_c_cap) {
-        var c = n;
-        if (c < _so_c_cap * 2) { c = _so_c_cap * 2; }
-        _so_c_recs = alloc(c * SO_R_SZ + 8);
-        _so_c_ptrs = alloc(c * 8 + 8);
-        _so_c_tmp = alloc(c * 8 + 8);
-        var a = _so_auxsz();
-        if (a > 0) { _so_c_aux = alloc(c * a + 8); }
-        _so_c_cap = c;
-    }
-    _so_fill_records(buf, buf + len, _so_term, _so_c_recs, _so_c_ptrs, 0);
-    var auxsz = _so_auxsz();
-    var i: i64 = 0;
-    while (i < n) {
-        var slot: i64 = 0;
-        if (auxsz > 0) { slot = _so_c_aux + i * auxsz; }
-        _so_rec_keys(load64(_so_c_ptrs + i * 8), slot);
-        i = i + 1;
-    }
-    return n;
+fn _so_temp_die(what, dir, errno): i64 {
+    k_write(2, "kriya sort: ", 12);
+    k_write(2, what, strlen(what));
+    report_operand(dir);
+    k_write(2, ": ", 2);
+    report_errno(errno);
+    k_write(2, "\n", 1);
+    return _so_die();
 }
 
-# Sort buf[0..len) and write it out as a run, pushed onto the pending list. 0, or 1 after a
-# reported error.
-fn _so_spill(buf, len): i64 {
-    var n = _so_chunk_records(buf, len);
-    var order = _so_merge_sort(_so_c_ptrs, _so_c_tmp, n);
-    var fds[16];
-    if (_so_temp_new(&fds, &fds + 8) != 0) { return 1; }
-    _so_ofd = load64(&fds);
-    var werr: i64 = 0;
-    var prev: i64 = 0;
-    var i: i64 = 0;
-    while (i < n && werr == 0) {
-        var rec = load64(order + i * 8);
-        var emit: i64 = 1;
-        if (_so_unique == 1) {
-            if (prev != 0) {
-                if (_so_compare(prev, rec) == 0) { emit = 0; }
+# A new temporary file, its name already gone. Returns the descriptor to write it through, with the one
+# to read it through in `*rfd_p`, or a negative errno.
+#
+# ⛔ THE NAME IS RANDOM (1.9.5). It was the process number and a counter, so anyone who can write in the
+# directory could have the names taken before `sort` started, and it gave up.
+fn _so_temp_open(dir, rfd_p): i64 {
+    var dl = strlen(dir);
+    var name = _so_alloc(dl + 32);
+    var tries: i64 = 0;
+    var fd: i64 = 0;
+    while (tries < 100) {
+        tries = tries + 1;
+        var r[8];
+        if (sys_getrandom(&r, 8, 0) != 8) { store64(&r, sys_getpid()); }
+        _so_tseq = _so_tseq + 1;
+        memcpy(name, dir, dl);
+        memcpy(name + dl, "/kriya-sort", 11);
+        var n = str_u64_digits(load64(&r) + _so_tseq, 16, 0, name + dl + 11);
+        store8(name + dl + 11 + n, 0);
+        fd = k_open(name, 0o302, 0o600);                   # O_RDWR | O_CREAT | O_EXCL
+        if (fd >= 0) {
+            #ifdef CYRIUS_TARGET_AGNOS
+            store64(rfd_p, k_open(name, 0, 0));            # there is no lseek to go back with
+            if (load64(rfd_p) < 0) {
+                k_close(fd);
+                fd = load64(rfd_p);
             }
+            #endif
+            #ifndef CYRIUS_TARGET_AGNOS
+            store64(rfd_p, fd);
+            #endif
+            k_unlink(name);
+            return fd;
         }
-        if (emit == 1) {
-            werr = _so_emit(load64(rec + SO_R_TEXT), load64(rec + SO_R_LEN), _so_term);
-            prev = rec;
-        }
-        i = i + 1;
+        # Another name for EEXIST, which agnos calls -1.
+        if (fd != (0 - 17)) { if (fd != (0 - 1)) { return fd; } }
     }
-    var src = _so_run_done(load64(&fds), load64(&fds + 8), werr);
-    if (src == 0) { return 1; }
-    return _so_pend_push(src);
+    return fd;
 }
 
-# Physical memory in bytes, for `-S N%`: /proc/meminfo's MemTotal, or 64 MiB, gnulib's guess.
-fn _so_physmem(): i64 {
-    var fd = k_open("/proc/meminfo", 0, 0);
-    if (fd < 0) { return 67108864; }
-    var b[512];
-    var n = k_read( fd, &b, 511);
-    k_close( fd);
-    if (n <= 0) { return 67108864; }
-    store8(&b + n, 0);
-    var i: i64 = 0;
-    while (i < n) {
-        if (load8(&b + i) >= 48) {
-            if (load8(&b + i) <= 57) {
-                var len: i64 = 0;
-                var kb = kriya_count_digits(&b + i, &len);
-                return kriya_count_mul(kb, 1024);
+# ⭐ A DESCRIPTOR IS KEPT IN HAND (1.9.5): when there is no other, a run that merges files together
+# takes it, which frees theirs. So `sort -m` of many files, or a large sort, gets by with few.
+var _so_spare: i64 = 0 - 1;
+var _so_took: i64 = 0;
+
+fn _so_spare_take(): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (_so_spare < 0) { _so_spare = k_open("/", 0, 0); }
+    #endif
+    return 0;
+}
+
+# The runs waiting to be merged, oldest first.
+var _so_runs = 0;
+
+# Merge `srcs[at ..)`, up to `want` of them or as many as can be open, into a new run. Returns it, with
+# the number it stands for in `_so_took`; or 0 when so few can be open that nothing would come of it.
+fn _so_merge_run(srcs, at, want): i64 {
+    var k: i64 = 0;
+    var full: i64 = 0;
+    while (k < want && full == 0) {
+        full = _so_src_open(vec_get(srcs, at + k));
+        if (full == 0) { k = k + 1; }
+    }
+    if (full != 0 && k < 2) { return 0; }
+    _so_tdir_i = (_so_tdir_i + 1) % vec_len(_so_tdirs);
+    var dir = vec_get(_so_tdirs, _so_tdir_i);
+    var rfd[8];
+    var fd = _so_temp_open(dir, &rfd);
+    if (_so_fd_full(fd) == 1) {
+        if (load64(vec_get(srcs, at) + SO_S_PTRS) != 0) { _so_room(); }
+        elif (_so_spare >= 0) {
+            k_close(_so_spare);
+            _so_spare = 0 - 1;
+        }
+        fd = _so_temp_open(dir, &rfd);
+    }
+    if (fd < 0) { _so_temp_die("cannot create temporary file in ", dir, 0 - fd); }
+
+    k_out_to(fd);
+    _so_merge(srcs, at, k);
+    var w = k_flush();
+    k_out_to(_so_out_fd);
+    if (load64(&rfd) != fd) {
+        var c = k_close(fd);
+        if (w == 0) { w = c; }
+    } elif (w == 0) {
+        w = k_lseek(fd, 0, 0);
+    }
+    if (w < 0) { _so_temp_die("write failed: a temporary file in ", dir, 0 - w); }
+    _so_spare_take();
+    _so_took = k;
+    return _so_src_new(dir, load64(&rfd), load64(vec_get(srcs, at) + SO_S_RUN) + 1);
+}
+
+# One pass over `srcs`: groups of them merged into runs, no more than it takes to leave `most`.
+# `first` is how many the first group has, 0 to leave that open. Returns the new list.
+fn _so_merge_pass(srcs, most, first): i64 {
+    var n = vec_len(srcs);
+    var next = vec_new();
+    var at: i64 = 0;
+    while (at < n) {
+        var want = vec_len(next) + (n - at) - most + 1;
+        if (first > 0) { want = first; }
+        first = 0;
+        if (want > _so_nmerge) { want = _so_nmerge; }
+        if (want > n - at) { want = n - at; }
+        if (want < 2) {
+            vec_push(next, vec_get(srcs, at));
+            at = at + 1;
+        } else {
+            var run = _so_merge_run(srcs, at, want);
+            if (run != 0) {
+                vec_push(next, run);
+                at = at + _so_took;
+            } else {
+                # The new runs have the descriptors: make one of them.
+                if (vec_len(next) < 2) { _so_die_on(load64(vec_get(srcs, at) + SO_S_NAME), 24); }  # EMFILE
+                next = _so_merge_pass(next, 1, 0);
             }
         }
-        if (load8(&b + i) == 10) { return 67108864; }
+    }
+    return next;
+}
+
+# Descriptors have run out: merge the runs that are waiting, which leaves a few.
+fn _so_room(): i64 {
+    if (vec_len(_so_runs) > 1) { _so_runs = _so_merge_pass(_so_runs, 1, 0); }
+    return 0;
+}
+
+# --- memory -----------------------------------------------------------------------------------------
+#
+# ⭐ LINES ARE KEPT IN CHUNKS OF ABOUT A MEBIBYTE, each sorted by itself when it is full, and all of
+# them merged at the end (1.9.5). `sort` used to take its whole budget at the start, 512 MiB of address
+# space for an empty file, and could not run where that much was refused; and one sort over all the
+# lines goes to memory for each comparison, where a chunk fits the processor's cache.
+#
+# A chunk: its source, the lines from there up, their records from the end down, and between the two,
+# once it is full, the pointers to sort. When there is no memory for another chunk, or it would pass
+# the budget, the chunks are merged into a run and used again.
+
+# ⚠ A little less than a mebibyte: `alloc` takes memory from the kernel sixteen of them at a time, and
+# what is left over there serves the small allocations once the kernel has no more to give.
+enum SoChunk { SO_CHUNK = 1040384; }
+
+var _so_chunks = 0;             # all of them, and those in use, which come first
+var _so_mem = 0;
+var _so_used: i64 = 0;          # what those take of the budget
+var _so_cur = 0;                # the one being filled
+var _so_text: i64 = 0;          # where its next line goes,
+var _so_rec: i64 = 0;           # the last record made,
+var _so_free: i64 = 0;          # and what is left between, less room for the pointers
+var _so_n: i64 = 0;             # its lines
+
+# Sort the chunk being filled and make it a source.
+fn _so_seal(): i64 {
+    if (_so_cur == 0) { return 0; }
+    var n = _so_n;
+    var ptrs = (_so_text + 7) & (0 - 8);
+    var top = _so_rec + n * _so_recsz;
+    var i: i64 = 0;
+    while (i < n) {
+        top = top - _so_recsz;
+        store64(ptrs + i * 8, top);
         i = i + 1;
     }
-    return 67108864;
+    # Four at a time by insertion, which `_so_merge_sort` goes on from.
+    i = 0;
+    while (i < n) {
+        var base = i;
+        var end = i + 4;
+        if (end > n) { end = n; }
+        i = i + 1;
+        while (i < end) {
+            var r = load64(ptrs + i * 8);
+            var j = i - 1;
+            while (j >= base && _so_compare(load64(ptrs + j * 8), r) > 0) {
+                store64(ptrs + j * 8 + 8, load64(ptrs + j * 8));
+                j = j - 1;
+            }
+            store64(ptrs + j * 8 + 8, r);
+            i = i + 1;
+        }
+    }
+    store64(_so_cur + SO_S_PTRS, _so_merge_sort(ptrs, ptrs + n * 8, n));
+    store64(_so_cur + SO_S_IDX, 0);
+    store64(_so_cur + SO_S_END, n);
+    store64(_so_cur + SO_S_REC, 0);
+    _so_cur = 0;
+    return 0;
+}
+
+# A chunk with room for `need` bytes to fill next. 1 when there is none: the budget is spent, or there
+# is no more memory.
+fn _so_chunk_next(need): i64 {
+    _so_seal();
+    need = need + SO_S_SZ + 8;
+    var at = vec_len(_so_mem);
+    var i = at;
+    var c: i64 = 0;
+    while (i < vec_len(_so_chunks) && c == 0) {
+        c = vec_get(_so_chunks, i);
+        if (load64(c + SO_S_CAP) < need) { c = 0; }
+        i = i + 1;
+    }
+    var cap = SO_CHUNK;
+    if (cap > _so_budget) { cap = _so_budget; }
+    while (cap < need) { cap = cap * 2; }
+    if (c != 0) { cap = load64(c + SO_S_CAP); }
+    if (at > 0) { if (_so_used + cap > _so_budget) { return 1; } }
+    if (c == 0) {
+        # ⛔ The readers that merging will need come before a second one, with room for the longest line so
+        # far: with no memory left for them there would be no way on from here. (1.9.5: they had room for
+        # one read, and grew at the first line across the end of it, when the chunks held everything.)
+        while (at == 1 && _so_rds < _so_nmerge && _so_rds < 16) { _so_rd_new(); }
+        var rd = _so_rd_free;
+        while (at > 0 && rd != 0) {
+            if (lines_fit(load64(rd + SO_RD_LINES), _so_longest) != 0) { return 1; }
+            rd = load64(rd + SO_RD_NEXT);
+        }
+        if (at > 0 && _so_unique == 1) { _so_keep_room(_so_longest); }
+        c = alloc(cap);
+        if (c == 0) {
+            if (at > 0) { return 1; }
+            c = _so_alloc(need);
+            cap = need;
+        }
+        memset(c, 0, SO_S_SZ);
+        store64(c + SO_S_CAP, cap);
+        vec_push(_so_chunks, c);
+        i = vec_len(_so_chunks);
+    }
+    vec_set(_so_chunks, i - 1, vec_get(_so_chunks, at));
+    vec_set(_so_chunks, at, c);
+    vec_push(_so_mem, c);
+    _so_used = _so_used + cap;
+    _so_cur = c;
+    _so_text = c + SO_S_SZ;
+    _so_rec = c + (cap & (0 - 8));
+    _so_free = _so_rec - _so_text - 8;
+    _so_n = 0;
+    return 0;
+}
+
+# The chunks in memory, merged into a run, are free again.
+fn _so_spill(): i64 {
+    _so_seal();
+    var run = _so_merge_run(_so_mem, 0, vec_len(_so_mem));
+    vec_push(_so_runs, run);
+    vec_truncate(_so_mem, 0);
+    _so_used = 0;
+    # Sixteen of one depth make one of the next: few are open, and no line is written often.
+    var at = vec_len(_so_runs) - _so_nmerge;
+    while (at >= 0) {
+        run = vec_get(_so_runs, at);
+        if (load64(run + SO_S_RUN) == load64(vec_get(_so_runs, at + _so_nmerge - 1) + SO_S_RUN)) {
+            run = _so_merge_run(_so_runs, at, _so_nmerge);
+            vec_truncate(_so_runs, at);
+            vec_push(_so_runs, run);
+            at = at + 1 - _so_nmerge;
+        } else { at = 0 - 1; }
+    }
+    return 0;
+}
+
+# Keep the line of `len` bytes at `p`.
+fn _so_store(p, len): i64 {
+    var need = len + 1 + _so_recsz + 16;
+    if (need > _so_free || _so_cur == 0) {
+        if (_so_chunk_next(need) != 0) {
+            _so_spill();
+            _so_chunk_next(need);
+        }
+    }
+    if (len > _so_longest) { _so_longest = len; }
+    memcpy(_so_text, p, len);
+    store8(_so_text + len, _so_term);
+    _so_rec = _so_rec - _so_recsz;
+    _so_rec_set(_so_rec, _so_text, len);
+    _so_text = _so_text + len + 1;
+    _so_free = _so_free - need;
+    _so_n = _so_n + 1;
+    return 0;
+}
+
+# --- the output -----------------------------------------------------------------------------------
+
+var _so_outfile = 0;
+
+# Every operand can be read, and `-o`'s file can be written, or `sort` ends before it reads a line.
+# ⛔ THE OUTPUT IS OPENED FIRST AND EMPTIED LAST (1.9.5): a file that cannot be written was found out
+# only once everything was sorted, and it may be one of the inputs.
+fn _so_out_open(npos): i64 {
+    var i: i64 = 0;
+    while (i < npos) {
+        var p = flags_positional(_so_spec, i);
+        if (streq(p, "-") == 0) {
+            var r = k_access(p, 4);                        # R_OK
+            if (r < 0) { _so_die_on(p, 0 - r); }
+        }
+        i = i + 1;
+    }
+    _so_spare_take();
+    k_out_to(1);                                           # its buffer, too, before memory runs out
+    _so_out_fd = 1;
+    if (_so_outfile == 0) { return 0; }
+    _so_out_fd = k_open(_so_outfile, 0o101, 0o666);        # O_WRONLY | O_CREAT
+    if (_so_out_fd < 0) { _so_die_on(_so_outfile, 0 - _so_out_fd); }
+    return 0;
+}
+
+# Empty `-o`'s file, now that there is something to write to it.
+fn _so_out_start(): i64 {
+    if (_so_outfile == 0) { return 0; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    k_close(_so_out_fd);                                   # no ftruncate, and no fstat: open it again
+    _so_out_fd = k_open(_so_outfile, 0o1101, 0o666);       # O_WRONLY | O_CREAT | O_TRUNC
+    var r = _so_out_fd;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    # Only a file known not to be a regular one is right not to let itself be emptied.
+    var st[144];
+    var r = sys_ftruncate(_so_out_fd, 0);
+    if (r < 0) {
+        if (fs_fstatat(_so_out_fd, "", &st, 4096) == 0) {  # AT_EMPTY_PATH
+            if (fs_is_reg(&st) == 0) { r = 0; }
+        }
+    }
+    #endif
+    if (r < 0) { _so_die_on(_so_outfile, 0 - r); }
+    k_out_to(_so_out_fd);
+    return 0;
+}
+
+# Merge the files `srcs` and the chunks in memory, which come after them, into the output. Returns the
+# exit status.
+fn _so_output(srcs): i64 {
+    var open: i64 = 0;
+    while (open < vec_len(srcs)) {
+        if (vec_len(srcs) > _so_nmerge) { srcs = _so_merge_pass(srcs, _so_nmerge, 0); }
+        else {
+            var full = _so_src_open(vec_get(srcs, open));
+            if (full == 0) { open = open + 1; }
+            else {
+                # No descriptor for it: merge those that are open, which leaves one in their place.
+                if (open < 2) { _so_die_on(load64(vec_get(srcs, open) + SO_S_NAME), 0 - full); }
+                srcs = _so_merge_pass(srcs, _so_nmerge, open);
+                open = 0;
+            }
+        }
+    }
+    var i: i64 = 0;
+    while (i < vec_len(_so_mem)) {
+        _so_src_open(vec_get(_so_mem, i));
+        vec_push(srcs, vec_get(_so_mem, i));
+        i = i + 1;
+    }
+    # ⛔ Memory for the longest line before `-o`'s file is emptied, since it may be the input: `sort -o f f`
+    # that ran out after that left a part of f (1.9.5).
+    i = 0;
+    while (i < vec_len(srcs)) {
+        var rd = load64(vec_get(srcs, i) + SO_S_RD);
+        if (rd != 0) { if (lines_fit(load64(rd + SO_RD_LINES), _so_longest) != 0) { _so_no_memory(); } }
+        i = i + 1;
+    }
+    if (_so_unique == 1) { _so_keep_room(_so_longest); }
+    _so_out_start();
+    _so_merge(srcs, 0, vec_len(srcs));
+    var w = k_flush();
+    if (_so_outfile != 0) {
+        # A file system may report a full disk only when the file is closed.
+        var c = k_close(_so_out_fd);
+        if (w == 0) { w = c; }
+        if (w < 0) { _so_die_on(_so_outfile, 0 - w); }
+    }
+    if (w < 0) {
+        print_write_error("sort");
+        return SO_EXIT_TROUBLE;
+    }
+    return EXIT_SUCCESS;
+}
+
+# --- the three modes ------------------------------------------------------------------------------
+
+fn _so_operand(npos, i): i64 {
+    if (npos == 0) { return "-"; }
+    return flags_positional(_so_spec, i);
+}
+
+# sort: every line into memory, and past that into runs, then all of it merged. ⚠ A file's last line
+# ends where the file does, whether or not its terminator is there.
+fn _so_sort_inputs(npos): i64 {
+    var r = lines_new();
+    var i: i64 = 0;
+    while (i < npos || i == 0) {
+        var p = _so_operand(npos, i);
+        var fd = _so_open_in(p);
+        if (_so_fd_full(fd) == 1) {
+            _so_room();
+            fd = _so_open_in(p);
+        }
+        if (fd < 0) { _so_die_on(p, 0 - fd); }
+        lines_open(r, fd);
+        var got = lines_next(r, _so_term);
+        while (got == 1) {
+            _so_store(lines_ptr(r), lines_len(r));
+            got = lines_next(r, _so_term);
+        }
+        if (got < 0) { _so_die_on(p, 0 - got); }
+        if (fd != 0) { k_close(fd); }
+        i = i + 1;
+    }
+    _so_seal();
+    return _so_output(_so_runs);
+}
+
+# 0 when operand `p` is known not to be the file the output goes to. ⚠ What cannot be looked at may be it.
+fn _so_is_output(p): i64 {
+    var in_st[144];
+    var out_st[144];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_so_outfile == 0) { return 0; }                    # nothing says what descriptor 1 is
+    #endif
+    var r: i64 = 0;
+    if (streq(p, "-") == 1) { r = fs_fstatat(0, "", &in_st, 4096); }           # AT_EMPTY_PATH
+    else { r = k_stat(p, &in_st); }
+    if (r != 0) { return 1; }
+    if (fs_is_reg(&in_st) == 0) { return 0; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    r = k_stat(_so_outfile, &out_st);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    r = fs_fstatat(_so_out_fd, "", &out_st, 4096);
+    #endif
+    if (r != 0) { return 1; }
+    return fs_same_file(&in_st, &out_st);
+}
+
+# -m: the operands are read as they are merged (1.9.5): they were copied, into memory or to temporary
+# files, so merging two large files took their size again in $TMPDIR.
+# ⛔ Unless one is also the output, `sort -m -o a a b` or `sort -m a b >> a`: then all are merged into a run
+# first. `a` would be emptied, or grow, while it is read, and a line of `b` that does not fit in memory is
+# met with `a` still whole.
+fn _so_merge_inputs(npos): i64 {
+    var srcs = vec_new();
+    var mine: i64 = 0;
+    var in_seen: i64 = 0;
+    var i: i64 = 0;
+    while (i < npos || i == 0) {
+        var p = _so_operand(npos, i);
+        var fd = SO_FD_CLOSED;
+        if (streq(p, "-") == 1) {
+            if (in_seen == 1) { fd = SO_FD_DONE; }         # the first one reads all of it
+            in_seen = 1;
+        }
+        vec_push(srcs, _so_src_new(p, fd, 0));
+        if (fd == SO_FD_CLOSED) {
+            if (_so_is_output(p) != 0) { mine = 1; }
+        }
+        i = i + 1;
+    }
+    if (mine == 1) {
+        if (vec_len(srcs) == 1) {
+            var run = _so_merge_run(srcs, 0, 1);
+            if (run == 0) { _so_die_on(_so_operand(npos, 0), 24); }        # EMFILE
+            vec_set(srcs, 0, run);
+        }
+        # ⚠ Until ONE is left: a pass may hand its last source on as it is, and that may be the output.
+        while (vec_len(srcs) > 1) { srcs = _so_merge_pass(srcs, 1, 0); }
+    }
+    return _so_output(srcs);
+}
+
+# -c / -C: operand 0 or standard input, each line against the one before it. ⚠ With `-u` the order must
+# be STRICT, as GNU checks it: an equal pair is a disorder.
+fn _so_check_input(npos): i64 {
+    var s = _so_src_new(_so_operand(npos, 0), SO_FD_CLOSED, 0);
+    var full = _so_src_open(s);
+    if (full != 0) { _so_die_on(load64(s + SO_S_NAME), 0 - full); }
+    var line: i64 = 1;
+    while (load64(s + SO_S_REC) != 0) {
+        if (line > 1) {
+            var cmp = _so_compare(_so_keep_rec, load64(s + SO_S_REC));
+            if (cmp > 0 || (cmp == 0 && _so_unique == 1)) {
+                if (_so_checkonly == 99) {
+                    var d[24];
+                    k_write(2, "kriya sort: disorder at line ", 29);
+                    k_write(2, &d, str_u64_digits(line, 10, 0, &d));
+                    k_write(2, "\n", 1);
+                }
+                return EXIT_FAILURE;
+            }
+        }
+        _so_keep(load64(s + SO_S_REC));
+        _so_src_next(s);
+        line = line + 1;
+    }
+    return EXIT_SUCCESS;
+}
+
+# --- options --------------------------------------------------------------------------------------
+
+# A `--check=` or `--sort=` value refused, in kriya's framing with GNU's choices.
+fn _so_bad_word(opt, val, why, choices): i64 {
+    k_write( 2, "kriya sort: ", 12);
+    k_write( 2, opt, strlen(opt));
+    k_write( 2, ": ", 2);
+    quote_put(2, val);
+    k_write( 2, " ", 1);
+    k_write( 2, why, strlen(why));
+    k_write( 2, " (use ", 6);
+    k_write( 2, choices, strlen(choices));
+    k_write( 2, ")\n", 2);
+    return EXIT_USAGE;
+}
+
+var _so_checkonly = 0;   # 0, 99 (`c`, diagnose) or 67 (`C`, quiet)
+var _so_size_opt = 0 - 1;   # the largest -S, in bytes, or -1
+var _so_rsource = 0;
+
+# One `-c`, `-C` or `--check[=WORD]`. Returns 0 or the exit status.
+fn _so_opt_check(c): i64 {
+    if (_so_checkonly != 0) {
+        if (_so_checkonly != c) {
+            return report_usage("sort", "options '-cC' are incompatible", 0);
+        }
+    }
+    _so_checkonly = c;
+    return 0;
+}
+
+# What `sort` takes without `-S` on a machine with `mem` bytes of memory: an eighth, the least GNU takes,
+# and 512 MiB at most. ⛔ It was 512 MiB whatever there was (1.9.5): Linux grants memory it does not have, so
+# no allocation failed on a small machine, and the kernel killed `sort` once it wrote to it.
+fn _so_default_size(mem): i64 {
+    if (mem > 4294967296) { return 536870912; }
+    return mem >> 3;
 }
 
 # GNU's `specify_sort_size`: bytes, -1 when malformed, -2 when too large, -3 for a bad suffix.
@@ -1785,7 +1988,7 @@ fn _so_parse_size(val): i64 {
                 if (c == 98) { e = 0; }
                 if (c == 37) {
                     var nd = f64_add(f64_mul(f64_from(hi), 0x41F0000000000000), f64_from(lo));   # 2^32
-                    var mem = f64_div(f64_mul(f64_from(_so_physmem()), nd), 0x4059000000000000); # 100
+                    var mem = f64_div(f64_mul(f64_from(k_physmem()), nd), 0x4059000000000000); # 100
                     if (f64_ge(mem, 0x43F0000000000000) == 1) { return 0 - 2; }               # 2^64
                     if (f64_ge(mem, 0x43D0000000000000) == 1) { return 4611686018427387904; }  # 2^62
                     return f64_to(mem);
@@ -1802,653 +2005,108 @@ fn _so_parse_size(val): i64 {
     return 0 - 1;
 }
 
-# --- reading the inputs ---------------------------------------------------------------------------
-var _so_buf = 0;
-var _so_bcap = 0;
-
-# Double the input buffer for a line longer than it.
-fn _so_grow(have): i64 {
-    var nb = alloc(_so_bcap * 2);
-    if (nb == 0) { return 1; }
-    memcpy(nb, _so_buf, have);
-    _so_buf = nb;
-    _so_bcap = _so_bcap * 2;
-    return 0;
-}
-
-# The last terminator in buf[0..have), plus one; 0 when there is none.
-fn _so_cut(have): i64 {
-    var q = have;
-    while (q > 0) {
-        if (load8(_so_buf + q - 1) == _so_term) { return q; }
-        q = q - 1;
-    }
-    return 0;
-}
-
-# Open input `p` ("-" is standard input). Returns the descriptor, or a negative errno.
-fn _so_open_in(p): i64 {
-    if (load8(p) == 45) {
-        if (load8(p + 1) == 0) { return 0; }
-    }
-    return k_open(p, 0, 0);
-}
-
-fn _so_count_terms(p, n): i64 {
-    var c: i64 = 0;
-    var i: i64 = 0;
-    while (i < n) {
-        if (load8(p + i) == _so_term) { c = c + 1; }
-        i = i + 1;
-    }
-    return c;
-}
-
-# Write the records `order[0..n)` to the output, the first of each run of equal lines under -u.
-# Opens `-o` first. Returns the exit status.
-fn _so_open_out(): i64 {
-    _so_out_fd = 1;
-    if (_so_outfile != 0) {
-        var fd = k_open(_so_outfile, 0o1101, 0o666);        # O_WRONLY | O_CREAT | O_TRUNC
-        if (fd < 0) {
-            _so_report(_so_outfile, 0 - fd);
-            return SO_EXIT_TROUBLE;
-        }
-        _so_out_fd = fd;
-    }
-    _so_ofd = _so_out_fd;
-    return 0;
-}
-
-fn _so_close_out(werr): i64 {
-    if (werr == 0) { werr = _so_flush(); }
-    if (_so_out_fd != 1) { k_close( _so_out_fd); }
-    if (werr != 0) {
-        _so_report("(write)", 0 - werr);  # its name is roadmap 1.10.5's
-        return SO_EXIT_TROUBLE;
-    }
-    return EXIT_SUCCESS;
-}
-
-fn _so_output_records(order, n): i64 {
-    var oc = _so_open_out();
-    if (oc != 0) { return oc; }
-    var werr: i64 = 0;
-    var prev: i64 = 0;
-    var i: i64 = 0;
-    while (i < n && werr == 0) {
-        var rec = load64(order + i * 8);
-        var emit: i64 = 1;
-        if (_so_unique == 1) {
-            # The first of each run of equal keys: each line against the last one written.
-            if (prev != 0) {
-                if (_so_compare(prev, rec) == 0) { emit = 0; }
-            }
-        }
-        if (emit == 1) {
-            werr = _so_emit(load64(rec + SO_R_TEXT), load64(rec + SO_R_LEN), _so_term);
-            prev = rec;
-        }
-        i = i + 1;
-    }
-    return _so_close_out(werr);
-}
-
-# The last merge, from the reduced sources into the output.
-fn _so_output_merge(srcs): i64 {
-    var n = _so_merge_reduce(srcs);
-    if (n < 0) { return SO_EXIT_TROUBLE; }
-    var oc = _so_open_out();
-    if (oc != 0) { return oc; }
-    var w = _so_merge_srcs(srcs, 0, n, 0);
-    if (_so_err != 0) {
-        _so_close_out(0);
-        return SO_EXIT_TROUBLE;
-    }
-    return _so_close_out(w);
-}
-
-# Read operand `fi` (of `npos`) into the buffer, a buffer at a time: `full` is called back when
-# the bytes and their records pass the budget, with the buffer's length, and returns 0 to go on.
-# A file's last line ends where the file does: a missing terminator is added. Returns 0 or the
-# exit status. `*have_p` and `*lines_p` carry the buffer's length and whole lines across files.
-fn _so_read_input(p, have_p, lines_p, mode): i64 {
-    var fd = _so_open_in(p);
-    if (fd < 0) {
-        _so_report(p, 0 - fd);
-        return SO_EXIT_TROUBLE;
-    }
-    var cost = _so_line_cost();
-    var last: i64 = 0 - 1;
-    var going: i64 = 1;
-    while (going == 1) {
-        var have = load64(have_p);
-        if (have == _so_bcap) {
-            var fr = _so_full(have_p, lines_p, mode);
-            if (fr != 0) {
-                if (fd != 0) { k_close( fd); }
-                return fr;
-            }
-            have = load64(have_p);
-        }
-        var room = _so_bcap - have;
-        if (room > _SORT_READ_BUFSZ * 16) { room = _SORT_READ_BUFSZ * 16; }
-        var n = k_read( fd, _so_buf + have, room);
-        if (n < 0) {
-            if (n != (0 - 4)) {
-                if (fd != 0) { k_close( fd); }
-                _so_report(p, 0 - n);
-                return SO_EXIT_TROUBLE;
-            }
-        } elif (n == 0) {
-            going = 0;
-        } else {
-            store64(lines_p, load64(lines_p) + _so_count_terms(_so_buf + have, n));
-            store64(have_p, have + n);
-            last = load8(_so_buf + have + n - 1);
-            # -c keeps one line back, so it needs two before the budget can make progress.
-            var need: i64 = 1;
-            if (mode == 2) { need = 2; }
-            if (load64(lines_p) >= need) {
-                if (have + n + load64(lines_p) * cost >= _so_budget) {
-                    var fr2 = _so_full(have_p, lines_p, mode);
-                    if (fr2 != 0) {
-                        if (fd != 0) { k_close( fd); }
-                        return fr2;
-                    }
-                }
-            }
-        }
-    }
-    if (fd != 0) { k_close( fd); }
-    if (last >= 0) {
-        if (last != _so_term) {
-            if (load64(have_p) == _so_bcap) {
-                var fr3 = _so_full(have_p, lines_p, mode);
-                if (fr3 != 0) { return fr3; }
-            }
-            var h = load64(have_p);
-            store8(_so_buf + h, _so_term);
-            store64(have_p, h + 1);
-            store64(lines_p, load64(lines_p) + 1);
-        }
-    }
-    return 0;
-}
-
-# The buffer is full. Sort (mode 0): spill its whole lines as a run. Check (mode 2): check them
-# and keep the last. A buffer holding no whole line grows instead. Returns 0 or the exit status.
-var _so_chk_line = 1;           # -c: the line number of the buffer's first line
-fn _so_full(have_p, lines_p, mode): i64 {
-    var have = load64(have_p);
-    var cut = _so_cut(have);
-    if (cut == 0) {
-        if (_so_grow(have) != 0) { return SO_EXIT_TROUBLE; }
-        return 0;
-    }
-    var keep_from = cut;
-    if (mode == 0) {
-        if (_so_spill(_so_buf, cut) != 0) { return SO_EXIT_TROUBLE; }
-    } else {
-        # Keep the last whole line, to compare with the next buffer's first. A buffer that
-        # holds only that line grows instead.
-        var q = cut - 1;
-        while (q > 0 && load8(_so_buf + q - 1) != _so_term) { q = q - 1; }
-        if (q == 0) {
-            if (_so_grow(have) != 0) { return SO_EXIT_TROUBLE; }
-            return 0;
-        }
-        var cr = _so_check_chunk(cut);
-        if (cr != 0) { return cr; }
-        keep_from = q;
-        _so_chk_line = _so_chk_line + _so_count_lines(_so_buf, _so_buf + q, _so_term);
-    }
-    memcpy(_so_buf, _so_buf + keep_from, have - keep_from);
-    store64(have_p, have - keep_from);
-    store64(lines_p, _so_count_terms(_so_buf, have - keep_from));
-    return 0;
-}
-
-# -c / -C over buf[0..len): each line against the one before it. ⚠ With `-u` the order must be
-# STRICT, as GNU checks it: an equal pair is a disorder. Returns 0, or 1 at a disorder.
-fn _so_check_chunk(len): i64 {
-    var n = _so_chunk_records(_so_buf, len);
-    var ci: i64 = 1;
-    while (ci < n) {
-        var cmp = _so_compare(load64(_so_c_ptrs + (ci - 1) * 8), load64(_so_c_ptrs + ci * 8));
-        var disorder: i64 = 0;
-        if (cmp > 0) { disorder = 1; }
-        if (_so_unique == 1) {
-            if (cmp == 0) { disorder = 1; }
-        }
-        if (disorder == 1) {
-            if (_so_checkonly == 99) {
-                k_write( 2, "kriya sort: disorder at line ", 29);
-                _so_put_num(_so_chk_line + ci);
-                k_write( 2, "\n", 1);
-            }
-            return EXIT_FAILURE;
-        }
-        ci = ci + 1;
-    }
-    return 0;
-}
-
-# sort: every input a buffer at a time; in memory when it all fits, else runs and a merge.
-fn _so_sort_inputs(npos): i64 {
-    _so_pend = vec_new();
-    _so_plev = vec_new();
-    var have[8];
-    var lines[8];
-    store64(&have, 0);
-    store64(&lines, 0);
-    var nf = npos;
-    if (nf < 1) { nf = 1; }
-    var fi: i64 = 0;
-    while (fi < nf) {
-        var p = "-";
-        if (npos > 0) { p = flags_positional(_so_spec, fi); }
-        var r = _so_read_input(p, &have, &lines, 0);
-        if (r != 0) { return r; }
-        fi = fi + 1;
-    }
-    if (vec_len(_so_pend) == 0) {
-        var n = _so_chunk_records(_so_buf, load64(&have));
-        var order = _so_merge_sort(_so_c_ptrs, _so_c_tmp, n);
-        return _so_output_records(order, n);
-    }
-    if (load64(&have) > 0) {
-        if (_so_spill(_so_buf, load64(&have)) != 0) { return SO_EXIT_TROUBLE; }
-    }
-    return _so_output_merge(_so_pend);
-}
-
-# -c / -C: operand 0 (or standard input), checked a buffer at a time.
-fn _so_check_input(npos): i64 {
-    var have[8];
-    var lines[8];
-    store64(&have, 0);
-    store64(&lines, 0);
-    _so_chk_line = 1;
-    var p = "-";
-    if (npos > 0) { p = flags_positional(_so_spec, 0); }
-    var r = _so_read_input(p, &have, &lines, 2);
-    if (r != 0) { return r; }
-    var cr = _so_check_chunk(load64(&have));
-    if (cr != 0) { return cr; }
-    return EXIT_SUCCESS;
-}
-
-# A run holding buf[a..b) and then the rest of `fd` (when `fd` >= 0), its last line terminated.
-# 0 after a reported error.
-fn _so_copy_run(a, b, fd, name): i64 {
-    var fds[16];
-    if (_so_temp_new(&fds, &fds + 8) != 0) {
-        _so_err = 1;
-        return 0;
-    }
-    var wfd = load64(&fds);
-    var werr = _so_write_all(wfd, _so_buf + a, b - a);
-    var last: i64 = 0 - 1;
-    if (b > a) { last = load8(_so_buf + b - 1); }
-    if (fd >= 0) {
-        var tmp = alloc(_SORT_READ_BUFSZ);
-        var going: i64 = 1;
-        while (going == 1 && werr == 0) {
-            var n = k_read( fd, tmp, _SORT_READ_BUFSZ);
-            if (n < 0) {
-                if (n != (0 - 4)) {
-                    _so_report(name, 0 - n);
-                    _so_err = 1;
-                    k_close( wfd);
-                    k_close( load64(&fds + 8));
-                    return 0;
-                }
-            } elif (n == 0) { going = 0; }
-            else {
-                werr = _so_write_all(wfd, tmp, n);
-                last = load8(tmp + n - 1);
-            }
-        }
-    }
-    if (werr == 0) {
-        if (last >= 0) {
-            if (last != _so_term) {
-                var t[8];
-                store8(&t, _so_term);
-                werr = _so_write_all(wfd, &t, 1);
-            }
-        }
-    }
-    _so_obn = 0;
-    return _so_run_done(wfd, load64(&fds + 8), werr);
-}
-
-# -m: every input whole in memory when they fit, merged there; else each copied to a run of its
-# own and the runs merged. Both by GNU's NMERGE grouping, which bounds the open runs.
-fn _so_merge_inputs(npos): i64 {
-    var nf = npos;
-    if (nf < 1) { nf = 1; }
-    var fbyte = alloc(nf * 8 + 8);
-    var have[8];
-    var lines[8];
-    store64(&have, 0);
-    store64(&lines, 0);
-    var cost = _so_line_cost();
-    var fi: i64 = 0;
-    var over: i64 = 0 - 1;     # the operand that did not fit, once one does not
-    var ofd: i64 = 0 - 1;
-    while (fi < nf && over < 0) {
-        store64(fbyte + fi * 8, load64(&have));
-        var p = "-";
-        if (npos > 0) { p = flags_positional(_so_spec, fi); }
-        var fd = _so_open_in(p);
-        if (fd < 0) {
-            _so_report(p, 0 - fd);
-            return SO_EXIT_TROUBLE;
-        }
-        var last: i64 = 0 - 1;
-        var going: i64 = 1;
-        while (going == 1) {
-            var h = load64(&have);
-            var room = _so_bcap - h - 1;                  # one byte kept for a terminator
-            if (room > _SORT_READ_BUFSZ * 16) { room = _SORT_READ_BUFSZ * 16; }
-            var fits: i64 = 1;
-            if (room <= 0) { fits = 0; }
-            if (h + load64(&lines) * cost >= _so_budget) { fits = 0; }
-            if (fits == 0) {
-                over = fi;
-                ofd = fd;
-                going = 0;
-            } else {
-                var n = k_read( fd, _so_buf + h, room);
-                if (n < 0) {
-                    if (n != (0 - 4)) {
-                        _so_report(p, 0 - n);
-                        return SO_EXIT_TROUBLE;
-                    }
-                } elif (n == 0) { going = 0; }
-                else {
-                    store64(&lines, load64(&lines) + _so_count_terms(_so_buf + h, n));
-                    store64(&have, h + n);
-                    last = load8(_so_buf + h + n - 1);
-                }
-            }
-        }
-        if (over < 0) {
-            if (fd != 0) { k_close( fd); }
-            if (last >= 0) {
-                if (last != _so_term) {
-                    store8(_so_buf + load64(&have), _so_term);
-                    store64(&have, load64(&have) + 1);
-                    store64(&lines, load64(&lines) + 1);
-                }
-            }
-            fi = fi + 1;
-        }
-    }
-    var srcs = vec_new();
-    if (over < 0) {
-        store64(fbyte + nf * 8, load64(&have));
-        var total = _so_chunk_records(_so_buf, load64(&have));
-        var j: i64 = 0;
-        var at: i64 = 0;
-        while (j < nf) {
-            var cnt = _so_count_lines(_so_buf + load64(fbyte + j * 8), _so_buf + load64(fbyte + (j + 1) * 8),
-              _so_term);
-            vec_push(srcs, _so_src_mem(_so_c_ptrs, at, at + cnt));
-            at = at + cnt;
-            j = j + 1;
-        }
-        if (at != total) { return SO_EXIT_TROUBLE; }
-        return _so_output_merge(srcs);
-    }
-    # Past the budget: every input becomes a run, in order, and the runs are merged.
-    var k: i64 = 0;
-    while (k < over) {
-        var s = _so_copy_run(load64(fbyte + k * 8), load64(fbyte + (k + 1) * 8), 0 - 1, "");
-        if (s == 0) { return SO_EXIT_TROUBLE; }
-        vec_push(srcs, s);
-        k = k + 1;
-    }
-    var pname = "-";
-    if (npos > 0) { pname = flags_positional(_so_spec, over); }
-    var s2 = _so_copy_run(load64(fbyte + over * 8), load64(&have), ofd, pname);
-    if (ofd != 0) { k_close( ofd); }
-    if (s2 == 0) { return SO_EXIT_TROUBLE; }
-    vec_push(srcs, s2);
-    k = over + 1;
-    while (k < nf) {
-        var p2 = "-";
-        if (npos > 0) { p2 = flags_positional(_so_spec, k); }
-        var fd2 = _so_open_in(p2);
-        if (fd2 < 0) {
-            _so_report(p2, 0 - fd2);
-            return SO_EXIT_TROUBLE;
-        }
-        var s3 = _so_copy_run(0, 0, fd2, p2);
-        if (fd2 != 0) { k_close( fd2); }
-        if (s3 == 0) { return SO_EXIT_TROUBLE; }
-        vec_push(srcs, s3);
-        k = k + 1;
-    }
-    return _so_output_merge(srcs);
-}
-
-# --- options --------------------------------------------------------------------------------------
-
-# A `--check=` or `--sort=` value refused, in kriya's framing with GNU's choices.
-fn _so_bad_word(opt, val, why, choices): i64 {
-    k_write( 2, "kriya sort: ", 12);
-    k_write( 2, opt, strlen(opt));
-    k_write( 2, ": '", 3);
-    k_write( 2, val, strlen(val));
-    k_write( 2, "' ", 2);
-    k_write( 2, why, strlen(why));
-    k_write( 2, " (use ", 6);
-    k_write( 2, choices, strlen(choices));
-    k_write( 2, ")\n", 2);
-    return EXIT_USAGE;
-}
-
-var _so_checkonly = 0;   # 0, 99 (`c`, diagnose) or 67 (`C`, quiet)
-var _so_size_opt = 0 - 1;   # the largest -S, in bytes, or -1
-var _so_outfile = 0;
-var _so_rsource = 0;
-
-# One `-c`, `-C` or `--check[=WORD]`. Returns 0 or the exit status.
-fn _so_opt_check(c): i64 {
-    if (_so_checkonly != 0) {
-        if (_so_checkonly != c) {
-            _so_say("options '-cC' are incompatible");
-            return EXIT_USAGE;
-        }
-    }
-    _so_checkonly = c;
-    return 0;
-}
-
-# The options whose ORDER or REPETITION matters, walked in command-line order over the expanded
-# argv the way `kriya_opt_seq` walks it: every `-k` (each one more key), `-t` (a second, different
-# one is an error), `-o` and `--random-source` (likewise), `-c`/`-C`/`--check`, and `--sort`.
+# The options whose ORDER or REPETITION matters, walked in command-line order: every `-k` (each
+# one more key), `-t` (a second, different one is an error), `-o` and `--random-source` (likewise),
+# `-c`/`-C`/`--check`, and `--sort`.
 # Returns 0 or the exit status.
 #
 # ⛔ THE FLAG TABLE KEEPS ONE VALUE PER OPTION, so a repeated `-k` kept only the LAST key until
 # 1.9.1: `sort -k2,2 -k1,1` sorted exactly as `sort -k1,1`, exit 0, where GNU sorts by field 2,
 # then field 1.
 fn _so_scan_opts(): i64 {
-    var av = kriya_expanded_argv();
-    var n  = kriya_expanded_argc();
-    if (av == 0) { return 0; }
-    var no_more: i64 = 0;
-    var i: i64 = 1;
-    while (i < n) {
-        var tok  = load64(av + i * 8);
-        var tlen = strlen(tok);
-        var step: i64 = 1;
-        var which: i64 = 0;       # the option's short letter, or 1 random-source, 2 sort
-        var val: i64 = 0;
-        if (no_more == 0) {
-            if (tlen >= 2) {
-                if (load8(tok) == 45) {
-                    if (load8(tok + 1) == 45) {
-                        if (tlen == 2) { no_more = 1; }
-                        else {
-                            var eq: i64 = 0;
-                            var e: i64 = 2;
-                            while (e < tlen && eq == 0) {
-                                if (load8(tok + e) == 61) { eq = e; }
-                                e = e + 1;
-                            }
-                            var nlen = tlen - 2;
-                            if (eq > 0) {
-                                nlen = eq - 2;
-                                val = tok + eq + 1;
-                            }
-                            var lt = kriya_long_type(_so_spec, tok + 2, nlen);
-                            if (lt > 0) {
-                                if (eq == 0) {
-                                    if (i + 1 < n) { val = load64(av + (i + 1) * 8); }
-                                    step = 2;
-                                }
-                            }
-                            if (lt == 0) { val = kriya_expanded_optval(i); }
-                            var nm = alloc(nlen + 1);
-                            memcpy(nm, tok + 2, nlen);
-                            store8(nm + nlen, 0);
-                            if (streq(nm, "key") == 1) { which = 107; }
-                            elif (streq(nm, "field-separator") == 1) { which = 116; }
-                            elif (streq(nm, "output") == 1) { which = 111; }
-                            elif (streq(nm, "random-source") == 1) { which = 1; }
-                            elif (streq(nm, "sort") == 1) { which = 2; }
-                            elif (streq(nm, "check") == 1) { which = 99; }
-                            elif (streq(nm, "buffer-size") == 1) { which = 83; }
-                            elif (streq(nm, "temporary-directory") == 1) { which = 84; }
-                        }
-                    } else {
-                        var c = load8(tok + 1);
-                        var ty = kriya_short_type(_so_spec, c);
-                        if (ty >= 0) {
-                            which = c;
-                            if (ty > 0) {
-                                if (i + 1 < n) { val = load64(av + (i + 1) * 8); }
-                                step = 2;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (which == 107) {
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_so_spec);
+    while (o >= 0) {
+        var val = kriya_opt_value();
+        if (o == _so_k_idx) {
             var k = _so_parse_key(val);
             if (k == 0) { return EXIT_USAGE; }
             vec_push(_so_keys, k);
-        } elif (which == 116) {
-            if (load8(val) == 0) {
-                _so_say("empty tab");
-                return EXIT_USAGE;
-            }
+        } elif (o == _so_t_idx) {
+            if (load8(val) == 0) { return report_usage("sort", "empty tab", 0); }
             var nt = load8(val);
             if (load8(val + 1) != 0) {
                 if (streq(val, "\\0") == 1) { nt = 0; }
-                else {
-                    report_note("sort", val, "multi-character tab");
-                    return EXIT_USAGE;
-                }
+                else { return report_usage("sort", "multi-character tab", val); }
             }
             if (_so_tab >= 0) {
-                if (_so_tab != nt) {
-                    _so_say("incompatible tabs");
-                    return EXIT_USAGE;
-                }
+                if (_so_tab != nt) { return report_usage("sort", "incompatible tabs", 0); }
             }
             _so_tab = nt;
-        } elif (which == 111) {
+        } elif (o == _so_o_idx) {
             if (_so_outfile != 0) {
                 if (streq(_so_outfile, val) == 0) {
-                    _so_say("multiple output files specified");
-                    return EXIT_USAGE;
+                    return report_usage("sort", "multiple output files specified", 0);
                 }
             }
             _so_outfile = val;
-        } elif (which == 1) {
+        } elif (o == _so_rs_idx) {
             if (_so_rsource != 0) {
                 if (streq(_so_rsource, val) == 0) {
-                    _so_say("multiple random sources specified");
-                    return EXIT_USAGE;
+                    return report_usage("sort", "multiple random sources specified", 0);
                 }
             }
             _so_rsource = val;
-        } elif (which == 2) {
+        } elif (o == _so_sort_idx) {
             var words = "general-numeric\0human-numeric\0month\0numeric\0random\0version";
             var sc = kriya_argmatch(val, words, "ghMnRV", 6);
             if (sc < 0) {
-                var why = "is not a sort order";
-                if (sc == 0 - 2) { why = "is ambiguous"; }
-                return _so_bad_word("--sort", val,
-                  why, "general-numeric, human-numeric, month, numeric, random or version");
+                return _so_bad_word("--sort", val, "is not a sort order",
+                  "general-numeric, human-numeric, month, numeric, random or version");
             }
             var one[2];
             store8(&one, sc);
             store8(&one + 1, 0);
             _so_set_ordering(&one, 0, _so_gkey, 3);
-        } elif (which == 99) {
+        } elif (o == _so_c_idx) {
             var cc: i64 = 99;
             if (val != 0) {
                 cc = kriya_argmatch(val, "quiet\0silent\0diagnose-first", "CCc", 3);
                 if (cc < 0) {
-                    var why2 = "is not a check mode";
-                    if (cc == 0 - 2) { why2 = "is ambiguous"; }
-                    return _so_bad_word("--check", val, why2, "quiet, silent or diagnose-first");
+                    return _so_bad_word("--check", val, "is not a check mode", "quiet, silent or diagnose-first");
                 }
             }
             var rc = _so_opt_check(cc);
             if (rc != 0) { return rc; }
-        } elif (which == 67) {
+        } elif (o == _so_cc_idx) {
             var rc2 = _so_opt_check(67);
             if (rc2 != 0) { return rc2; }
-        } elif (which == 83) {
+        } elif (o == _so_ss_idx) {
             # GNU's `-S`: several take the largest, so that their order does not matter.
             var sz = _so_parse_size(val);
             if (sz < 0) {
                 var smsg = "invalid -S argument";
                 if (sz == (0 - 2)) { smsg = "-S argument too large"; }
                 if (sz == (0 - 3)) { smsg = "invalid suffix in -S argument"; }
-                report_note("sort", val, smsg);
-                return EXIT_USAGE;
+                return report_usage("sort", smsg, val);
             }
             if (sz > _so_size_opt) { _so_size_opt = sz; }
-        } elif (which == 84) {
+        } elif (o == _so_tt_idx) {
             vec_push(_so_tdirs, val);
+        } elif (o == _so_bs_idx) {
+            var bn = kriya_parse_bounded(val, 1 << 30);
+            if (bn == (0 - 2)) { bn = 1 << 30; }
+            if (bn < 2) { return report_usage("sort", "--batch-size takes a number of at least 2, not", val); }
+            _so_nmerge = bn;
+        } elif (o == _so_p_idx) {
+            var pn = kriya_parse_bounded(val, 1 << 30);
+            if (pn == 0 || pn == (0 - 1)) {
+                return report_usage("sort", "--parallel takes a number of at least 1, not", val);
+            }
         }
-        i = i + step;
+        o = kriya_opt_next(_so_spec);
     }
-    return 0;
-}
-
-# Render `v` (>= 0) in decimal to fd 2.
-fn _so_put_num(v): i64 {
-    var tmp[32];
-    var t: i64 = 31;
-    var rem = v;
-    if (rem == 0) { store8(&tmp + t, 48); t = t - 1; }
-    while (rem > 0) {
-        store8(&tmp + t, 48 + (rem % 10));
-        rem = rem / 10;
-        t = t - 1;
-    }
-    k_write( 2, &tmp + t + 1, 31 - t);
     return 0;
 }
 
 fn cmd_sort(start: i64): i64 {
+    exit_on_lost_output(2);
     _so_init_spec();
     _so_tables();
     # GNU's `--check[=quiet|silent|diagnose-first]`. The value used to be
     # swallowed, so `--check=quiet` still printed the disorder line it exists to
     # suppress.
     if (kriya_args_parse_optval(_so_spec, start, 0, "check") != 0) {
-        k_write( 2, "kriya sort: error: bad option (see ADR 0002 for accepted syntax)\n", 65);
         return EXIT_USAGE;
     }
     _so_keys = vec_new();
@@ -2459,15 +2117,14 @@ fn cmd_sort(start: i64): i64 {
     _so_outfile = 0;
     _so_rsource = 0;
     _so_size_opt = 0 - 1;
+    _so_nmerge = 16;
     _so_tdirs = vec_new();
     var rc = _so_scan_opts();
     if (rc != 0) { return rc; }
-    _so_budget = 536870912;
+    _so_budget = _so_default_size(k_physmem());
     if (_so_size_opt >= 0) {
-        # At least a little, and no more than the allocator can map in one piece.
         _so_budget = _so_size_opt;
         if (_so_budget < 1024) { _so_budget = 1024; }
-        if (_so_budget > 1610612736) { _so_budget = 1610612736; }
     }
 
     # The global letters. Their order never matters: `-d` wins over `-i` either way round.
@@ -2545,8 +2202,8 @@ fn cmd_sort(start: i64): i64 {
     var npos = flags_positional_count(_so_spec);
     if (_so_checkonly != 0) {
         if (npos > 1) {
-            k_write( 2, "kriya sort: extra operand ", 26);
-            _report_operand(flags_positional(_so_spec, 1));
+            k_write( 2, "kriya sort: error: extra operand ", 33);
+            quote_put(2, flags_positional(_so_spec, 1));
             k_write( 2, " not allowed with -", 19);
             var cl[2];
             store8(&cl, _so_checkonly);
@@ -2572,21 +2229,12 @@ fn cmd_sort(start: i64): i64 {
         if (td == 0) { td = "/tmp"; }
         vec_push(_so_tdirs, td);
     }
-    _so_tdir_i = 0;
-    _so_err = 0;
-    _so_out_fd = 1;
-    _so_ofd = 1;
-    _so_ob = alloc(_SO_OBSZ);
-    _so_obn = 0;
-    # The input buffer: the budget, or a little more for one byte past it.
-    _so_bcap = _so_budget;
-    if (_so_bcap > 1610612736) { _so_bcap = 1610612736; }
-    _so_buf = alloc(_so_bcap + 8);
-    if (_so_buf == 0) {
-        k_write( 2, "kriya sort: memory exhausted\n", 29);
-        return SO_EXIT_TROUBLE;
-    }
+    _so_aux_init();
     if (_so_checkonly != 0) { return _so_check_input(npos); }
+    _so_chunks = vec_new();
+    _so_mem = vec_new();
+    _so_runs = vec_new();
+    _so_out_open(npos);
     if (merge_only == 1) { return _so_merge_inputs(npos); }
     return _so_sort_inputs(npos);
 }

@@ -1,701 +1,274 @@
-# date — POSIX `date(1)`: print the current time, optionally
-# strftime-formatted.
+# date — POSIX `date(1)`: print the current time, or a described one, optionally formatted.
 #
 # Argument shape:
-#   date [-u] [-d STRING] [+FORMAT]
+#   date [-u] [-d STRING | -f FILE | -r FILE] [-I[FMT] | -R | --rfc-3339=FMT | +FORMAT]
 #
 # Flags:
-#   -u / --utc / --universal   force UTC. At v0.7.0 this is a no-op:
-#                              kriya date ALWAYS prints UTC because
-#                              tzfile parsing (/etc/localtime, TZ env
-#                              with POSIX-style offset rules) is a
-#                              multi-hundred-LOC follow-up not in M6 (roadmap 1.9.7)
-#                              scope. The flag is accepted so scripts
-#                              that pass it work; it's just the default.
-#
-#   -d / --date=STRING         the time STRING describes, not now: GNU's free-form
-#                              dates (`2024-01-15 10:30`, `@1700000000`, `1 day ago`,
-#                              `next friday`), in UTC — src/lib/datetime.cyr (1.9.3,
-#                              ADR 0035). The last -d wins. An invalid STRING exits 2.
+#   -u / --utc / --universal / --uct  force UTC. A no-op: kriya's times ARE UTC until local time lands
+#                              (roadmap 1.9.7, ADR 0007).
+#   -d / --date=STRING         the time STRING describes, not now: GNU's free-form dates
+#                              (`2024-01-15 10:30`, `@1700000000`, `1 day ago`), in UTC —
+#                              src/lib/datetime.cyr (1.9.3, ADR 0035). The last -d wins.
+#   -f / --file=FILE           one STRING a line, `-` for standard input (1.9.5). A bad line is
+#                              reported and the rest go on, exit 1.
+#   -r / --reference=FILE      FILE's modification time (1.9.5).
+#   -I[FMT] / --iso-8601[=FMT] ISO 8601, FMT one of date (the default), hours, minutes, seconds
+#                              or ns (1.9.5).
+#   -R / --rfc-email           RFC 5322: `Mon, 15 Jan 2024 10:30:00 +0000` (1.9.5); also
+#                              --rfc-2822 and --rfc-822.
+#   --rfc-3339=FMT             RFC 3339, FMT one of date, seconds or ns (1.9.5).
 #
 # Operand:
-#   +FORMAT                    strftime-style format string. Without
-#                              `+FORMAT` the default is GNU's:
-#                              `%a %b %_d %H:%M:%S %Z %Y`.
+#   +FORMAT                    GNU's format language, whole: src/lib/strftime.cyr, ADR 0036. Without
+#                              it the output is `%a %b %e %H:%M:%S %Z %Y`.
 #
-# Local-time defer: GNU `date` defaults to local time. kriya `date`
-# defaults to UTC at v0.7.0. The deviation is documented in --help
-# (when --help ships) and here. Tzfile-aware operation lands behind
-# roadmap 1.9.7 (the stdlib reads zones since cyrius 6.7.23); until then
-# UTC is the floor that requires no external state.
-#
-# strftime specifiers shipped (cell-by-cell against GNU under TZ=UTC):
-#   %Y  year, 4 digits           %y  year, 2 digits (yy)
-#   %m  month, 01-12             %d  day-of-month, 01-31
-#   %e  day-of-month, space-pad  %_d like %e (GNU pad-flag form)
-#   %H  hour, 00-23              %I  hour, 01-12
-#   %M  minute, 00-59            %S  second, 00-60
-#   %p  AM/PM                    %P  am/pm
-#   %j  day-of-year, 001-366
-#   %u  weekday 1=Mon..7=Sun     %w  weekday 0=Sun..6=Sat
-#   %a  short weekday (Mon)      %A  full weekday (Monday)
-#   %b / %h short month (Jan)    %B  full month (January)
-#   %Z  timezone name (UTC)      %z  timezone offset (+0000)
-#   %s  epoch seconds            %N  nanoseconds (since 1.9.3; nine zeros before)
-#   %T  same as %H:%M:%S         %R  same as %H:%M
-#   %D  same as %m/%d/%y         %F  same as %Y-%m-%d
-#   %%  literal %                %n  newline           %t  tab
-#
-# A specifier GNU defines and kriya does not render (`%V`, `%c`, `%C`, …) is
-# REFUSED by name: the field is left out, the rest prints, exit 1. A byte that
-# is not a specifier at all (`%@`) is echoed verbatim, as GNU does.
-#
-# ⛔ A DIRECTIVE IS `%` [flags `_-0^#+`] [width] [`E`|`O`] [`:`…] CONVERSION, and
-# kriya renders only the bare form, plus `%_d`. GNU renders every decorated form
-# of a conversion it defines, so until 1.8.5 `date +%-d` printed the three bytes
-# `%-d` at exit 0. A decorated conversion is refused now, and a decorated
-# NON-conversion is echoed — except where GNU's echo is not the bytes (it pads
-# to a width and uppercases under `^`), which is refused too. ⚠ Two refusals
-# where GNU prints the echo, both deliberate until roadmap 1.9.5 renders the
-# forms: an `E`/`O` on a conversion GNU does not take it on (`%Ea`; the set moved
-# between 9.7 and 9.12), and a width no wider than an invalid directive's echo.
+# Exit status: 0; 1 when a FILE cannot be read, a line of one is not a date, a time is out of
+# range or a field is too wide; 2 for a bad option or operand and an invalid -d STRING (GNU's 1).
 
-var _date_weekday_short: i64 = 0;   # lazy-init 7×4-byte cstrs ("Mon"...)
-var _date_weekday_full:  i64 = 0;
-var _date_month_short:   i64 = 0;   # 12×4-byte ("Jan"...)
-var _date_month_full:    i64 = 0;
-
-fn _date_init_names(): i64 {
-    if (_date_weekday_short != 0) { return 0; }
-    var ws = alloc(7 * 8);
-    store64(ws + 0,  "Sun");
-    store64(ws + 8,  "Mon");
-    store64(ws + 16, "Tue");
-    store64(ws + 24, "Wed");
-    store64(ws + 32, "Thu");
-    store64(ws + 40, "Fri");
-    store64(ws + 48, "Sat");
-    _date_weekday_short = ws;
-    var wf = alloc(7 * 8);
-    store64(wf + 0,  "Sunday");
-    store64(wf + 8,  "Monday");
-    store64(wf + 16, "Tuesday");
-    store64(wf + 24, "Wednesday");
-    store64(wf + 32, "Thursday");
-    store64(wf + 40, "Friday");
-    store64(wf + 48, "Saturday");
-    _date_weekday_full = wf;
-    var ms = alloc(12 * 8);
-    store64(ms + 0,   "Jan");
-    store64(ms + 8,   "Feb");
-    store64(ms + 16,  "Mar");
-    store64(ms + 24,  "Apr");
-    store64(ms + 32,  "May");
-    store64(ms + 40,  "Jun");
-    store64(ms + 48,  "Jul");
-    store64(ms + 56,  "Aug");
-    store64(ms + 64,  "Sep");
-    store64(ms + 72,  "Oct");
-    store64(ms + 80,  "Nov");
-    store64(ms + 88,  "Dec");
-    _date_month_short = ms;
-    var mf = alloc(12 * 8);
-    store64(mf + 0,   "January");
-    store64(mf + 8,   "February");
-    store64(mf + 16,  "March");
-    store64(mf + 24,  "April");
-    store64(mf + 32,  "May");
-    store64(mf + 40,  "June");
-    store64(mf + 48,  "July");
-    store64(mf + 56,  "August");
-    store64(mf + 64,  "September");
-    store64(mf + 72,  "October");
-    store64(mf + 80,  "November");
-    store64(mf + 88,  "December");
-    _date_month_full = mf;
-    return 0;
+enum DateSize {
+    DATE_READ_SZ = 65536,
 }
 
-# Write a 2-digit zero-padded value at buf+pos. Returns pos+2.
-fn _date_w2(buf, pos, val): i64 {
-    store8(buf + pos, 48 + val / 10);
-    store8(buf + pos + 1, 48 + val % 10);
-    return pos + 2;
-}
-
-# Write a 2-digit space-padded value at buf+pos. Returns pos+2.
-fn _date_w2_sp(buf, pos, val): i64 {
-    var tens = val / 10;
-    if (tens == 0) {
-        store8(buf + pos, 32);
-    } else {
-        store8(buf + pos, 48 + tens);
-    }
-    store8(buf + pos + 1, 48 + val % 10);
-    return pos + 2;
-}
-
-fn _date_w3(buf, pos, val): i64 {
-    store8(buf + pos, 48 + val / 100);
-    store8(buf + pos + 1, 48 + (val / 10) % 10);
-    store8(buf + pos + 2, 48 + val % 10);
-    return pos + 3;
-}
-
-fn _date_w4(buf, pos, val): i64 {
-    store8(buf + pos, 48 + val / 1000);
-    store8(buf + pos + 1, 48 + (val / 100) % 10);
-    store8(buf + pos + 2, 48 + (val / 10) % 10);
-    store8(buf + pos + 3, 48 + val % 10);
-    return pos + 4;
-}
-
-# A year as glibc's `%Y` writes it: at least four characters, a minus sign counted among them,
-# so -1 is `-001` and 10000 is `10000` (1.9.3: `date -d` reaches any year). With `plus` (glibc's
-# `%+4Y`, inside `%F`), a year past four digits takes a `+`: `+10000`.
-fn _date_wyear(buf, pos, y, plus): i64 {
-    var p = pos;
-    var mag = y;
-    var width: i64 = 4;
-    if (y < 0) {
-        store8(buf + p, 45);
-        p = p + 1;
-        mag = 0 - y;
-        width = 3;
-    } elif (plus == 1) {
-        if (y > 9999) {
-            store8(buf + p, 43);
-            p = p + 1;
-        }
-    }
-    var tmp[24];
-    var k: i64 = 0;
-    if (mag == 0) { store8(&tmp, 48); k = 1; }
-    while (mag > 0) {
-        store8(&tmp + k, 48 + mag % 10);
-        mag = mag / 10;
-        k = k + 1;
-    }
-    while (k < width) {
-        store8(&tmp + k, 48);
-        k = k + 1;
-    }
-    while (k > 0) {
-        k = k - 1;
-        store8(buf + p, load8(&tmp + k));
-        p = p + 1;
-    }
-    return p;
-}
-
-# glibc's `%y`: the last two digits of the year's magnitude.
-fn _date_y2(y): i64 {
-    if (y < 0) { return (0 - y) % 100; }
-    return y % 100;
-}
-
-# The nanoseconds `%N` prints: 0 unless `-d` gave a fraction (1.9.3).
-var _date_nsec = 0;
-
-# Append a null-terminated string to buf at pos. Returns new pos.
-fn _date_wstr(buf, pos, s): i64 {
-    var i: i64 = 0;
-    while (load8(s + i) != 0) {
-        store8(buf + pos + i, load8(s + i));
-        i = i + 1;
-    }
-    return pos + i;
-}
-
-# Append signed decimal at buf+pos. Returns new pos.
-fn _date_wint(buf, pos, v): i64 {
-    var p = pos;
-    if (v < 0) {
-        store8(buf + p, 45);
-        p = p + 1;
-        v = 0 - v;
-    }
-    var tmp[24];
-    var k: i64 = 0;
-    if (v == 0) {
-        store8(&tmp, 48);
-        k = 1;
-    } else {
-        while (v > 0) {
-            store8(&tmp + k, 48 + (v - (v / 10) * 10));
-            v = v / 10;
-            k = k + 1;
-        }
-    }
-    while (k > 0) {
-        k = k - 1;
-        store8(buf + p, load8(&tmp + k));
-        p = p + 1;
-    }
-    return p;
-}
-
-# Render a single conversion spec `c` into buf at pos. `parts` is
-# `kdt_civil`'s record; `wkday` is 0..6 (Sun..Sat); `epoch` is
-# raw seconds. Returns the new buf offset.
-# Set when the format asked for a specifier kriya cannot render.
-var _date_bad: i64 = 0;
-
-# strftime specifiers GNU defines that kriya does not render yet. ⚠ All but the
-# locale four are pure arithmetic on a broken-down time and need no tzfile, so
-# they are roadmap 1.9.5 rather than 1.9.7, local time.
-# ⛔ `%C %k %l %U %W` were missing from this list until 1.8.5 and echoed at
-# exit 0, found by sweeping every byte after `%` against GNU.
-fn _date_is_deferred_spec(c): i64 {  #skip-lint
-    if (c == 86) { return 1; }   # V  ISO week number
-    if (c == 71) { return 1; }   # G  ISO week-based year
-    if (c == 103) { return 1; }  # g  ISO week-based year, 2-digit
-    if (c == 99) { return 1; }   # c  locale date and time
-    if (c == 120) { return 1; }  # x  locale date
-    if (c == 88) { return 1; }   # X  locale time
-    if (c == 114) { return 1; }  # r  locale 12-hour time
-    if (c == 113) { return 1; }  # q  quarter
-    if (c == 67) { return 1; }   # C  century
-    if (c == 107) { return 1; }  # k  hour, space-padded
-    if (c == 108) { return 1; }  # l  12-hour hour, space-padded
-    if (c == 85) { return 1; }   # U  week number, Sunday first
-    if (c == 87) { return 1; }   # W  week number, Monday first
-    return 0;
-}
-
-# Every conversion letter GNU `date` renders — the same on 9.4, 9.7 and 9.12,
-# measured by sweeping every byte after `%`.
-fn _date_is_conv(c): i64 {
-    var s = "abcdeghjklmnpqrstuwxyzABCDFGHIMNPRSTUVWXYZ";
-    var j: i64 = 0;
-    var hit: i64 = 0;
-    while (load8(s + j) != 0) {
-        if (load8(s + j) == c) { hit = 1; }
-        j = j + 1;
-    }
-    return hit;
-}
-
-# The directive scanned last by `_date_scan_directive`.
-var _dd_caret = 0;    # a `^` among the flags
-var _dd_width = 0;    # width digits present
-var _dd_colons = 0;   # `:` count before the conversion
-
-# Scan the directive whose `%` is at `src + i`: flags, width, one `E`/`O`, then
-# colons. Returns the index of the conversion byte, which may be the NUL.
-fn _date_scan_directive(src, i): i64 {
-    _dd_caret = 0;
-    _dd_width = 0;
-    _dd_colons = 0;
-    var j = i + 1;
-    var more: i64 = 1;
-    while (more == 1) {
-        var fc = load8(src + j);
-        more = 0;
-        if (fc == 95) { more = 1; }   # _
-        if (fc == 45) { more = 1; }   # -
-        if (fc == 48) { more = 1; }   # 0
-        if (fc == 94) { more = 1; _dd_caret = 1; }   # ^
-        if (fc == 35) { more = 1; }   # #
-        if (fc == 43) { more = 1; }   # +
-        if (more == 1) { j = j + 1; }
-    }
-    var digit: i64 = 1;
-    while (digit == 1) {
-        var dc = load8(src + j);
-        digit = 0;
-        if (dc >= 48) { if (dc <= 57) { digit = 1; } }
-        if (digit == 1) {
-            _dd_width = 1;
-            j = j + 1;
-        }
-    }
-    return _date_scan_tail(src, j);
-}
-
-fn _date_scan_tail(src, j): i64 {
-    var k = j;
-    if (load8(src + k) == 69) { k = k + 1; }        # E
-    elif (load8(src + k) == 79) { k = k + 1; }      # O
-    while (load8(src + k) == 58) {                  # :
-        _dd_colons = _dd_colons + 1;
-        k = k + 1;
-    }
-    return k;
-}
-
-# Refuse a directive by name: the field is left out, and the run exits 1.
-fn _date_refuse(src, i, n, message): i64 {
-    var d = alloc(n + 1);
-    memcpy(d, src + i, n);
-    store8(d + n, 0);
-    report_note("date", d, message);
-    _date_bad = 1;
-    return 0;
-}
-
-# A decorated directive: `%` at `src + i`, its conversion byte at `src + cv`.
-# Returns the new buf offset. ⚠ An echo can be longer than the buffer's safety
-# margin, so it flushes what is pending and writes the directive itself.
-fn _date_decorated(buf, pos, src, i, cv, parts): i64 {
-    var c = load8(src + cv);
-    var n = cv - i + 1;
-    if (c == 0) { n = cv - i; }
-    if (n == 3) {
-        if (load8(src + i + 1) == 95) {
-            if (c == 100) { return _date_w2_sp(buf, pos, load64(parts + 16)); }   # %_d is %e
-        }
-    }
-    var conv: i64 = 0;
-    if (_dd_colons == 0) { conv = _date_is_conv(c); }
-    elif (c == 122) { if (_dd_colons <= 3) { conv = 1; } }   # %:z %::z %:::z
-    if (conv == 1) {
-        _date_refuse(src, i, n, "flags, widths and modifiers are not implemented (see roadmap 1.9.5)");
-        return pos;
-    }
-    # Not a conversion: GNU echoes the directive — but pads that echo to a width
-    # and uppercases it under `^`, and a lowercase byte is the only one `^` moves.
-    var reshaped = _dd_width;
-    if (_dd_caret == 1) { if (c >= 97) { if (c <= 122) { reshaped = 1; } } }
-    if (reshaped == 1) {
-        _date_refuse(src, i, n, "flags, widths and modifiers are not implemented (see roadmap 1.9.5)");
-        return pos;
-    }
-    k_write( 1, buf, pos);
-    k_write( 1, src + i, n);
-    return 0;
-}
-
-fn _date_render_spec(buf, pos, c, parts, wkday, epoch): i64 {
-    if (c == 89) { return _date_wyear(buf, pos, load64(parts), 0); }                       # %Y
-    if (c == 121) { return _date_w2(buf, pos, _date_y2(load64(parts))); }                   # %y
-    if (c == 109) { return _date_w2(buf, pos, load64(parts + 8)); }                          # %m
-    if (c == 100) { return _date_w2(buf, pos, load64(parts + 16)); }                         # %d
-    if (c == 101) { return _date_w2_sp(buf, pos, load64(parts + 16)); }                      # %e
-    if (c == 72) { return _date_w2(buf, pos, load64(parts + 24)); }                         # %H
-    if (c == 73) {                                                                           # %I
-        var h = load64(parts + 24) % 12;
-        if (h == 0) { h = 12; }
-        return _date_w2(buf, pos, h);
-    }
-    if (c == 77) { return _date_w2(buf, pos, load64(parts + 32)); }                         # %M
-    if (c == 83) { return _date_w2(buf, pos, load64(parts + 40)); }                         # %S
-    if (c == 112) {                                                                          # %p AM/PM
-        if (load64(parts + 24) < 12) { return _date_wstr(buf, pos, "AM"); }
-        return _date_wstr(buf, pos, "PM");
-    }
-    if (c == 80) {                                                                           # %P am/pm
-        if (load64(parts + 24) < 12) { return _date_wstr(buf, pos, "am"); }
-        return _date_wstr(buf, pos, "pm");
-    }
-    if (c == 106) {                                                                          # %j
-        return _date_w3(buf, pos, load64(parts + 56));
-    }
-    if (c == 117) {                                                                          # %u 1=Mon..7=Sun
-        var u = wkday;
-        if (u == 0) { u = 7; }
-        store8(buf + pos, 48 + u);
-        return pos + 1;
-    }
-    if (c == 119) {                                                                          # %w 0=Sun..6=Sat
-        store8(buf + pos, 48 + wkday);
-        return pos + 1;
-    }
-    if (c == 97) {                                                                           # %a
-        _date_init_names();
-        return _date_wstr(buf, pos, load64(_date_weekday_short + wkday * 8));
-    }
-    if (c == 65) {                                                                           # %A
-        _date_init_names();
-        return _date_wstr(buf, pos, load64(_date_weekday_full + wkday * 8));
-    }
-    if (c == 98) {                                                                           # %b
-        _date_init_names();
-        var m = load64(parts + 8);
-        return _date_wstr(buf, pos, load64(_date_month_short + (m - 1) * 8));
-    }
-    if (c == 104) {                                                                          # %h alias %b
-        _date_init_names();
-        var m = load64(parts + 8);
-        return _date_wstr(buf, pos, load64(_date_month_short + (m - 1) * 8));
-    }
-    if (c == 66) {                                                                           # %B
-        _date_init_names();
-        var m = load64(parts + 8);
-        return _date_wstr(buf, pos, load64(_date_month_full + (m - 1) * 8));
-    }
-    if (c == 90) { return _date_wstr(buf, pos, "UTC"); }                                    # %Z
-    if (c == 122) { return _date_wstr(buf, pos, "+0000"); }                                 # %z
-    if (c == 115) { return _date_wint(buf, pos, epoch); }                                   # %s
-    if (c == 78) {                                                                           # %N
-        var nb[16];
-        var nv = _date_nsec;
-        var nk: i64 = 8;
-        while (nk >= 0) {
-            store8(&nb + nk, 48 + nv % 10);
-            nv = nv / 10;
-            nk = nk - 1;
-        }
-        store8(&nb + 9, 0);
-        return _date_wstr(buf, pos, &nb);
-    }
-    if (c == 84) {                                                                           # %T = %H:%M:%S
-        var p = _date_w2(buf, pos, load64(parts + 24));
-        store8(buf + p, 58); p = p + 1;
-        p = _date_w2(buf, p, load64(parts + 32));
-        store8(buf + p, 58); p = p + 1;
-        return _date_w2(buf, p, load64(parts + 40));
-    }
-    if (c == 82) {                                                                           # %R = %H:%M
-        var p = _date_w2(buf, pos, load64(parts + 24));
-        store8(buf + p, 58); p = p + 1;
-        return _date_w2(buf, p, load64(parts + 32));
-    }
-    if (c == 68) {                                                                           # %D = %m/%d/%y
-        var p = _date_w2(buf, pos, load64(parts + 8));
-        store8(buf + p, 47); p = p + 1;
-        p = _date_w2(buf, p, load64(parts + 16));
-        store8(buf + p, 47); p = p + 1;
-        return _date_w2(buf, p, _date_y2(load64(parts)));
-    }
-    if (c == 70) {                                                                           # %F = %Y-%m-%d
-        var p = _date_wyear(buf, pos, load64(parts), 1);
-        store8(buf + p, 45); p = p + 1;
-        p = _date_w2(buf, p, load64(parts + 8));
-        store8(buf + p, 45); p = p + 1;
-        return _date_w2(buf, p, load64(parts + 16));
-    }
-    if (c == 110) { store8(buf + pos, 10); return pos + 1; }                                # %n
-    if (c == 116) { store8(buf + pos, 9);  return pos + 1; }                                # %t
-    if (c == 37)  { store8(buf + pos, 37); return pos + 1; }                                # %%
-    # ⚠ Two different failures. A specifier GNU DEFINES and kriya does not render
-    # is a wrong answer if emitted verbatim — `date +%V` printing the two bytes
-    # "%V" where a week number belonged, exit 0. A specifier that is not a
-    # specifier at all is passed through verbatim, which IS what GNU does
-    # (verified: `date +%@` prints `%@` on both).
-    if (_date_is_deferred_spec(c) == 1) {  #skip-lint
-        var eb[8];
-        store8(&eb, 37);
-        store8(&eb + 1, c);
-        store8(&eb + 2, 0);
-        report_note("date", &eb, "specifier not implemented (see roadmap 1.9.5)");
-        _date_bad = 1;
-        return pos;
-    }
-    store8(buf + pos, 37);
-    store8(buf + pos + 1, c);
-    return pos + 2;
-}
-
-# Format the timestamp using FMT (cstr; if 0, use the default).
-fn _date_format(fmt, epoch, buf, bufsz): i64 {
-    # ⛔ `epoch_to_date` counted up from 1970 and `_date_weekday` truncated, so a time before 1970
-    # came out wrong in both. Neither showed while `date` printed only the present (1.9.3).
-    var pbuf[64];
-    kdt_civil(epoch, &pbuf);
-    var parts = &pbuf;
-    var wkday = load64(&pbuf + 48);
-    var pos: i64 = 0;
-    var i: i64 = 0;
-    var default_fmt = "%a %b %e %H:%M:%S %Z %Y";
-    var src = fmt;
-    if (src == 0) { src = default_fmt; }
-    while (load8(src + i) != 0) {
-        var c = load8(src + i);
-        if (pos >= bufsz - 32) {
-            # Safety margin — flush early.
-            k_write( 1, buf, pos);
-            pos = 0;
-        }
-        if (c == 37) {                          # `%`
-            var next = load8(src + i + 1);
-            if (next == 0) {
-                # Trailing % — emit literally.
-                store8(buf + pos, 37);
-                pos = pos + 1;
-                i = i + 1;
-            } else {
-                # ⛔ `%_` at the very end used to skip the NUL (`i + 3`) and read
-                # past the format. The scan stops at it instead.
-                var cv = _date_scan_directive(src, i);
-                if (cv == i + 1) {
-                    pos = _date_render_spec(buf, pos, next, parts, wkday, epoch);
-                    i = i + 2;
-                } else {
-                    pos = _date_decorated(buf, pos, src, i, cv, parts);
-                    i = cv + 1;
-                    if (load8(src + cv) == 0) { i = cv; }
-                }
-            }
-        } else {
-            store8(buf + pos, c);
-            pos = pos + 1;
-            i = i + 1;
-        }
-    }
-    store8(buf + pos, 10);                       # trailing newline
-    pos = pos + 1;
-    k_write( 1, buf, pos);
-    return 0;
-}
-
-# ⭐ THE OPTION TABLE, AND THE PARSER'S ONLY SOURCE FOR IT. `date` cannot hand
-# its whole argv to `flags_parse` — `+FORMAT` is an operand that begins with a
-# character no option parser would accept — so it walks argv itself. But the
-# walk ASKS this spec what exists rather than hardcoding letters, which is what
-# makes rendering it in `--help` and `--help=json` honest: it IS the parser's
-# data, not a description of it.
-#
-# ⛔ A spec the parser does not consult is a second source of truth, and that is
-# exactly what 1.3.0 and 1.3.1 were built to avoid. `find` carried one for five
-# releases — built, never read, never even called — until 1.3.7 deleted it.
 var _date_spec = 0;
+var _date_f_idx = 0;
+var _date_r_idx = 0;
+var _date_I_idx = 0;
+var _date_R_idx = 0;               # and the two after it
+var _date_3_idx = 0;
+var _date_d_idx = 0;
 
 fn _date_init_spec(): i64 {
     if (_date_spec != 0) { return 0; }
     var s = flags_new();
     flags_add_bool(s, 117, "utc",       0, "no-op; kriya date is UTC-only (ADR 0007)");
     flags_add_bool(s, 0,   "universal", 0, "synonym for --utc");
-    flags_add_str(s, 100,  "date",      0, "show the time described by STRING, not now");
+    flags_add_bool(s, 0,   "uct",       0, "synonym for --utc");
+    _date_d_idx = flags_add_str(s, 100, "date", 0, "show the time described by STRING, not now");
+    _date_f_idx = flags_add_str(s, 102, "file", 0, "like --date, once for each line of FILE (- is standard input)");
+    _date_r_idx = flags_add_str(s, 114, "reference", 0, "show FILE's modification time");
+    _date_I_idx = flags_add_bool(s, 73, "iso-8601", 0,
+      "ISO 8601; -IFMT or =FMT is date (default), hours, minutes, seconds or ns");
+    _date_R_idx = flags_add_bool(s, 82, "rfc-email", 0, "RFC 5322, as in Mon, 15 Jan 2024 10:30:00 +0000");
+    flags_add_bool(s, 0, "rfc-2822", 0, "synonym for --rfc-email");
+    flags_add_bool(s, 0, "rfc-822",  0, "synonym for --rfc-email");
+    _date_3_idx = flags_add_str(s, 0, "rfc-3339", 0, "RFC 3339; FMT is date, seconds or ns");
     _date_spec = s;
     return 0;
+}
+
+# The format of `-I` (`sep` is `T`) or `--rfc-3339` (a space) at precision `code`.
+fn _date_iso_format(code, sep): i64 {
+    if (code == 100) { return "%Y-%m-%d"; }                      # date
+    if (code == 104) { return "%Y-%m-%dT%H%:z"; }                # hours
+    if (code == 109) { return "%Y-%m-%dT%H:%M%:z"; }             # minutes
+    if (sep == 84) {
+        if (code == 115) { return "%Y-%m-%dT%H:%M:%S%:z"; }      # seconds
+        return "%Y-%m-%dT%H:%M:%S,%N%:z";                        # ns
+    }
+    if (code == 115) { return "%Y-%m-%d %H:%M:%S%:z"; }
+    return "%Y-%m-%d %H:%M:%S.%N%:z";
+}
+
+# The last of `-I`, `-R` and `--rfc-3339` decides the format, as in GNU, and every FMT is checked.
+# Returns the format, 0 when none was given, or -1 with the diagnostic written.
+fn _date_named_format(): i64 {
+    var fmt: i64 = 0;
+    kriya_opt_rewind();
+    var o = kriya_opt_next(_date_spec);
+    while (o >= 0) {
+        var val = kriya_opt_value();
+        var code: i64 = 0;
+        if (o >= _date_R_idx && o <= _date_R_idx + 2) { fmt = "%a, %d %b %Y %H:%M:%S %z"; }
+        elif (o == _date_I_idx) {
+            code = 100;
+            if (val != 0) { code = kriya_argmatch(val, "hours\0minutes\0date\0seconds\0ns\0h\0m\0s", "hmdsnhms", 8); }
+            if (code > 0) { fmt = _date_iso_format(code, 84); }
+        } elif (o == _date_3_idx) {
+            code = kriya_argmatch(val, "date\0seconds\0ns\0s", "dsns", 4);
+            if (code > 0) { fmt = _date_iso_format(code, 32); }
+        }
+        if (code < 0) {
+            if (o == _date_3_idx) { report_note("date", val, "invalid format name (want date, seconds or ns)"); }
+            else { report_note("date", val, "invalid format name (want date, hours, minutes, seconds or ns)"); }
+            return 0 - 1;
+        }
+        o = kriya_opt_next(_date_spec);
+    }
+    return fmt;
+}
+
+# GNU's `adjust_resolution`: `%-N` is `%9N` where the clock counts nanoseconds.
+fn _date_resolution(fmt): i64 {
+    var n = strlen(fmt);
+    var out = fmt;
+    var i: i64 = 0;
+    while (i < n) {
+        if (load8(fmt + i) == 37) {
+            var c = load8(fmt + i + 1);
+            if (c == 37) { i = i + 1; }
+            elif (c == 45) {
+                if (load8(fmt + i + 2) == 78) {
+                    if (out == fmt) { out = alloc(n + 1); memcpy(out, fmt, n + 1); }
+                    store8(out + i + 1, 57);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+# Print one time and its newline: 0, or 1 with the reason reported.
+fn _date_show(fmt, sec, ns): i64 {
+    var tm[64];
+    kdt_civil(sec, &tm);
+    var bad: i64 = 0;
+    # A year a `struct tm` cannot hold is out of range, as it is for GNU's localtime. ⚠ The line
+    # is still ended, as GNU 9.6 and later do; 9.4 wrote nothing.
+    if (load64(&tm) > KDT_YEAR_MAX || load64(&tm) < KDT_YEAR_MIN) {
+        var eb[24];
+        fmt_int_buf(sec, &eb);
+        report_note("date", &eb, "time is out of range");
+        bad = 1;
+    } elif (strf_write(1, fmt, &tm, ns, sec) < 0) {
+        report_note("date", fmt, "a field width in this format is too large");
+        bad = 1;
+    }
+    k_write( 1, "\n", 1);
+    return bad;
+}
+
+# Report what `kdt_parse` made of `s`.
+fn _date_bad_string(s, r): i64 {
+    if (r == KDT_TZ) {
+        report_note("date", s, "a TZ= in a date string needs time zone data, which kriya does not read (ADR 0007)");
+    } else {
+        report_note("date", s, "invalid date");
+    }
+    return 0;
+}
+
+# One line of `-f`: `line` is NUL-terminated, without its newline.
+fn _date_line(line, fmt): i64 {
+    var now = clock_epoch_ns();
+    var res[16];
+    var r = kdt_parse(line, now / 1000000000, now % 1000000000, &res);
+    if (r != KDT_OK) {
+        _date_bad_string(line, r);
+        return 1;
+    }
+    return _date_show(fmt, load64(&res), load64(&res + 8));
+}
+
+# `-f FILE`: every line as a `-d` STRING. The last line needs no newline.
+fn _date_batch(path, fmt): i64 {
+    var fd: i64 = 0;
+    var name = path;
+    if (streq(path, "-") == 1) { name = "standard input"; }
+    else {
+        fd = k_open(path, O_RDONLY, 0);
+        if (fd < 0) { errmsg_report("date", path, 0 - fd); return EXIT_FAILURE; }
+    }
+    var cap: i64 = DATE_READ_SZ;
+    var buf = alloc(cap + 1);
+    var have: i64 = 0;                  # bytes in `buf`
+    var from: i64 = 0;                  # where the line being read starts
+    var scan: i64 = 0;                  # how far it has been searched for its newline
+    var status: i64 = EXIT_SUCCESS;
+    var going: i64 = 1;
+    while (going == 1) {
+        while (scan < have && load8(buf + scan) != 10) { scan = scan + 1; }
+        if (scan < have) {
+            store8(buf + scan, 0);
+            if (_date_line(buf + from, fmt) != 0) { status = EXIT_FAILURE; }
+            scan = scan + 1;
+            from = scan;
+            if (k_out_failed() == 1) { going = 0; }
+        } else {
+            if (from > 0) {
+                memmove(buf, buf + from, have - from);
+                have = have - from;
+                scan = have;
+                from = 0;
+            }
+            if (have == cap) {
+                var nb = alloc(cap * 2 + 1);
+                memcpy(nb, buf, have);
+                buf = nb;
+                cap = cap * 2;
+            }
+            # ⭐ `k_read` writes out what is ready first, so a program that writes one line and reads
+            # one answer does not wait for ever.
+            var r = k_read(fd, buf + have, cap - have);
+            if (r < 0) {
+                errmsg_report("date", name, 0 - r);
+                status = EXIT_FAILURE;
+                going = 0;
+            } elif (r == 0) {
+                going = 0;
+                if (have > 0) {
+                    store8(buf + have, 0);
+                    if (_date_line(buf, fmt) != 0) { status = EXIT_FAILURE; }
+                }
+            } else { have = have + r; }
+        }
+    }
+    if (fd > 0) { k_close(fd); }
+    return status;
 }
 
 fn cmd_date(start: i64): i64 {
     _date_init_spec();
     date_help_declare();
-    help_if_requested(_date_spec, start);
-    var n_argv = kriya_argv_count();
-    var fmt: i64 = 0;
-    var dstr: i64 = 0;          # the last -d STRING, as in GNU
-    var i = start;
-    while (i < n_argv) {
-        var tok = kriya_arg(i);
-        var tlen = strlen(tok);
-        if (tlen >= 1) {
-            if (load8(tok) == 43) {              # `+`
-                fmt = tok + 1;
-                i = i + 1;
-                continue;
-            }
-            if (load8(tok) == 45) {
-                if (tlen == 1) {
-                    k_write( 2, "kriya date: error: lone `-` is not a valid operand\n", 51);
-                    return EXIT_USAGE;
-                }
-                if (load8(tok + 1) == 45) {
-                    # Long option.
-                    if (tlen == 2) {
-                        i = i + 1;
-                        continue;
-                    }
-                    var name = tok + 2;
-                    var nlen = tlen - 2;
-                    # `--date=STRING` or `--date STRING` (1.9.3).
-                    if (nlen >= 4) {
-                        if (memeq(name, "date", 4) == 1) {
-                            if (nlen == 4) {
-                                if (i + 1 >= n_argv) {
-                                    k_write( 2, "kriya date: --date needs a STRING\n", 34);
-                                    return EXIT_USAGE;
-                                }
-                                dstr = kriya_arg(i + 1);
-                                i = i + 2;
-                                continue;
-                            }
-                            if (load8(name + 4) == 61) {
-                                dstr = name + 5;
-                                i = i + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    # ⭐ Ask the spec. Adding a long option is one spec row, and
-                    # `--help` picks it up without a second edit here.
-                    var hit: i64 = 0;
-                    if (kriya_long_type(_date_spec, name, nlen) >= 0) { hit = 1; }
-                    if (hit == 1) {
-                        i = i + 1;
-                        continue;
-                    }
-                    k_write( 2, "kriya date: error: unknown long option (--utc, --universal and --date are accepted; --reference, --rfc-email and --iso-8601 are roadmap 1.9.5)\n", 143);  #skip-lint
-                    return EXIT_USAGE;
-                }
-                # Short options: `-u`, a no-op bool, and `-d STRING` (1.9.3), whose value is the
-                # rest of the token or the next argument.
-                var p: i64 = 1;
-                var ok: i64 = 1;
-                var took_next: i64 = 0;
-                while (p < tlen) {
-                    var c = load8(tok + p);
-                    # ⭐ Ask the spec, same as the long form above.
-                    var ty = kriya_short_type(_date_spec, c);
-                    if (ty > 0) {
-                        if (p + 1 < tlen) { dstr = tok + p + 1; }
-                        else {
-                            if (i + 1 >= n_argv) {
-                                k_write( 2, "kriya date: -d needs a STRING\n", 30);
-                                return EXIT_USAGE;
-                            }
-                            dstr = kriya_arg(i + 1);
-                            took_next = 1;
-                        }
-                        p = tlen;
-                    } elif (ty == 0) {
-                        p = p + 1;
-                    } else {
-                        ok = 0;
-                        p = tlen;
-                    }
-                }
-                if (ok == 0) {
-                    k_write( 2, "kriya date: error: unknown short option (-u and -d are accepted; -r/-R/-I are roadmap 1.9.5)\n", 93);  #skip-lint
-                    return EXIT_USAGE;
-                }
-                i = i + 1 + took_next;
-                continue;
-            }
-        }
-        k_write( 2, "kriya date: error: unexpected operand (use +FORMAT)\n", 52);
+    kriya_set_optval_short(73);         # -I[FMT]
+    if (kriya_args_parse_optval(_date_spec, start, 0, "iso-8601") != 0) {
         return EXIT_USAGE;
     }
+    var fmt = _date_named_format();
+    if (fmt < 0) { return EXIT_USAGE; }
+    var npos = flags_positional_count(_date_spec);
+    if (npos > 1) { return report_usage("date", "extra operand", flags_positional(_date_spec, 1)); }
+    if (npos == 1) {
+        var op = flags_positional(_date_spec, 0);
+        # ⚠ GNU reads `date 01150230` as the time to SET; kriya's `date` never sets the clock.
+        if (load8(op) != 43) {
+            return report_usage("date", "the operand must be a +FORMAT (the clock is never set), not", op);
+        }
+        if (fmt != 0) { return report_usage("date", "more than one output format", 0); }
+        fmt = op + 1;
+    }
+    if (fmt == 0) { fmt = "%a %b %e %H:%M:%S %Z %Y"; }
+    fmt = _date_resolution(fmt);
 
-    # ⛔ `%N` PRINTED NINE ZEROS until 1.9.3, because "now" was sampled in whole seconds. It is
-    # the nanosecond clock now, as GNU's is.
-    var nowns = clock_epoch_ns();
-    var epoch = nowns / 1000000000;
-    _date_nsec = nowns % 1000000000;
+    var dstr = flags_get_str(_date_spec, _date_d_idx);
+    var file = flags_get_str(_date_spec, _date_f_idx);
+    var ref = flags_get_str(_date_spec, _date_r_idx);
+    if ((dstr != 0) + (file != 0) + (ref != 0) > 1) {
+        return report_usage("date", "-d, -f and -r each name the time to show: give one", 0);
+    }
+    if (file != 0) { return _date_batch(file, fmt); }
+
+    var now = clock_epoch_ns();
+    var sec = now / 1000000000;
+    var ns = now % 1000000000;
+    if (ref != 0) {
+        var st[FS_STAT_BUFSZ];
+        var sr = k_stat(ref, &st);
+        if (sr != 0) { errmsg_report("date", ref, 0 - sr); return EXIT_FAILURE; }
+        sec = load64(&st + FS_STAT_MTIME);
+        ns = load64(&st + FS_STAT_MTIME_NSEC);
+    }
     if (dstr != 0) {
-        # ⭐ GNU's `parse_datetime`, in UTC (src/lib/datetime.cyr, 1.9.3).
         var res[16];
-        var pr = kdt_parse(dstr, nowns / 1000000000, nowns % 1000000000, &res);
-        if (pr == KDT_TZ) {
-            var tzm = "a TZ= in a date string needs time zone data, which kriya does not read (ADR 0007)";
-            report_note("date", dstr, tzm);
-            return EXIT_USAGE;
-        }
+        var pr = kdt_parse(dstr, sec, ns, &res);
         if (pr != KDT_OK) {
-            report_note("date", dstr, "invalid date");
+            _date_bad_string(dstr, pr);
             return EXIT_USAGE;
         }
-        epoch = load64(&res);
-        _date_nsec = load64(&res + 8);
+        sec = load64(&res);
+        ns = load64(&res + 8);
     }
-    # A year a `struct tm` cannot hold is out of range, as it is for GNU's localtime.
-    var cyr[64];
-    kdt_civil(epoch, &cyr);
-    if (load64(&cyr) > KDT_YEAR_MAX || load64(&cyr) < KDT_YEAR_MIN) {
-        var eb[32];
-        var en = _date_wint(&eb, 0, epoch);
-        store8(&eb + en, 0);
-        report_note("date", &eb, "time is out of range");
-        # GNU 9.6 and later still end the output line (`show_date_helper`); 9.4 wrote nothing.
-        k_write( 1, "\n", 1);
-        return EXIT_FAILURE;
-    }
-    var buf = alloc(4096);
-    _date_format(fmt, epoch, buf, 4096);
-    if (_date_bad == 1) { return EXIT_FAILURE; }
+    if (_date_show(fmt, sec, ns) != 0) { return EXIT_FAILURE; }
     return EXIT_SUCCESS;
 }
 
@@ -703,14 +276,16 @@ fn cmd_date(start: i64): i64 {
 # populate it WITHOUT running the utility — one declaration feeding `--help`,
 # `--help=json` and `--list` alike.
 fn date_help_declare(): i64 {
-    help_begin("date", "Print the current date and time, or the one -d describes.",
+    help_begin("date", "Print the current date and time, or one that is described.",
       "date [OPTIONS] [+FORMAT]");
     help_positional(0, 1, "+FORMAT");
-    help_operands("UTC only until tzfile parsing lands (ADR 0007); -u is accepted as a no-op, and -d reads GNU's free-form dates as UTC (a TZ=\"...\" in the string is refused). Specifiers kriya cannot render are refused rather than echoed back.");  #skip-lint
+    help_operands("FORMAT is GNU's: every conversion, the flags _ - 0 ^ # +, widths, and E and O. All times are UTC until local time lands (ADR 0007), so -u changes nothing, and a TZ=\"...\" in a STRING is refused.");  #skip-lint
+    help_exit(1, "a file could not be read, or a line of it is not a date");
     help_example("date");
     help_example("date '+%Y-%m-%d'");
-    help_example("date -u '+%H:%M:%S'");
+    help_example("date -Iseconds");
     help_example("date -d '1 day ago' +%F");
-    help_example("date -d @1700000000");
+    help_example("date -d @1700000000 -R");
+    help_example("date -r /etc/passwd '+%-d %B %Y'");
     return 0;
 }

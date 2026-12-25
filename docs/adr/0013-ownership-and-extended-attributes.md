@@ -54,7 +54,7 @@ named gap rather than a silent one.**
 ### The restore is fd-anchored, and the order is the security property
 
 `_cp_restore_fd(dst_fd, src_fd, src_st, preserve, …)` runs between the copy loop and the closes, in
-`_cp_one`, `_cp_file_at` and `_cp_dir_descend_at` alike:
+every path that makes a file or a directory (`_cp_make` and `_cp_leave` since 1.9.5):
 
 1. **ownership**, `fchown` — *before* the mode. After it, a file already carrying set-id bits would
    change owner, which is row 35350.
@@ -76,7 +76,7 @@ still runs after every child is written, so the directory's own mtime is not bum
 before the close instead of after.
 
 ⚠ **Symlinks are the one exception, by argument.** A symlink has no descriptor to hold — `open`
-follows it — so `_cp_symlink_meta` uses `fchownat`/`utimensat` with `AT_SYMLINK_NOFOLLOW`. That is
+follows it — so `_cp_restore_link` uses `fchownat`/`utimensat` with `AT_SYMLINK_NOFOLLOW`. That is
 still anchored: `(dirfd, name)` resolves exactly one component against a directory the walk already
 has open, the same shape as the `symlinkat` that created the link. Symlinks carry ownership and
 timestamps, and neither mode (meaningless on Linux) nor xattrs (the kernel refuses `user.*` on a
@@ -139,8 +139,8 @@ destination.
 
 ⚠ Measured asymmetry in GNU: an unsettable attribute under an explicit `--preserve=xattr` prints
 `cp: setting attribute 'user.big' for '…': No space left on device` and exits **1**, while the same
-failure under `-a` is silent and exits 0. kriya has no `-a` yet (roadmap 1.6.2), so only the explicit
-form exists and it reports.
+failure under `-a` is silent and exits 0. kriya's `-a` came after this
+was written, and is silent too.
 
 ⚠ kriya's message names the DESTINATION where GNU's names the attribute twice
 (`for 'user.big'` where the filename should be) — a formatting bug in libattr's error path, not a
@@ -150,11 +150,11 @@ rule worth copying.
 is nothing to copy", not a failure — otherwise `cp --preserve=xattr` over an ordinary tree would
 report an error on every file.
 
-### `context` and `all` stay refused
+### `context` is refused, and `all` where SELinux is on
 
 `--preserve=all` implies SELinux `context`, which kriya does not carry. Accepting `all` and quietly
-skipping the security label would be the v1.2.1 lie in a more dangerous place. Both remain exit 2
-with the attribute named.
+skipping the security label would be the v1.2.1 lie in a more dangerous place. `context` is exit 2, with the
+attribute named. Since 1.6.13 `all`, and `-a` with it, is accepted where there is no label to lose: SELinux is off.
 
 ### Two guards that had nothing to do with attributes, and one that did
 
@@ -206,11 +206,13 @@ hidden; closing it wants its own ADR, because the mode↔mask interaction is the
   on both targets, and agnos supports neither — both gate on new `K_HAVE_*` flags and return
   `-ENOSYS` there. The xattr copy allocates two scratch buffers that grow to the largest attribute
   seen in a walk and are never released.
-- **Neutral** — the destination *directory* is still created at the source's full mode, so a
-  permissive umask leaves it world-writable for the duration of a recursive copy. The file half of
-  that window is closed (set-id bits withheld at create, restored by the `fchmod` that
-  `--preserve=mode` guarantees); the directory half needs an unconditional restore kriya does not
-  have, and is filed rather than half-done.
+- **Neutral** — closed at 1.9.5: a destination directory was created at the source's full mode, and a permissive
+  umask left it world-writable for the duration of a recursive copy. Group and other write are now withheld until
+  the directory is finished. With an owner to set, a file or a directory is private to the caller from the
+  creating call on, until its owner is right.
+- **Neutral** — since 1.9.5 `cp -p` exits 1 when the mode, a time or, as root, the owner could not be kept, as GNU
+  does. `mv` reports it and moves: root can move to a file system that has no owners. On agnos, which has no call for a mode or a
+  time, `cp -p` and `cp -a` say so once and exit 1, the copy made.
 
 ## Alternatives considered
 

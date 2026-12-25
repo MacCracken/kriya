@@ -1,6 +1,6 @@
 # 0016 — `tee` changes signal dispositions, and only when asked
 
-**Status**: Accepted — amended at 1.7.1 (§ agnos)
+**Status**: Accepted — amended at 1.7.1 (§ agnos) and at 1.9.5 (`SIGCHLD`, § below)
 **Date**: 2026-08-27
 
 ## Context
@@ -34,6 +34,10 @@ five `--output-error` mode NAMES are two independent bits:
 | `warn-nopipe` | warn, keep going, exit 1 | silent, drop it, exit **0** |
 | `exit` | warn, **stop at once**, exit 1 | warn, **stop at once**, exit 1 |
 | `exit-nopipe` | warn, **stop at once**, exit 1 | silent, drop it, exit **0** |
+
+**Amended at 1.9.5**, where kriya differed from GNU: the last of `-p` and `--output-error` stands; the two `exit`
+modes stop when an output cannot be opened, before anything is copied; without a mode, a closed pipe is silent and
+exit 0 when the caller ignores SIGPIPE; and under `-p` the first output is watched while the input is idle.
 
 ⛔ **Every non-default row also means SIGPIPE is ignored.** Without that the kernel kills the process
 on the first write to a closed pipe and no per-output policy ever runs — the rows are unobservable.
@@ -90,6 +94,14 @@ kriya inherited — so the `-nopipe` modes drop a dead stdout exactly as they do
 ignored. A file `tee` opened itself can never be a pipe on agnos (its `open` returns no FIFOs), and its
 -1 is EIO, which no mode discounts ([architecture 002](../architecture/002-signal-handling-model.md),
 *agnos has no SIGPIPE*).
+
+### Amended at 1.9.5: `SIGCHLD` goes back to its default before a command is started
+
+`xargs`, `find -exec` and whatever else waits for a child through `src/lib/spawn.cyr` set `SIGCHLD` to `SIG_DFL` first,
+with no flag. An ignored `SIGCHLD` is inherited from the parent (`trap '' CHLD`, some supervisors), and under it the
+kernel throws every exit status away: `xargs -P` reported failed commands as success. GNU's `xargs` and `find` reset it
+too. This does not widen the rule above. It puts back a default another process took away, installs no handler, and a
+command's own handling of the signal starts from that same default.
 
 ## Consequences
 

@@ -112,11 +112,11 @@ expect_exit "-c unsorted fail"  1 sh -c "printf 'b\na\nc\n' | '$BIN' sort -c"
 expect_exit "-c -n unsorted"    1 sh -c "printf '10\n2\n' | '$BIN' sort -c -n"
 
 # --- -o output file ---
-"$BIN" sort -o /tmp/sort_out_$$ words
+"$BIN" sort -o sort_out words
 expected=$(LC_ALL=C sort words)
-got=$(cat /tmp/sort_out_$$)
+got=$(cat sort_out)
 expect_eq "-o output"       "$expected" "$got"
-rm -f /tmp/sort_out_$$
+rm -f sort_out
 
 # --- -z NUL terminator ---
 printf 'b\0a\0c\0' > nul_input
@@ -271,6 +271,8 @@ gs "sort -k1,1.2 inside field 1"    endc -k1,1.2
 
 # --- 1.9.1: the key types ----------------------------------------------------
 printf '10K\n2M\n1G\n500\n-3K\n0K\n1.5K\n-1M\n 7k\n1e3\n2.K\n0.5Q\n1R\n-0\nabc\n' > ty_h
+# Twelve digits: past what the number kept for a key holds, and still below the next unit.
+printf '100000000000K\n1M\n-100000000000K\n99999999999K\n999999999999M\n' >> ty_h
 printf 'mar\nJan\n  feb\nxyz\nDEC\nja\nmayday\n\n  Dec x\nAPRIL\n' > ty_m
 printf '1.10\n1.2\n1.9\nfoo-1.0.tar.gz\nfoo-1.0a.tar.gz\n.a\n..\n.\n1~rc1\n1\n1.0~\n2a\na2\n1.02\nv1.2\nx.y\n' > ty_v
 printf '1e3\n-inf\nnan\n-nan\nabc\n0x10\n2.5\n-0\n0\n1e5000\n-1e5000\n+0\n.5\n5.\nNaN(1)\n  7\n0x1p-16446\n' > ty_g
@@ -372,7 +374,6 @@ gsa "sort -C sorted"                  -C m1
 gsa "sort -C unsorted"                -C m3
 gsa "sort --check=quiet"              --check=quiet m3
 gsa "sort --check=silent"             --check=silent m3
-gsa "sort --check=q (a prefix)"       --check=q m3
 gsa "sort --check=diagnose-first"     --check=diagnose-first m1
 gsa "sort -c -C conflict"             -c -C m1
 gsa "sort -C --check=quiet agree"     -C --check=quiet m1
@@ -387,8 +388,12 @@ err=$("$BIN" sort -C m3 2>&1 >/dev/null || true)
 expect_eq "sort -C is silent" "" "$err"
 
 # --- 1.9.1: --sort=WORD ---------------------------------------------------------
-for _w in general-numeric human-numeric month numeric version g h m n v hum gen; do
+for _w in general-numeric human-numeric month numeric version; do
     gsa "sort --sort=$_w" --sort=$_w ty_h
+done
+# A word is spelled in full (ADR 0002, rule 1); GNU, and kriya from 1.9.1 to 1.9.4, take a prefix.
+for _w in --sort=n --sort=gen --check=q; do
+    expect_exit "sort $_w: not half a word" 2 "$BIN" sort "$_w" ty_h
 done
 gsa "sort --sort=random" --sort=random --random-source=rsrc ty_r
 # ⚠ GNU exits 1 for a bad `--check=` or `--sort=` word, its `argmatch` failure,
@@ -532,7 +537,7 @@ gsa "sort -m -S 1, lines longer than the budget" -m -S 1 -T tdir longl longl
 cp ext1 own_ext
 "$BIN" sort -S 1 -T tdir -o own_ext own_ext || true
 expect_eq "sort -S 1 -o FILE FILE" "$(LC_ALL=C sort ext1 | md5sum)" "$(md5sum < own_ext)"
-expect_eq "no temporary file is left in -T" "" "$(ls tdir)"
+expect_eq "no temporary file is left in -T" "" "$(ls -A tdir)"
 # Where the runs go: -T, round robin, else $TMPDIR, else /tmp; a failure is GNU's exit 2.
 gsa "sort -T missing, fits in memory"    -T /nonexistent ext1
 gsa "sort -S 1 -T missing"               -S 1 -T /nonexistent ext1
@@ -553,6 +558,206 @@ gsa "sort -S twice, the larger kept"     -S 1 -S 64K -T tdir ext1
 head -n 300 ext1 > small300
 gsa "sort -S 64K -S 1: the larger budget"  -S 64K -S 1 -T /nonexistent small300
 gsa "sort -S 1 -S 64K: the larger budget"  -S 1 -S 64K -T /nonexistent small300
+
+# --- 1.9.5: little memory, few descriptors, small disks ---------------------------
+#
+# ⛔ `sort` MAPPED ITS WHOLE BUDGET FIRST, 512 MiB, and failed on two lines where that much was refused:
+# in a small machine, or under `ulimit -v`. Past that, a refused allocation was written through.
+printf 'b\na\n' > two
+low() { (ulimit -v 40000; shift; timeout 20 "$BIN" sort "$@") 2>/dev/null; }
+expect_eq "sort in 40 MB"        "a b " "$(low x two | tr '\n' ' ')"
+expect_eq "sort -m in 40 MB"     "b a b a " "$(low x -m two two | tr '\n' ' ')"
+rc=0; low x -c two || rc=$?
+expect_eq "sort -c in 40 MB"     "1" "$rc"
+# ⛔ `-o` onto an input: that was emptied first, and a line of the OTHER file did not fit.
+awk 'BEGIN { for (i = 0; i < 100000; i++) printf "%06d one\n", i }' > om; cp om om.was
+{ echo '000000 a'; printf '050000 '; head -c 20000000 /dev/zero | tr '\0' y; echo; } > om.long
+rc=0; low x -m -T tdir -o om om om.long || rc=$?
+expect_eq "sort -m -o F F G, no memory for G: F is whole" "2 same" "$rc $(cmp om om.was && echo same)"
+# ⚠ Two at a time, so that the last file is handed on from pass to pass.
+for _f in "om two" "two om" "two two om" "two two two two om" "om two two two two" "om"; do
+    cp om.was om; LC_ALL=C sort -m $_f > om.want
+    "$BIN" sort -m --batch-size=2 -T tdir -o om $_f 2> /dev/null || true
+    expect_eq "sort -m -o om $_f, two at a time" "same" "$(cmp om om.want && echo same)"
+done
+rm -f om om.*
+awk 'BEGIN { for (i = 0; i < 500000; i++) print (i * 7919) % 1000 }' > half_m
+_g=$(LC_ALL=C sort half_m | cksum)
+expect_eq "sort in 40 MB, half a million lines"    "$_g" "$(low x -T tdir half_m | cksum)"
+expect_eq "sort -m in 40 MB, half a million lines" "$(cat half_m two | LC_ALL=C sort -m - two | cksum)" \
+    "$(cat half_m two | low x -T tdir -m - two | cksum)"
+_g=$(LC_ALL=C sort -n half_m | cksum)
+rc=0; low x -n half_m > low.out || rc=$?
+expect_eq "sort -n in 40 MB, through \$TMPDIR"     "0 $_g" "$rc $(cksum < low.out)"
+# ⛔ Runs enough that a merge has to read them back when memory is all taken: each reader's buffer had
+# to grow at the first line across the end of a read, and `sort` stopped there with part of its output.
+awk 'BEGIN { for (i = 0; i < 1500000; i++) print (i * 7919) % 1000003, "abcdefgh" }' > big_m
+_g=$(LC_ALL=C sort big_m | cksum)
+for _l in 18000 30000 40000 60000; do
+    _k=$( (ulimit -v $_l; exec timeout 20 "$BIN" sort -T tdir big_m) 2>/dev/null | cksum)
+    expect_eq "1,500,000 lines under ulimit -v $_l" "$_g" "$_k"
+done
+# ...and what it does run out of, it does before it empties the file it sorts in place.
+awk 'BEGIN { for (i = 0; i < 300; i++) { n = 60000 + (i * 7919) % 140000; printf "%d ", (i * 31) % 97; printf "%" n "s\n", "x" } }' > long_m
+_g=$(LC_ALL=C sort long_m | cksum); _gu=$(LC_ALL=C sort -u long_m | cksum)
+for _l in 18000 24000 30000 36000 40000 60000; do
+    for _a in "" "-u"; do
+        for _f in big_m long_m; do
+            cp $_f in_place; rc=0
+            (ulimit -v $_l; exec timeout 20 "$BIN" sort $_a -T tdir -o in_place in_place) 2>/dev/null || rc=$?
+            if [ $rc = 0 ]; then _w=$(LC_ALL=C sort $_a $_f | cksum); else _w=$(cksum < $_f); fi
+            expect_eq "sort $_a -o F F under ulimit -v $_l ($_f), exit $rc" "$_w" "$(cksum < in_place)"
+        done
+    done
+done
+expect_eq "sort of lines past a read, 40 MB" "$_g" "$( (ulimit -v 40000; exec "$BIN" sort -T tdir long_m) 2>/dev/null | cksum)"
+expect_eq "sort -u of lines past a read, 40 MB" "$_gu" "$( (ulimit -v 40000; exec "$BIN" sort -u -T tdir long_m) 2>/dev/null | cksum)"
+rm -f big_m long_m in_place
+# A line there is no memory for is an error, not a crash.
+head -c 60000000 /dev/zero | tr '\0' x > huge
+for _a in "" "-m" "-c"; do
+    rc=0; low x $_a huge > /dev/null || rc=$?
+    expect_eq "sort $_a, a line past memory" "2" "$rc"
+done
+rm -f huge low.out
+
+# `sort` where the system call number $1, or $2 on aarch64, fails with the errno $3.
+without() { python3 -c '
+import ctypes, os, platform, struct, sys
+n, err = int(sys.argv[2 if platform.machine() == "aarch64" else 1]), int(sys.argv[3])
+prog = b"".join(struct.pack("HBBI", *i) for i in   # load the number; if it is n, the errno; else go on
+                ((0x20, 0, 0, 0), (0x15, 0, 1, n), (6, 0, 0, 0x50000 | err), (6, 0, 0, 0x7fff0000)))
+buf = ctypes.create_string_buffer(prog, len(prog))
+arg = ctypes.create_string_buffer(struct.pack("HxxxxxxP", 4, ctypes.addressof(buf)))
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, arg, 0, 0): sys.exit(99)
+os.execv(sys.argv[4], sys.argv[4:])' "$1" "$2" "$3" "$BIN" sort $4; }
+rc=0; without 99 179 38 -C < /dev/null 2>/dev/null || rc=$?
+if [ "$rc" -eq 0 ]; then
+    # ⛔ THE BUDGET WAS 512 MiB ON ANY MACHINE, and Linux promises memory it does not have: with less than
+    # that, a file of 70 MB had `sort` killed. Refused `sysinfo`, it takes the machine for one of 64 MiB,
+    # and 8 of them for itself, which half a million lines do not fit.
+    err=$(without 99 179 38 "-T /nonexistent half_m" 2>&1 >/dev/null) || true
+    expect_eq "sort takes an eighth of memory" \
+        "kriya sort: cannot create temporary file in /nonexistent: no such file or directory" "$err"
+    expect_eq "sort on a small machine" "$(LC_ALL=C sort half_m | cksum)" \
+        "$(without 99 179 38 "-T tdir half_m" | cksum)"
+    # ⛔ AN OUTPUT FILE THAT COULD NOT BE LOOKED AT (`fstat`) was not emptied, so the end of what it had
+    # held stayed, at exit 0; nor was it taken for an input, and `-m` read what it wrote, without end.
+    seq 100 105 > unseen
+    rc=0; without 262 79 5 "-o unseen two" || rc=$?
+    expect_eq "sort -o FILE, FILE not looked at" "0 a b " "$rc $(tr '\n' ' ' < unseen)"
+    printf '1\n3\n' > unseen; printf '2\n' > unseen2
+    rc=0; (ulimit -f 1000; without 262 79 5 "-m -o unseen unseen unseen2") 2>/dev/null || rc=$?
+    expect_eq "sort -m -o FILE FILE, not looked at" "0 1 2 3 " "$rc $(head -c 100 unseen | tr '\n' ' ')"
+else
+    echo "note: no seccomp here -- the cases with a failing system call are skipped"
+fi
+
+# ⛔ EACH RUN KEPT A DESCRIPTOR, so `-m` of a thousand files, or an external sort, ran out of them.
+mkdir -p many
+i=0
+while [ $i -lt 120 ]; do
+    if [ $((i % 5)) -eq 0 ]; then : > "many/f$i"; else printf '%s\n%s\n' $((i % 7)) $i > "many/f$i"; fi
+    i=$((i + 1))
+done
+few() { (ulimit -n 20; timeout 20 "$BIN" sort "$@") 2>/dev/null; }
+for _a in "" "-S 1" "-u -S 1" "--batch-size=2" "--batch-size=100"; do
+    # shellcheck disable=SC2086
+    expect_eq "sort -m $_a, 120 files and 20 descriptors" "$(LC_ALL=C sort -m $_a many/* | cksum)" \
+        "$(few -T tdir -m $_a many/* | cksum)"
+done
+expect_eq "sort -S 1, 20 descriptors" "$(LC_ALL=C sort ext1 | cksum)" "$(few -T tdir -S 1 ext1 | cksum)"
+# shellcheck disable=SC2046
+expect_eq "sort of 300 files, 20 descriptors" "$(cat many/* many/* many/* | LC_ALL=C sort | cksum)" \
+    "$(few many/* many/* many/* | cksum)"
+
+# ⛔ `-m` COPIED ITS INPUTS FIRST, into memory or a temporary file, and needed room for all of them.
+gsa "sort -m reads its files directly"         -m -S 1 -T /nonexistent ext1s ext2s
+_k=$(yes a 2>/dev/null | timeout 5 "$BIN" sort -m - two 2>/dev/null | head -n 2 | tr '\n' ' ')
+expect_eq "sort -m of input without an end"    "a a " "$_k"
+gsa "sort -m, a file without its last newline" -m ext2 two ext2
+for _a in "- two -" "two - -" "-"; do
+    # shellcheck disable=SC2086
+    expect_eq "sort -m $_a" "$(LC_ALL=C sort -m $_a < ext1s | cksum)" "$("$BIN" sort -m $_a < ext1s | cksum)"
+done
+# All but an input that is the output as well.
+for _a in "-m -o own own ext2s" "-m -o own ext2s own two own" "-m -u -o own own own" "-m -S 1 -o own ext2s own" \
+          "-o own own ext1" "-m -o own2 own two"; do
+    cp ext1s own; ln -f own own2
+    # shellcheck disable=SC2086
+    LC_ALL=C sort $_a; _g=$(cksum < own)
+    cp ext1s own; ln -f own own2
+    # shellcheck disable=SC2086
+    rc=0; timeout 20 "$BIN" sort $_a || rc=$?
+    expect_eq "sort $_a" "0 $_g" "$rc $(cksum < own)"
+done
+cp ext1s own; LC_ALL=C sort -m own two >> own; _g=$(cksum < own)
+cp ext1s own; rc=0; timeout 20 "$BIN" sort -m own two >> own || rc=$?
+expect_eq "sort -m FILE two >> FILE" "0 $_g" "$rc $(cksum < own)"
+
+# ⛔ `-c` READ UP TO 512 MiB BEFORE IT COMPARED two lines.
+rc=0; { echo b; yes a 2>/dev/null; } | low x -C || rc=$?
+expect_eq "sort -C of input without an end" "1" "$rc"
+
+# ⛔ THE FILES WERE LOOKED AT ONE BY ONE, the output last: an hour's sort, and then no way to keep it.
+mkfifo hold
+sleep 8 > hold & _holder=$!
+exec 3< hold
+for _a in "-o /nonexistent/x" "- missing" "-m - missing" "-m -o . -"; do
+    rc=0
+    # shellcheck disable=SC2086
+    timeout 2 "$BIN" sort $_a <&3 > /dev/null 2>&1 || rc=$?
+    expect_eq "sort $_a does not wait for its input" "2" "$rc"
+done
+exec 3<&-
+kill "$_holder" 2>/dev/null || true
+wait "$_holder" 2>/dev/null || true
+# A sort that fails leaves the output alone.
+mkdir -p dir1
+printf 'keep\n' > kept
+for _i in missing dir1; do
+    rm -f fresh
+    expect_exit "sort -o of an input that is $_i" 2 "$BIN" sort -o kept two $_i
+    expect_eq "sort -o of an input that is $_i: the file is kept" "keep" "$(cat kept)"
+done
+expect_exit "sort -o fresh missing" 2 "$BIN" sort -o fresh missing
+expect_eq "sort -o fresh missing makes no file" "no" "$([ -e fresh ] && echo yes || echo no)"
+
+# Where it went wrong is in the message, and the status is 2.
+err=$("$BIN" sort -S 1 -T tdir -T /nonexistent ext1 2>&1 >/dev/null) || true
+expect_eq "sort names the directory it cannot use" \
+    "kriya sort: cannot create temporary file in /nonexistent: no such file or directory" "$err"
+err=$( (trap '' XFSZ; ulimit -f 8; "$BIN" sort -S 64K -T tdir half_m 2>&1 >/dev/null) ) || true
+expect_eq "sort names the directory that is full" \
+    "kriya sort: write failed: a temporary file in tdir: file too large" "$err"
+if [ -w /dev/full ]; then
+    rc=0; err=$("$BIN" sort two 2>&1 >/dev/full) || rc=$?
+    expect_eq "sort > /dev/full" "2 kriya sort: write error: no space left on device" "$rc $err"
+    rc=0; err=$("$BIN" sort -m -o /dev/full two 2>&1) || rc=$?
+    expect_eq "sort -o /dev/full" "2 kriya sort: /dev/full: no space left on device" "$rc $err"
+fi
+
+# ⛔ A RUN WAS CALLED kriya-sort.PID.N, and 1,000 names taken were too many. Now they are random.
+mkdir -p taken
+rc=0
+sh -c 'i=0; while [ $i -lt 1000 ]; do : > taken/kriya-sort.$$.$i; i=$((i + 1)); done
+       exec "$0" sort -S 1 -T taken ext1' "$BIN" > taken.out 2>/dev/null || rc=$?
+expect_eq "sort, names taken in -T" "0 $(LC_ALL=C sort ext1 | cksum)" "$rc $(cksum < taken.out)"
+
+expect_eq "no temporary file is left anywhere" "" "$(ls -A tdir; find . -name '*sort*' ! -path './taken/*' \
+    ! -name sort_out ! -name '*sorted*')"
+
+# Neither changes the output: --batch-size is how many files are merged at once.
+for _a in "--parallel=1" "--parallel=8" "--parallel=0" "--parallel=x" "--parallel=" "--parallel=-1" "--parallel=1K" \
+          "--batch-size=2" "--batch-size=16" "--batch-size=1" "--batch-size=0" \
+          "--batch-size=x" "--batch-size=-2" "--batch-size=2x" "--batch-size=" "--parallel 2 --batch-size 3"; do
+    # shellcheck disable=SC2086
+    gsa "sort $_a" $_a -S 1 -T tdir ext1 ext2
+done
+# ⚠ Not GNU's answer: it makes room for that many threads and runs out of memory. Here the number is
+# read and not used.
+expect_exit "sort --parallel=99999999999999999999" 0 "$BIN" sort --parallel=99999999999999999999 two
 
 # --- summary ---
 TOTAL=$((PASS + FAIL))

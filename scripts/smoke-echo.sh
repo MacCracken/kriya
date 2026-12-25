@@ -137,6 +137,57 @@ expect_exit "echo -x"      0 "$BIN" echo -x
 n=$(timeout 10 "$BIN" echo $(seq 100000) | wc -w)
 expect_eq "echo over 100,000 arguments" "100000" "$n"
 
+# --- one write for one line (1.9.5) ---
+# ⛔ `echo -e` wrote each run between two escapes by itself and echo each operand, so two of them
+# appending to one log came out interleaved. A pipe opened O_DIRECT keeps every write apart: one read
+# is one write.
+one_write() {   # one_write <args...>: what the first write held
+    python3 -I - "$BIN" "$@" <<'PYEOF'
+import os, subprocess, sys
+r, w = os.pipe2(os.O_DIRECT)
+subprocess.run(sys.argv[1:], stdout=w, timeout=10)
+os.close(w)
+sys.stdout.write(repr(os.read(r, 65536)))
+PYEOF
+}
+if python3 -I -c 'import os; os.pipe2(os.O_DIRECT)' 2>/dev/null; then
+    expect_eq "echo a b c is one write"      "b'a b c\\n'"       "$(one_write echo a b c)"
+    expect_eq "echo -e a\\tb is one write"   "b'a\\tb c\\n'"     "$(one_write echo -e 'a\tb' c)"
+    expect_eq "echo -e a\\cb is one write"   "b'x a'"            "$(one_write echo -e x 'a\cb')"
+    expect_eq "printf is one write"          "b'1-a\\n2-b\\n'"   "$(one_write printf '%d-%s\n' 1 a 2 b)"
+else
+    echo "note: no python3 or no packet pipes; the one-write cases are unverified"
+fi
+
+# --- yes ---------------------------------------------------------------
+# ⛔ The line had 8 KiB, and an operand that did not fit was dropped with nothing said: `yes "$long"`
+# printed nothing at all, and a long last operand lost the newline (1.9.5).
+yes_same() {   # yes_same <name> <args...>: the first 300,000 bytes, against GNU
+    name=$1
+    shift
+    expect_eq "yes $name" "$(/usr/bin/yes "$@" 2>/dev/null | head -c 300000 | cksum)" \
+              "$(timeout 10 "$BIN" yes "$@" 2>/dev/null | head -c 300000 | cksum)"
+}
+yes_same "with none"
+yes_same "a"            a
+yes_same "a b c"        a b c
+yes_same "''"           ''
+yes_same "'' ''"        '' ''
+yes_same "--"           --
+yes_same "-- -n"        -- -n
+yes_same "-- a"         -- a
+yes_same "-- --"        -- --
+yes_same "-"            -
+for n in 8190 8191 8192 9000 65536 100000 131070 131071; do
+    long=$(printf '%0*d' "$n" 7)
+    yes_same "$n bytes"           "$long"
+    yes_same "$n bytes, then b"   "$long" b
+    yes_same "a, then $n bytes"   a "$long"
+done
+yes_same "a b between long ones" "$long" a "$long" b "$long"
+expect_exit "yes -n is an option it does not have" 2 timeout 10 "$BIN" yes -n
+expect_exit "yes --nope too"                       2 timeout 10 "$BIN" yes --nope
+
 # --- summary ---
 TOTAL=$((PASS + FAIL))
 printf "%d passed, %d failed (%d total)\n" "$PASS" "$FAIL" "$TOTAL"
