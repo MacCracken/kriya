@@ -305,10 +305,11 @@ expect_eq "./- is a file"        "$(uniq dups)" "$(cat ./-)"
 rm -f ./-
 
 # ⛔ A FAILED WRITE ENDS THE RUN, whatever is left to read, and names the OUTPUT it was for.
+# ⚠ Where SIGPIPE is ignored, as on a GitHub runner, `yes` says "Broken pipe" itself.
 if [ -w /dev/full ]; then
     # Groups of two and of one, so that every form has something to write.
     for _o in "" -c -d -u -D --group; do
-        rc=0; err=$(timeout 10 sh -c 'yes "$0" | "$@" >/dev/full' "$(printf 'a\na\nb')" "$BIN" uniq $_o 2>&1) || rc=$?
+        rc=0; err=$(timeout 10 sh -c 'yes "$0" 2>/dev/null | "$@" >/dev/full' "$(printf 'a\na\nb')" "$BIN" uniq $_o 2>&1) || rc=$?
         expect_eq "uniq $_o to a full disk" "1 kriya uniq: write error: no space left on device" "$rc $err"
     done
     rc=0; err=$(seq 200000 | timeout 10 "$BIN" uniq - /dev/full 2>&1) || rc=$?

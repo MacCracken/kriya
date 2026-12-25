@@ -886,6 +886,9 @@ from this file"). Removing the shipped entries would have deleted the lessons wi
   ⭐ **Reproduce a runner-only oracle difference by simulating it.** An oracle wrapper that drops the
   `/dev` row, with GNU's exit status kept, gave CI's three failures by name on the dev box, and it
   then ran every mutant against both oracles.
+- ⛔ **And with SIGPIPE ignored, as a GitHub runner starts its jobs**: `bash -c "trap '' PIPE; sh scripts/smoke-X.sh"`. A
+  container starts with it at the default, where `yes` dies silently; on the runner it says "Broken pipe" on the standard
+  error a test captured. All 53 suites were green here on three GNU releases, and CI failed `tr` and `uniq` (1.9.5).
 - ⚠ **Run the container suite as an unprivileged user (`docker run -u 1000:1000`).** As root, four
   scripts fail with nothing wrong: root is not refused EACCES (`touch -c`, find's missing `-exec`
   command), its chown succeeds (cp's setuid-drop cases), and the denial fixtures cannot deny it. CI's

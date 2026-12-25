@@ -288,8 +288,9 @@ gnu_same "a b -d is three"              a b -d
 gnu_same "-- before a SET"              -- -a xy
 
 # ⛔ A FAILED WRITE ENDS THE RUN: it was called a failure of "(stdin)".
+# ⚠ Where SIGPIPE is ignored, as on a GitHub runner, `yes` says "Broken pipe" itself.
 if [ -w /dev/full ]; then
-    rc=0; err=$(timeout 10 sh -c 'yes | "$1" tr y n >/dev/full' sh "$BIN" 2>&1) || rc=$?
+    rc=0; err=$(timeout 10 sh -c 'yes 2>/dev/null | "$1" tr y n >/dev/full' sh "$BIN" 2>&1) || rc=$?
     eq_bytes "tr to a full disk" "1 kriya tr: write error: no space left on device" "$rc $err"
 fi
 rc=0; err=$("$BIN" tr a b <"$ROOT" 2>&1) || rc=$?
